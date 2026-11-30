@@ -61,9 +61,13 @@ pnpm app restore ARCHIVE_ID --apply --offline
 
 Maintenance previews are read-only and never contact the registry. Applying an addition generates official latest stable framework templates in isolation and integrates independent seeds from `templates/<type>`, including pages, assets and instance tests. Existing business applications are never prototypes. Shared shadcn/ui, b0, Inter and engineering presets remain in `packages/`.
 
+A new Web instance gets the `/extension` demo, its navigation entry, SDK dependencies and accessibility checks only when an Extension instance is registered at creation time. For a fresh Web and Admin composition from the default repository, remove the default Extension and replace the default showcase Web with a new Web instance, keeping Admin. The shared packages and Extension seed remain available for future use.
+
 Additions retain existing compatible locked dependencies. If the latest framework cannot use that baseline, the operation stops before replacement; run and validate a full reinit before retrying. New instances require online official templates. Offline reinit supports recorded instances with cached packages and Chromium.
 
 Reverse workspace/file/link references prevent removal. Removal updates the graph and receipts without upgrading unrelated clients. Private business/environment source archives under `.reinit/archives/<operation-id>/` are protected from ordinary `reinit:clean` retention rules.
+
+An existing Web instance, including the default showcase, keeps its source when an Extension is added or removed. To remove the demo from an existing Web app, review its `src/app/extension/` route and remove the demo files and navigation link. Replace any starter copy about the Extension, remove `/extension` from `browser-tests.config.mts`, and drop unused Browser Agent and SDK dependencies from the Web package and its Next.js `transpilePackages` list. Update the lockfile with `pnpm install` and run the Web browser checks for that instance with `pnpm test:web-admin INSTANCE`.
 
 Restore verifies archived identity and source, refuses occupied names/ports, and reconciles that instance with the current workspace. It does not restore an old whole-workspace lockfile. Incompatible dependencies or missing offline cache entries stop the operation. Archives remain available afterward.
 

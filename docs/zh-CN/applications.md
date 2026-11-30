@@ -59,9 +59,13 @@ pnpm app restore ARCHIVE_ID --apply --offline
 
 预览只读且不访问包注册表。实际添加会在隔离目录生成最新稳定版官方框架模板，并接入 `templates/<type>` 中独立的页面、资源和实例测试，不以既有业务应用作为原型。共享组件、b0、Inter 和工程预设继续位于 `packages/`。
 
+创建 Web 实例时，只有注册表中已有 Extension 实例才会加入 `/extension` 演示、导航入口、SDK 依赖和对应的无障碍检查。若从默认仓库搭建一个全新的 Web 和 Admin 组合，可移除默认 Extension，用新建的 Web 实例替换默认演示网站，并保留 Admin。共享包和 Extension 种子可供以后使用。
+
 添加操作保留现有兼容的锁定依赖。如果最新框架无法使用该基线，会在替换前停止；先完成并验证完整 reinit 后再重试。新实例需要在线官方模板；已有实例的离线 reinit 则依赖版本记录、包缓存和 Chromium 缓存。
 
 反向 workspace/file/link 引用会阻止移除。移除更新依赖图和收据，不升级无关客户端。含业务和环境源码的私有归档位于 `.reinit/archives/<operation-id>/`，普通 `reinit:clean` 不清理它。
+
+增删 Extension 时，已有 Web 实例的源码会保留，默认的三端演示网站也是如此。要从已有 Web 移除演示，先检查 `src/app/extension/`，再移除演示文件、导航和扩展介绍文案。同步移除 `browser-tests.config.mts` 中的 `/extension`，并从该 Web 实例的依赖和 Next.js `transpilePackages` 中去掉已无引用的 Browser Agent 和 SDK。运行 `pnpm install` 更新锁文件，并用 `pnpm test:web-admin INSTANCE` 验证指定的 Web 实例。
 
 恢复会校验归档身份和源码，拒绝占用中的名称或端口，并将该实例接入当前工作区，不还原旧的全仓锁文件。依赖不兼容或离线缓存缺失会停止操作，恢复后归档仍保留。
 

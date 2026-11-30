@@ -4,7 +4,8 @@ import { mkdtemp, mkdir, readFile, writeFile, rm, symlink, lstat } from "node:fs
 import { tmpdir } from "node:os"
 import { join } from "node:path"
 import { fileURLToPath } from "node:url"
-import { integrate, mergeManifest } from "../lib/integrate.mts"
+import { application, integrationVersion } from "../lib/apps.mts"
+import { applicationSeed, integrate, mergeManifest } from "../lib/integrate.mts"
 import { parseArgs } from "../reinit.mts"
 import { copySource, exists, fingerprint, preserveApp, promote } from "../lib/workspace.mts"
 
@@ -172,10 +173,8 @@ test("Welcome, Overview, Workspace and Settings pages and browser hooks survive 
     const manifest = await readFile(join(original, "package.json"), "utf8").then(JSON.parse)
     const merged = mergeManifest({ dependencies: { react: "latest stable" } }, manifest, target)
     assert.equal(merged.dependencies["@browser-client/ui"], "workspace:*")
-    if (target !== "admin") {
-      assert.equal(merged.dependencies["@browser-client/browser-agent"], "workspace:*")
-      assert.equal(merged.dependencies["@browser-client/extension-sdk"], "workspace:*")
-    }
+    for (const name of ["@browser-client/browser-agent", "@browser-client/extension-sdk"])
+      assert.equal(merged.dependencies[name], target === "extension" ? "workspace:*" : undefined)
     assert.equal(merged.dependencies.react, "latest stable")
     if (target === "extension") assert.equal(merged.scripts["preview:ui"], "vite --mode preview-ui")
   }
@@ -217,6 +216,54 @@ test("Welcome, Overview, Workspace and Settings pages and browser hooks survive 
       await readFile(join(root, "candidate", target, config), "utf8"),
       await readFile(join(root, "previous", target, config), "utf8"),
     )
+  }
+})
+
+test("new Web instances include the demo source, dependencies and accessibility hook only with an Extension instance", async (t) => {
+  const root = await fixture(t)
+  const source = fileURLToPath(new URL("../../", import.meta.url))
+  for (const path of ["pnpm-workspace.yaml", "packages/ui/components.json", "packages/typescript-config"])
+    await copySource(join(source, path), join(root, path))
+  for (const extension of [false, true]) {
+    const id = extension ? "with-demo" : "standalone"
+    const appPath = `apps/${id}`
+    const candidate = join(root, appPath)
+    const apps: { type: "web" | "admin" | "extension" }[] = [{ type: "admin" }, { type: "web" }]
+    if (extension) apps.push({ type: "extension" })
+    const seed = await applicationSeed(source, "web", apps)
+    const official = { scripts: { build: "next build" } }
+    const prepared = mergeManifest(official, seed.manifest, id, "web")
+    for (const [path, content] of [
+      ["package.json", JSON.stringify(prepared)],
+      ["next.config.ts", "const nextConfig: NextConfig = {}; export default nextConfig;"],
+      ["tsconfig.json", "{}"],
+      ["eslint.config.mjs", "export default defineConfig([])"],
+      ["src/app/page.tsx", "upstream page"],
+    ])
+      await put(candidate, path, content)
+    const app = application(
+      id,
+      { type: "web", port: 3001 },
+      {
+        instanceId: `app-${id}`,
+        type: "web",
+        legacy: false,
+        integrationVersion,
+      },
+    )
+    await integrate(root, id, seed.manifest, prepared, app)
+    await seed.copyTo(candidate)
+    assert.match(await readFile(join(candidate, "src/app/page.tsx"), "utf8"), /Welcome/)
+    assert.equal(await exists(join(candidate, "src/app/extension/page.tsx")), extension)
+    assert.equal(await exists(join(candidate, "src/app/extension/connection.tsx")), extension)
+    for (const file of ["src/components/additional-links.ts", "browser-tests.config.mts"])
+      assert.equal((await readFile(join(candidate, file), "utf8")).includes("/extension"), extension, file)
+    const manifest = JSON.parse(await readFile(join(candidate, "package.json"), "utf8"))
+    const config = await readFile(join(candidate, "next.config.ts"), "utf8")
+    for (const name of ["@browser-client/browser-agent", "@browser-client/extension-sdk"]) {
+      assert.equal(manifest.dependencies[name], extension ? "workspace:*" : undefined)
+      assert.equal(config.includes(JSON.stringify(name)), extension, name)
+    }
   }
 })
 
@@ -308,11 +355,7 @@ test("Next adapter retains upstream CSS settings and removes the nested workspac
   await integrate(root, "web")
   const config = await readFile(join(root, "apps/web/next.config.ts"), "utf8")
   assert(config.includes("upstream-loader"))
-  assert(
-    config.includes(
-      'transpilePackages: ["@browser-client/ui", "@browser-client/browser-agent", "@browser-client/extension-sdk"]',
-    ),
-  )
+  assert(config.includes('transpilePackages: ["@browser-client/ui"]'))
   assert(config.includes('import { withVerificationResources } from "../../scripts/lib/verification-resources.mts"'))
   assert(config.includes("export default withVerificationResources(nextConfig)"))
   assert.equal(await exists(join(root, "apps/web/pnpm-workspace.yaml")), false)

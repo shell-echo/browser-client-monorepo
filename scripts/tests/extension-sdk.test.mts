@@ -19,6 +19,7 @@ import { attachPageAgent, createPageAgent } from "../../packages/extension-sdk/s
 import {
   BridgeError,
   boundedJson,
+  decodeAction,
   decodeIncoming,
   decodeResult,
   decodeSnapshot,
@@ -123,6 +124,69 @@ test("Agent tool adapters share one bounded browser control catalog", async () =
     (error: unknown) => error instanceof BrowserAgentToolError && error.code === "UNKNOWN_TOOL",
   )
   assert.deepEqual(calls, ["page.read", "workspace.get", "page.scroll", "page.observe"])
+})
+
+test("tool adapters and Chrome decoders enforce the same action input boundaries", async () => {
+  const request: Parameters<typeof invokeBrowserAgentTool>[0] = async (method, params) => ({ method, params })
+  const envelope = { v: 1, kind: "request", id: "id", deadline: Date.now() + 1_000 }
+  const url = "https://example.test/"
+  const valid = [
+    { tool: "browser_page_click", method: "page.click", input: { x: 0, y: 32_768 } },
+    { tool: "browser_page_click", method: "page.click", input: { x: 32_768, y: 0.25 } },
+    { tool: "browser_page_keypress", method: "page.keypress", input: { key: "é" } },
+    { tool: "browser_page_keypress", method: "page.keypress", input: { key: "a".repeat(32) } },
+    { tool: "browser_page_navigate", method: "page.navigate", input: { url, confirm: true } },
+    { tool: "browser_page_navigate", method: "page.navigate", input: { url: "http://127.0.0.1/", confirm: true } },
+  ] as const
+  for (const { tool, method, input } of valid) {
+    assert.deepEqual(await invokeBrowserAgentTool(request, tool, input), { method, params: input })
+    assert.equal(decodeIncoming({ ...envelope, method, params: input }).kind, "request")
+    if (method !== "page.navigate") {
+      const action = { action: method.slice("page.".length), ...input }
+      assert.deepEqual(decodeAction(action), action)
+    }
+  }
+  let calls = 0
+  const neverRequest = async () => {
+    calls++
+  }
+  const invalid = [
+    {
+      tool: "browser_page_click",
+      method: "page.click",
+      inputs: [
+        { x: 32_769, y: 1 },
+        { x: 1, y: 32_769 },
+        { x: -0.25, y: 1 },
+      ],
+    },
+    {
+      tool: "browser_page_keypress",
+      method: "page.keypress",
+      inputs: [{ key: "Enter\n" }, { key: "\u0000" }, { key: "" }, { key: "a".repeat(33) }],
+    },
+    {
+      tool: "browser_page_navigate",
+      method: "page.navigate",
+      inputs: ["javascript:alert(1)", "https://user:password@example.test/", "/relative"].map((url) => ({
+        url,
+        confirm: true,
+      })),
+    },
+  ] as const
+  for (const { tool, method, inputs } of invalid) {
+    for (const input of inputs) {
+      await assert.rejects(invokeBrowserAgentTool(neverRequest, tool, input), { code: "INVALID_INPUT" })
+      assert.throws(() => decodeIncoming({ ...envelope, method, params: input }), { code: "PROTOCOL" })
+      if (method !== "page.navigate")
+        assert.throws(() => decodeAction({ action: method.slice("page.".length), ...input }), { code: "PROTOCOL" })
+    }
+  }
+  await assert.rejects(invokeBrowserAgentTool(neverRequest, "browser_page_navigate", { url }), {
+    code: "INVALID_INPUT",
+    message: "Navigation requires confirm=true",
+  })
+  assert.equal(calls, 0)
 })
 
 function pair() {

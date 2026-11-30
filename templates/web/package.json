@@ -13,9 +13,7 @@
     "next": "16.4.5",
     "react": "catalog:",
     "react-dom": "catalog:",
-    "@browser-client/ui": "workspace:*",
-    "@browser-client/browser-agent": "workspace:*",
-    "@browser-client/extension-sdk": "workspace:*"
+    "@browser-client/ui": "workspace:*"
   },
   "devDependencies": {
     "@tailwindcss/turbopack": "4.3.3",

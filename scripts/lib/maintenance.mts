@@ -15,7 +15,7 @@ import {
   type Application,
   type AppDefinition,
 } from "./apps.mts"
-import { readJson, writeJson, integrate } from "./integrate.mts"
+import { applicationSeed, readJson, writeJson, integrate } from "./integrate.mts"
 import {
   copySource,
   exists,
@@ -297,6 +297,7 @@ export async function runMaintenance(
     const resolved = new Map<string, string>()
     const templates: Record<string, PackageManifest> = {},
       previous: Record<string, PackageManifest> = {}
+    const seed = operation.kind === "add" ? await applicationSeed(input, operation.definition.type, apps) : undefined
     const workspacePolicy = await readFile(join(stage, "pnpm-workspace.yaml"), "utf8")
     for (const app of selected) {
       runner.check()
@@ -317,9 +318,7 @@ export async function runMaintenance(
           )
         version = resolved.get(generator)!
       }
-      previous[app.id] = await readJson(
-        join(input, operation.kind === "add" ? `templates/${app.type}` : app.path, "package.json"),
-      )
+      previous[app.id] = seed?.manifest ?? (await readJson(join(input, app.path, "package.json")))
       await rm(join(stage, app.path), { recursive: true, force: true })
       await run(
         [
@@ -349,7 +348,8 @@ export async function runMaintenance(
     versions.dependencies = receipt
     for (const app of selected) {
       await integrate(stage, app.id, previous[app.id], await readJson(join(stage, app.path, "package.json")), app)
-      await preserveApp(join(input, operation.kind === "add" ? `templates/${app.type}` : app.path), join(stage, app.path))
+      if (seed) await seed.copyTo(join(stage, app.path))
+      else await preserveApp(join(input, app.path), join(stage, app.path))
       await writeJson(join(stage, app.path, "app-identity.json"), identityOf(app))
     }
     await writeJson(join(stage, "template-versions.json"), versions)

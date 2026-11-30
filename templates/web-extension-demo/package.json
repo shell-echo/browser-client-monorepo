@@ -1,0 +1,7 @@
+{
+  "private": true,
+  "dependencies": {
+    "@browser-client/browser-agent": "workspace:*",
+    "@browser-client/extension-sdk": "workspace:*"
+  }
+}

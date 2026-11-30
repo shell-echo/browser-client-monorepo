@@ -1,4 +1,10 @@
-export { browserAgentCapabilities, browserAgentDescriptor } from "./capabilities.mts"
+export {
+  browserAgentCapabilities,
+  browserAgentDescriptor,
+  isBrowserClickCoordinate,
+  isBrowserKey,
+  isBrowserNavigationUrl,
+} from "./capabilities.mts"
 export type { BrowserAgentCapability, BrowserAgentDescriptor, BrowserAgentTransport } from "./capabilities.mts"
 export {
   BrowserAgentToolError,

@@ -11,6 +11,7 @@ export interface PackageManifest {
   packageManager?: string
   dependencies?: VersionMap
   devDependencies?: VersionMap
+  optionalDependencies?: VersionMap
   peerDependencies?: VersionMap
   scripts?: VersionMap
   [key: string]: unknown

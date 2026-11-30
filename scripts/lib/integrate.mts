@@ -6,10 +6,32 @@ import { integrateTooling, readConfig } from "./tooling.mts"
 import { applyCatalogs, readCatalogs } from "./catalogs.mts"
 import { integrateGitignore } from "./gitignore.mts"
 import { appTypes, type Application } from "./apps.mts"
+import { copySource, preserveApp } from "./workspace.mts"
 
 export const targets: Target[] = ["web", "admin", "extension"]
 export const readJson = async <T = PackageManifest,>(path: string): Promise<T> => JSON.parse(await readFile(path, "utf8"))
 export const writeJson = (path: string, value: unknown) => writeFile(path, JSON.stringify(value, null, 2) + "\n")
+
+export async function applicationSeed(root: string, type: Target, apps: readonly Pick<Application, "type">[]) {
+  const base = join(root, "templates", type)
+  const extensionDemo = type === "web" && apps.some((app) => app.type === "extension")
+  const demo = join(root, "templates/web-extension-demo")
+  const manifest = await readJson(join(base, "package.json"))
+  if (extensionDemo) {
+    const { dependencies } = await readJson(join(demo, "package.json"))
+    manifest.dependencies = { ...manifest.dependencies, ...dependencies }
+  }
+  return {
+    manifest,
+    async copyTo(target: string) {
+      await preserveApp(base, target)
+      if (extensionDemo) {
+        await copySource(join(demo, "src"), join(target, "src"))
+        await copySource(join(demo, "browser-tests.config.mts"), join(target, "browser-tests.config.mts"))
+      }
+    },
+  }
+}
 
 // Official template dependencies win; app-only dependencies/scripts are retained.
 export function mergeManifest(
@@ -37,7 +59,7 @@ export function mergeManifest(
   }
   delete merged.packageManager
   merged.dependencies["@browser-client/ui"] = "workspace:*"
-  if (type === "web" || type === "extension") {
+  if (type === "extension") {
     merged.dependencies["@browser-client/browser-agent"] = "workspace:*"
     merged.dependencies["@browser-client/extension-sdk"] = "workspace:*"
   }
@@ -94,10 +116,8 @@ export async function integrate(
   // otherwise adding a dependency from apps/web cannot resolve workspace:*.
   await rm(join(app, "pnpm-workspace.yaml"), { force: true })
   const template = await readJson(join(app, "package.json"))
-  await writeJson(
-    join(app, "package.json"),
-    applyCatalogs(prepared ?? mergeManifest(template, previous, target, type), await readCatalogs(root), type),
-  )
+  const manifest = applyCatalogs(prepared ?? mergeManifest(template, previous, target, type), await readCatalogs(root), type)
+  await writeJson(join(app, "package.json"), manifest)
   const ui = await readJson<{ tailwind?: Record<string, unknown> }>(join(root, "packages/ui/components.json"))
   await writeJson(join(app, "components.json"), {
     ...ui,
@@ -112,6 +132,17 @@ export async function integrate(
     },
   })
   if (type === "web") {
+    const dependencies = {
+      ...manifest.dependencies,
+      ...manifest.devDependencies,
+      ...manifest.optionalDependencies,
+      ...manifest.peerDependencies,
+    }
+    const sdk = "@browser-client/extension-sdk"
+    const agent = "@browser-client/browser-agent"
+    const transpilePackages = ["@browser-client/ui"]
+    if (dependencies[agent] || dependencies[sdk]) transpilePackages.push(agent)
+    if (dependencies[sdk]) transpilePackages.push(sdk)
     const file = join(app, "next.config.ts")
     let config = await readFile(file, "utf8")
     config =
@@ -120,7 +151,7 @@ export async function integrate(
     config = replaceRequired(
       config,
       "const nextConfig: NextConfig = {",
-      'const nextConfig: NextConfig = {\n  transpilePackages: ["@browser-client/ui", "@browser-client/browser-agent", "@browser-client/extension-sdk"],',
+      `const nextConfig: NextConfig = {\n  transpilePackages: [${transpilePackages.map((name) => JSON.stringify(name)).join(", ")}],`,
       file,
     )
     // Retain the current official CSS loader and any future template settings.

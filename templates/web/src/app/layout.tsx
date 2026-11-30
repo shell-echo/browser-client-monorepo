@@ -5,7 +5,7 @@ import identity from "../../app-identity.json"
 
 export const metadata: Metadata = {
   title: "Browser Client",
-  description: "A shared workspace for web, admin, and browser extension clients.",
+  description: "A responsive starter built with Next.js and shared UI components.",
 }
 
 export default function RootLayout({ children }: Readonly<{ children: React.ReactNode }>) {

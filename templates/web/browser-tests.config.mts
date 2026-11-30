@@ -1,3 +1,3 @@
-import { verifyWebTemplate } from "../../scripts/lib/web-verification.mts"
-const config = { path: "/", accessibilityPaths: ["/extension"], verify: verifyWebTemplate }
+import { verifyStandaloneWebTemplate } from "../../scripts/lib/web-verification.mts"
+const config = { path: "/", verify: verifyStandaloneWebTemplate }
 export default config

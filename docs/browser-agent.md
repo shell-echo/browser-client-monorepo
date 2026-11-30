@@ -55,6 +55,8 @@ The capability package includes dependency-free schemas for three common Agent i
 
 All three adapters use the same catalog. `invokeBrowserAgentTool` validates each action's bounded input before calling the SDK request function. The adapter does not grant access, retry commands, or bypass the extension's consent, document binding, sensitive-field checks or quota checks.
 
+The tool adapter and Chrome protocol share the input rules for click coordinates, keypress values and navigation URLs. The adapter rejects malformed input with `INVALID_INPUT` before sending a request and reports a missing navigation confirmation separately from an invalid URL.
+
 ## Minimal connection
 
 The Chrome implementation remains the concrete adapter for this repository:

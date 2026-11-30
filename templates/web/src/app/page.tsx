@@ -12,7 +12,7 @@ const features = [
   {
     number: "02",
     title: "A consistent foundation",
-    description: "Shared components keep the web, admin, and extension experiences connected.",
+    description: "Shared components bring consistent styling and interactions to every page.",
   },
   {
     number: "03",
@@ -111,7 +111,6 @@ export default function Home() {
       <footer className="border-t">
         <div className="mx-auto flex max-w-6xl flex-col gap-2 px-4 py-6 text-xs text-muted-foreground sm:flex-row sm:items-center sm:justify-between sm:px-6">
           <span className="font-medium text-foreground">Browser Client</span>
-          <span>Web, admin, and extension. One shared foundation.</span>
         </div>
       </footer>
     </div>

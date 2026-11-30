@@ -1,4 +1,9 @@
-import { browserAgentCapabilities } from "@browser-client/browser-agent"
+import {
+  browserAgentCapabilities,
+  isBrowserClickCoordinate,
+  isBrowserKey,
+  isBrowserNavigationUrl,
+} from "@browser-client/browser-agent"
 import type { BrowserAgentCapability } from "@browser-client/browser-agent"
 
 export const VERSION = 1
@@ -190,12 +195,8 @@ export function decodeIncoming(value: unknown): Incoming {
     case "page.click":
       valid =
         exact(p, ["x", "y", "confirm"]) &&
-        Number.isFinite(p.x) &&
-        Number.isFinite(p.y) &&
-        Number(p.x) >= 0 &&
-        Number(p.x) <= 32_768 &&
-        Number(p.y) >= 0 &&
-        Number(p.y) <= 32_768 &&
+        isBrowserClickCoordinate(p.x) &&
+        isBrowserClickCoordinate(p.y) &&
         (p.confirm === undefined || typeof p.confirm === "boolean")
       break
     case "page.scroll":
@@ -215,28 +216,13 @@ export function decodeIncoming(value: unknown): Incoming {
         (p.replace === undefined || typeof p.replace === "boolean")
       break
     case "page.keypress":
-      valid =
-        exact(p, ["key", "confirm"]) &&
-        typeof p.key === "string" &&
-        p.key.length >= 1 &&
-        p.key.length <= 32 &&
-        /^[\p{L}\p{N}\p{P}\p{S} ]+$/u.test(p.key) &&
-        (p.confirm === undefined || typeof p.confirm === "boolean")
+      valid = exact(p, ["key", "confirm"]) && isBrowserKey(p.key) && (p.confirm === undefined || typeof p.confirm === "boolean")
       break
     case "page.navigate":
       valid =
         exact(p, ["url", "confirm"]) &&
-        typeof p.url === "string" &&
-        p.url.length <= 2_048 &&
-        (p.confirm === undefined || typeof p.confirm === "boolean") &&
-        (() => {
-          try {
-            const url = new URL(p.url)
-            return ["http:", "https:"].includes(url.protocol) && !url.username && !url.password
-          } catch {
-            return false
-          }
-        })()
+        isBrowserNavigationUrl(p.url) &&
+        (p.confirm === undefined || typeof p.confirm === "boolean")
       break
     case "access.request":
       valid =
@@ -337,12 +323,8 @@ export function decodeAction(value: unknown): PageAction {
     case "click":
       if (
         !exact(value, ["action", "x", "y", "confirm"]) ||
-        !Number.isFinite(value.x) ||
-        !Number.isFinite(value.y) ||
-        Number(value.x) < 0 ||
-        Number(value.x) > 32_768 ||
-        Number(value.y) < 0 ||
-        Number(value.y) > 32_768 ||
+        !isBrowserClickCoordinate(value.x) ||
+        !isBrowserClickCoordinate(value.y) ||
         (value.confirm !== undefined && typeof value.confirm !== "boolean")
       )
         fail("PROTOCOL", "Invalid click action")
@@ -370,10 +352,7 @@ export function decodeAction(value: unknown): PageAction {
     case "keypress":
       if (
         !exact(value, ["action", "key", "confirm"]) ||
-        typeof value.key !== "string" ||
-        value.key.length < 1 ||
-        value.key.length > 32 ||
-        !/^[\p{L}\p{N}\p{P}\p{S} ]+$/u.test(value.key) ||
+        !isBrowserKey(value.key) ||
         (value.confirm !== undefined && typeof value.confirm !== "boolean")
       )
         fail("PROTOCOL", "Invalid keypress action")

@@ -3,6 +3,15 @@ import assert from "node:assert/strict"
 import { join } from "node:path"
 import { verifyPageFoundation } from "./client-page-verification.mts"
 
+export async function verifyStandaloneWebTemplate(assertions: BrowserAssertions) {
+  await verifyWebTemplate(assertions)
+  const { page, passed } = assertions
+  assert.equal(await page.locator('a[href="/extension"]').count(), 0, "Standalone Web links to the extension demo")
+  const extensionPage = await page.request.get(new URL("/extension", page.url()).href)
+  assert.equal(extensionPage.status(), 404, "Standalone Web exposes the extension demo route")
+  passed("Standalone Web has no extension navigation or demo route")
+}
+
 export async function verifyWebTemplate({ page, runDir, passed }: BrowserAssertions) {
   assert.equal(await page.title(), "Browser Client")
   await page.getByRole("heading", { name: "Welcome", level: 1, exact: true }).waitFor()

@@ -1,4 +1,5 @@
 import type { BrowserAgentCapability } from "./capabilities.mts"
+import { browserActionLimits, isBrowserClickCoordinate, isBrowserKey, isBrowserNavigationUrl } from "./capabilities.mts"
 
 export type BrowserAgentToolName =
   | "browser_bridge_info"
@@ -82,8 +83,8 @@ const observeSchema = Object.freeze({
 const clickSchema = Object.freeze({
   type: "object",
   properties: Object.freeze({
-    x: { type: "number", minimum: 0, maximum: 32768 },
-    y: { type: "number", minimum: 0, maximum: 32768 },
+    x: { type: "number", minimum: 0, maximum: browserActionLimits.clickCoordinate },
+    y: { type: "number", minimum: 0, maximum: browserActionLimits.clickCoordinate },
     confirm: { type: "boolean", description: "Required for submit, send, purchase, delete and other high-impact controls." },
   }),
   required: ["x", "y"],
@@ -107,7 +108,12 @@ const typeSchema = Object.freeze({
 const keypressSchema = Object.freeze({
   type: "object",
   properties: Object.freeze({
-    key: { type: "string", minLength: 1, maxLength: 32 },
+    key: {
+      type: "string",
+      minLength: 1,
+      maxLength: browserActionLimits.keyLength,
+      description: "A key name or a character. Use letters, numbers, punctuation, symbols or spaces.",
+    },
     confirm: { type: "boolean", description: "Required when Enter would submit a high-impact form." },
   }),
   required: ["key"],
@@ -116,7 +122,12 @@ const keypressSchema = Object.freeze({
 const navigateSchema = Object.freeze({
   type: "object",
   properties: Object.freeze({
-    url: { type: "string", format: "uri", maxLength: 2048 },
+    url: {
+      type: "string",
+      format: "uri",
+      maxLength: browserActionLimits.navigationUrlLength,
+      description: "An HTTP or HTTPS URL without embedded credentials.",
+    },
     confirm: { type: "boolean", description: "Navigation always requires explicit confirmation." },
   }),
   required: ["url", "confirm"],
@@ -234,10 +245,8 @@ function validateInput(item: BrowserAgentToolDefinition, input: unknown): Record
     case "browser_page_click":
       if (
         !exact(value, ["x", "y", "confirm"]) ||
-        !Number.isFinite(value.x) ||
-        !Number.isFinite(value.y) ||
-        Number(value.x) < 0 ||
-        Number(value.y) < 0 ||
+        !isBrowserClickCoordinate(value.x) ||
+        !isBrowserClickCoordinate(value.y) ||
         (value.confirm !== undefined && typeof value.confirm !== "boolean")
       )
         throw new BrowserAgentToolError("INVALID_INPUT", "Invalid click coordinates")
@@ -265,21 +274,15 @@ function validateInput(item: BrowserAgentToolDefinition, input: unknown): Record
     case "browser_page_keypress":
       if (
         !exact(value, ["key", "confirm"]) ||
-        typeof value.key !== "string" ||
-        value.key.length < 1 ||
-        value.key.length > 32 ||
+        !isBrowserKey(value.key) ||
         (value.confirm !== undefined && typeof value.confirm !== "boolean")
       )
         throw new BrowserAgentToolError("INVALID_INPUT", "Invalid keypress")
       break
     case "browser_page_navigate":
-      if (
-        !exact(value, ["url", "confirm"]) ||
-        typeof value.url !== "string" ||
-        value.url.length > 2048 ||
-        value.confirm !== true
-      )
-        throw new BrowserAgentToolError("INVALID_INPUT", "Navigation requires a URL and confirm=true")
+      if (!exact(value, ["url", "confirm"]) || !isBrowserNavigationUrl(value.url))
+        throw new BrowserAgentToolError("INVALID_INPUT", "Use an HTTP or HTTPS URL without embedded credentials")
+      if (value.confirm !== true) throw new BrowserAgentToolError("INVALID_INPUT", "Navigation requires confirm=true")
       break
   }
   return Object.fromEntries(Object.entries(value).filter(([, entry]) => entry !== undefined))
