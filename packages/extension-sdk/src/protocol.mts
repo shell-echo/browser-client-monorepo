@@ -96,30 +96,31 @@ export interface AccessRequest {
   expiresAt: number
   editor?: { id: string; version: number }
 }
-export interface EditorOperation {
-  method: EditorMethod | "editor.write.check" | "editor.write.prepare"
+interface EditorOperationContext {
   reference: EditorReference
   expiresAt: number
   salt: string
-  write?: {
-    action: "insert" | "replace"
-    format: "text" | "rich-text"
-    text: string
-    plainText?: string
-    contentHash?: string
-    revision?: string
-    selectionFingerprint?: string
-  }
-  commit?: { before: string; start: number; end: number; nextRevision: string; nextSelection: string }
 }
+interface EditorWriteContext {
+  action: "insert" | "replace"
+  revision?: string
+  selectionFingerprint?: string
+}
+type ConfirmedEditorWrite = Required<EditorWriteContext> & { text: string }
+export type EditorOperation = EditorOperationContext &
+  (
+    | { method: EditorReadMethod }
+    | { phase: "check"; write: EditorWriteContext }
+    | { phase: "prepare"; write: ConfirmedEditorWrite }
+  )
 export interface EditorRuntime {
   descriptors: readonly EditorAdapterDescriptor[]
   invoke(operation: EditorOperation): Promise<unknown>
 }
-export type EditorCommitOperation = EditorOperation & {
+export interface EditorCommitOperation extends EditorOperationContext {
   method: EditorWriteMethod
-  write: NonNullable<EditorOperation["write"]>
-  commit: NonNullable<EditorOperation["commit"]>
+  write: ConfirmedEditorWrite
+  commit: { before: string; start: number; end: number; nextRevision: string; nextSelection: string }
 }
 export type EditorReadMethod = "editor.state.read" | "editor.selection.read" | "editor.content.read"
 export type EditorWriteMethod = "editor.content.insert" | "editor.content.replace"
@@ -517,6 +518,19 @@ function count(value: unknown, max: number): value is number {
   return typeof value === "number" && Number.isSafeInteger(value) && value >= 0 && value <= max
 }
 
+export function validEditorWriteRange(
+  value: unknown,
+): value is { revision: string; selectionFingerprint: string; start: number; end: number } {
+  return (
+    editorRecord(value, ["revision", "selectionFingerprint", "start", "end"]) &&
+    editorDigest(value.revision) &&
+    editorDigest(value.selectionFingerprint) &&
+    count(value.start, editorLimits.documentChars) &&
+    count(value.end, editorLimits.documentChars) &&
+    value.start <= value.end
+  )
+}
+
 export function validEditorCommitSnapshot(value: unknown): value is EditorCommitOperation["commit"] {
   return (
     editorRecord(value, ["before", "start", "end", "nextRevision", "nextSelection"]) &&
@@ -537,15 +551,11 @@ export function decodeEditorCommit(value: unknown): EditorCommitOperation {
     !validEditorReference(value.reference) ||
     !count(value.expiresAt, Number.MAX_SAFE_INTEGER) ||
     !editorToken(value.salt) ||
-    !editorRecord(value.write, ["action", "format", "text", "plainText", "contentHash", "revision", "selectionFingerprint"]) ||
+    !editorRecord(value.write, ["action", "text", "revision", "selectionFingerprint"]) ||
     value.write.action !== (value.method === "editor.content.insert" ? "insert" : "replace") ||
-    value.write.format !== "text" ||
     typeof value.write.text !== "string" ||
     value.write.text.length > editorLimits.inputChars ||
     value.write.text.includes("\0") ||
-    (value.write.plainText !== undefined &&
-      (typeof value.write.plainText !== "string" || value.write.plainText.length > editorLimits.inputChars)) ||
-    (value.write.contentHash !== undefined && !editorDigest(value.write.contentHash)) ||
     !editorDigest(value.write.revision) ||
     !editorDigest(value.write.selectionFingerprint) ||
     !validEditorCommitSnapshot(value.commit)

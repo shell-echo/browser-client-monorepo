@@ -2,24 +2,42 @@ import {
   editorJsonMatches,
   editorLimits,
   validEditorDescriptor,
-  validEditorMainWorldMethod,
+  editorRecord,
+  validEditorJsonSchema,
+  validEditorReference,
+  editorDigest,
+  editorToken,
 } from "@browser-client/browser-agent"
 import type {
   EditorAdapterDescriptor,
-  EditorMainWorldMethod,
+  EditorJsonSchema,
   EditorReference,
   EditorWriteResult,
 } from "@browser-client/browser-agent"
-import { boundedJson, BridgeError, decodeEditorIdentity, editorMethod, editorWriteMethod } from "./protocol.mts"
-import type { EditorCommitOperation, EditorIdentity, EditorOperation, EditorRuntime } from "./protocol.mts"
+import {
+  boundedJson,
+  BridgeError,
+  decodeEditorIdentity,
+  editorMethod,
+  editorWriteMethod,
+  validEditorCommitSnapshot,
+  validEditorWriteRange,
+} from "./protocol.mts"
+import type { EditorCommitOperation, EditorIdentity, EditorOperation, EditorReadMethod, EditorRuntime } from "./protocol.mts"
+
+export interface EditorMainWorldReadMethod {
+  name: EditorReadMethod
+  inputSchema: EditorJsonSchema
+  outputSchema: EditorJsonSchema
+}
 
 export interface EditorAdapterRegistration {
   descriptor: EditorAdapterDescriptor
-  mainWorldMethods: readonly EditorMainWorldMethod[]
+  mainWorldMethods: readonly EditorMainWorldReadMethod[]
   identity?(): EditorIdentity | null
   isTarget?(element: Element | null): boolean
   commit?(operation: EditorCommitOperation): EditorWriteResult
-  mainWorld?(operation: EditorOperation, limits: typeof editorLimits): unknown | Promise<unknown>
+  mainWorld(operation: EditorOperation, limits: typeof editorLimits): unknown | Promise<unknown>
   errors?: Readonly<Record<string, string>>
 }
 
@@ -49,18 +67,50 @@ function validateRegistry(adapters: readonly EditorAdapterRegistration[]) {
       (adapter) =>
         validEditorDescriptor(adapter.descriptor) &&
         adapter.mainWorldMethods.length > 0 &&
-        adapter.mainWorldMethods.every(validEditorMainWorldMethod) &&
-        adapter.mainWorldMethods.every(({ name, mutating, requiresConfirmation }) => {
-          if (mutating || requiresConfirmation) return false
-          if (name === "editor.write.check" || name === "editor.write.prepare")
-            return adapter.descriptor.capabilities.some(editorWriteMethod)
-          return editorMethod(name) && !editorWriteMethod(name) && adapter.descriptor.capabilities.includes(name)
-        }) &&
+        typeof adapter.mainWorld === "function" &&
+        adapter.mainWorldMethods.every(
+          (method) =>
+            editorRecord(method, ["name", "inputSchema", "outputSchema"]) &&
+            editorMethod(method.name) &&
+            !editorWriteMethod(method.name) &&
+            adapter.descriptor.capabilities.includes(method.name) &&
+            validEditorJsonSchema(method.inputSchema) &&
+            validEditorJsonSchema(method.outputSchema),
+        ) &&
+        adapter.descriptor.capabilities.every((capability) =>
+          editorWriteMethod(capability)
+            ? typeof adapter.commit === "function"
+            : adapter.mainWorldMethods.some(({ name }) => name === capability),
+        ) &&
         new Set(adapter.mainWorldMethods.map((method) => method.name)).size === adapter.mainWorldMethods.length,
     ) ||
     new Set(adapters.map((adapter) => adapter.descriptor.id)).size !== adapters.length
   )
     throw new Error("Invalid editor adapter registry")
+}
+
+function validWritePreparation(operation: Extract<EditorOperation, { phase: string }>) {
+  if (!editorRecord(operation, ["phase", "reference", "expiresAt", "salt", "write"])) return false
+  const { phase, write } = operation
+  if (phase !== "check" && phase !== "prepare") return false
+  if (
+    !editorRecord(
+      write,
+      phase === "check"
+        ? ["action", "revision", "selectionFingerprint"]
+        : ["action", "revision", "selectionFingerprint", "text"],
+    )
+  )
+    return false
+  if (write.action !== "insert" && write.action !== "replace") return false
+  return phase === "check"
+    ? (write.revision === undefined || editorDigest(write.revision)) &&
+        (write.selectionFingerprint === undefined || editorDigest(write.selectionFingerprint))
+    : editorDigest(write.revision) &&
+        editorDigest(write.selectionFingerprint) &&
+        typeof write.text === "string" &&
+        write.text.length <= editorLimits.inputChars &&
+        !write.text.includes("\0")
 }
 
 export function createEditorPageHandlers(adapters: readonly EditorAdapterRegistration[]) {
@@ -106,11 +156,30 @@ export function createEditorRuntime(
   return {
     descriptors: adapters.map((adapter) => adapter.descriptor),
     async invoke(operation) {
+      if (
+        !operation ||
+        !boundedJson(operation) ||
+        !validEditorReference(operation.reference) ||
+        !editorToken(operation.salt) ||
+        !Number.isSafeInteger(operation.expiresAt)
+      )
+        throw new BridgeError("PROTOCOL", "Invalid editor operation context")
       const adapter = adapterFor(adapters, operation.reference)
       if (!adapter) throw new BridgeError("ADAPTER_NOT_FOUND", "No registered adapter matches the document")
-      const method = adapter.mainWorldMethods.find((item) => item.name === operation.method)
-      if (!adapter.mainWorld || !method) throw new BridgeError("UNSUPPORTED", "This editor operation is unavailable")
-      if (!boundedJson(operation) || !editorJsonMatches(method.inputSchema, operation))
+      const method = "method" in operation ? adapter.mainWorldMethods.find((item) => item.name === operation.method) : undefined
+      if ("method" in operation && !method) throw new BridgeError("UNSUPPORTED", "This editor operation is unavailable")
+      if ("phase" in operation) {
+        if (!validWritePreparation(operation)) throw new BridgeError("PROTOCOL", "Invalid editor write preparation")
+        const capability = operation.write.action === "insert" ? "editor.content.insert" : "editor.content.replace"
+        if (!adapter.descriptor.capabilities.includes(capability))
+          throw new BridgeError("UNSUPPORTED", "This editor operation is unavailable")
+        if (operation.phase === "prepare" && operation.write.text.length > adapter.descriptor.maxInputChars)
+          throw new BridgeError("PAYLOAD_TOO_LARGE", "Editor input exceeds adapter limit")
+      } else if (
+        !editorRecord(operation, ["method", "reference", "expiresAt", "salt"]) ||
+        !method ||
+        !editorJsonMatches(method.inputSchema, operation)
+      )
         throw new BridgeError("PROTOCOL", "The registered editor method received an invalid input")
       if (Date.now() >= operation.expiresAt) throw new BridgeError("TIMEOUT", "Editor call expired")
       const result = await execute(adapter, operation)
@@ -127,9 +196,17 @@ export function createEditorRuntime(
           throw new BridgeError(code, adapter.errors[code])
         throw new BridgeError("PROTOCOL", "The registered editor method returned an unknown error")
       }
-      if (!editorJsonMatches(method.outputSchema, result))
+      if (
+        "phase" in operation
+          ? !(operation.phase === "check" ? validEditorWriteRange(result) : validEditorCommitSnapshot(result))
+          : !method || !editorJsonMatches(method.outputSchema, result)
+      )
         throw new BridgeError("PROTOCOL", "The registered editor method returned an invalid result")
-      return operation.method === "editor.state.read" && result && typeof result === "object" && !Array.isArray(result)
+      return "method" in operation &&
+        operation.method === "editor.state.read" &&
+        result &&
+        typeof result === "object" &&
+        !Array.isArray(result)
         ? { ...result, adapter: adapter.descriptor }
         : result
     },
@@ -141,7 +218,6 @@ export function createChromeEditorRuntime(
   scripting: ChromeScripting,
 ): EditorRuntime {
   return createEditorRuntime(adapters, async (adapter, operation) => {
-    if (!adapter.mainWorld) throw new BridgeError("UNSUPPORTED", "This editor operation is unavailable")
     let results: readonly { frameId?: number; documentId?: string; result?: unknown }[]
     try {
       results = await scripting.executeScript({

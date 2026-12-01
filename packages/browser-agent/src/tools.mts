@@ -172,8 +172,6 @@ const editorWriteSchema = Object.freeze({
       properties: {
         format: { type: "string", enum: ["text"] },
         value: { type: "string", maxLength: editorLimits.inputChars },
-        plainText: { type: "string", maxLength: editorLimits.inputChars },
-        contentHash: { type: "string", pattern: "^[a-f0-9]{64}$" },
       },
       required: ["format", "value"],
       additionalProperties: false,
@@ -388,8 +386,6 @@ function validateInput(item: BrowserAgentToolDefinition, input: unknown): Record
     case "browser_editor_content_replace":
       if (!validEditorWriteInput(value, item.name === "browser_editor_content_replace"))
         throw new BrowserAgentToolError("INVALID_INPUT", "Invalid editor write input")
-      if (value.content.format !== "text")
-        throw new BrowserAgentToolError("INVALID_INPUT", "Editor writes currently accept plain text only")
       break
   }
   return Object.fromEntries(Object.entries(value).filter(([, entry]) => entry !== undefined))

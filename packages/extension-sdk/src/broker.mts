@@ -1,10 +1,4 @@
-import {
-  editorCapabilities,
-  editorDigest,
-  editorLimits,
-  editorRecord,
-  validEditorDescriptor,
-} from "@browser-client/browser-agent"
+import { editorCapabilities, editorLimits, validEditorDescriptor } from "@browser-client/browser-agent"
 import type { EditorReference, EditorWriteApproval, EditorWriteInput } from "@browser-client/browser-agent"
 import {
   boundedJson,
@@ -14,6 +8,7 @@ import {
   decodeEditorIdentity,
   decodeEditorCommit,
   validEditorCommitSnapshot,
+  validEditorWriteRange,
   decodeEditorResult,
   editorMethod,
   editorWriteMethod,
@@ -552,7 +547,7 @@ export function createBroker(options: BrokerOptions) {
   function confirmEditorWrite(
     session: Session,
     agent: Session,
-    operation: NonNullable<EditorOperation["write"]>,
+    operation: EditorCommitOperation["write"],
     reference: EditorReference,
     range: { start: number; end: number },
     grant: Grant,
@@ -640,20 +635,11 @@ export function createBroker(options: BrokerOptions) {
       if (target.agent !== agent || !sameReference(target.reference, reference))
         fail("DOCUMENT_CHANGED", "The editor instance changed")
     }
-    const operation = (
-      name: EditorOperation["method"],
-      write?: EditorOperation["write"],
-      commit?: EditorOperation["commit"],
-    ) => ({
-      method: name,
+    const operation = (maxDuration: number) => ({
       reference,
       salt: agent.editorSalt,
-      expiresAt: Math.min(request.deadline, grant.expiresAt, Date.now() + (commit ? 500 : 1_500)),
-      ...(write && { write }),
-      ...(commit && { commit }),
+      expiresAt: Math.min(request.deadline, grant.expiresAt, Date.now() + maxDuration),
     })
-    const run = (name: EditorOperation["method"], write?: EditorOperation["write"]) =>
-      invokeEditor(operation(name, write), signal)
     if (method === "editor.content.read") {
       const now = Date.now()
       const bucket = contentBuckets.get(agent) ?? { tokens: 4, at: now }
@@ -666,44 +652,26 @@ export function createBroker(options: BrokerOptions) {
     let result: unknown
     if (editorWriteMethod(method)) {
       const input = request.params as unknown as EditorWriteInput
-      if (input.content.format !== "text") fail("UNSUPPORTED_FORMAT", "Editor writes currently accept plain text only")
       if (input.content.value.length > descriptor.maxInputChars) fail("PAYLOAD_TOO_LARGE", "Editor input exceeds adapter limit")
       const action = method === "editor.content.insert" ? "insert" : "replace"
       const write = {
         action,
-        format: input.content.format,
-        text: input.content.value,
-        ...(input.content.plainText !== undefined && { plainText: input.content.plainText }),
-        ...(input.content.contentHash !== undefined && { contentHash: input.content.contentHash }),
         ...(input.expectedRevision !== undefined && { revision: input.expectedRevision }),
         ...(input.expectedSelectionFingerprint !== undefined && { selectionFingerprint: input.expectedSelectionFingerprint }),
       } as const
       await guard()
-      const context = await run("editor.write.check", {
-        action,
-        format: write.format,
-        text: "",
-        ...(write.revision !== undefined && { revision: write.revision }),
-        ...(write.selectionFingerprint !== undefined && { selectionFingerprint: write.selectionFingerprint }),
-      })
-      if (
-        !editorRecord(context, ["revision", "selectionFingerprint", "start", "end"]) ||
-        !editorDigest(context.revision) ||
-        !editorDigest(context.selectionFingerprint) ||
-        typeof context.start !== "number" ||
-        !Number.isSafeInteger(context.start) ||
-        context.start < 0 ||
-        typeof context.end !== "number" ||
-        !Number.isSafeInteger(context.end) ||
-        context.end < context.start ||
-        context.end > editorLimits.documentChars
-      )
-        fail("PROTOCOL", "Invalid editor write context")
+      const context = await invokeEditor({ ...operation(1_500), phase: "check", write }, signal)
+      if (!validEditorWriteRange(context)) fail("PROTOCOL", "Invalid editor write context")
       if (write.revision !== undefined && write.revision !== context.revision)
         fail("REVISION_CONFLICT", "Editor content changed; read the current revision again")
       if (write.selectionFingerprint !== undefined && write.selectionFingerprint !== context.selectionFingerprint)
         fail("SELECTION_CONFLICT", "Editor selection changed; read the current selection again")
-      const checked = { ...write, revision: context.revision, selectionFingerprint: context.selectionFingerprint }
+      const checked = {
+        ...write,
+        text: input.content.value,
+        revision: context.revision,
+        selectionFingerprint: context.selectionFingerprint,
+      }
       await guard()
       await confirmEditorWrite(
         session,
@@ -717,7 +685,7 @@ export function createBroker(options: BrokerOptions) {
       )
       await revalidateTarget()
       await guard()
-      const prepared = await run("editor.write.prepare", checked)
+      const prepared = await invokeEditor({ ...operation(1_500), phase: "prepare", write: checked }, signal)
       if (
         !boundedJson(prepared) ||
         !validEditorCommitSnapshot(prepared) ||
@@ -754,7 +722,7 @@ export function createBroker(options: BrokerOptions) {
         fail("PROTOCOL", "Invalid editor commit digest")
       await revalidateTarget()
       await guard()
-      const commit = decodeEditorCommit(operation(method, checked, prepared))
+      const commit = decodeEditorCommit({ ...operation(500), method, write: checked, commit: prepared })
       const message = { v: VERSION, kind: "agent.editor.commit", id: crypto.randomUUID(), operation: commit } as const
       if (!boundedJson(message)) fail("PAYLOAD_TOO_LARGE", "Editor context exceeds the bridge limit")
       let written: unknown
@@ -797,7 +765,10 @@ export function createBroker(options: BrokerOptions) {
           fail("PROTOCOL", "Invalid editor write receipt")
         await revalidateTarget()
         await guard()
-        const state = decodeEditorResult("editor.state.read", await run("editor.state.read"))
+        const state = decodeEditorResult(
+          "editor.state.read",
+          await invokeEditor({ ...operation(1_500), method: "editor.state.read" }, signal),
+        )
         await guard()
         if (!sameReference(state.reference, reference) || state.revision !== revision)
           fail("REVISION_CONFLICT", "Editor changed after writing")
@@ -807,7 +778,7 @@ export function createBroker(options: BrokerOptions) {
       }
     } else {
       await guard()
-      result = await run(method)
+      result = await invokeEditor({ ...operation(1_500), method }, signal)
     }
     await revalidateTarget()
     await guard()

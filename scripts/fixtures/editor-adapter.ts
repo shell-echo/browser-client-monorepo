@@ -45,7 +45,6 @@ function commit(operation: EditorCommitOperation): EditorWriteResult {
     reference.origin !== location.origin
   )
     throw new BridgeError("DOCUMENT_CHANGED", "The target editor instance changed")
-  if (write.format !== "text") throw new BridgeError("UNSUPPORTED", "The fixture accepts text payloads only")
   if (field.dataset.editorReady === "false") throw new BridgeError("EDITOR_NOT_READY", "The editor is not ready")
   if (field.readOnly || field.disabled) throw new BridgeError("NOT_EDITABLE", "The editor is read-only")
   if (field.value !== snapshot.before) throw new BridgeError("REVISION_CONFLICT", "Editor content changed")
@@ -71,7 +70,7 @@ function commit(operation: EditorCommitOperation): EditorWriteResult {
     reference,
     accepted: true,
     action: write.action,
-    previousRevision: write.revision!,
+    previousRevision: write.revision,
     revision: snapshot.nextRevision,
     selectionFingerprint: snapshot.nextSelection,
     length: write.text.length,
@@ -79,7 +78,8 @@ function commit(operation: EditorCommitOperation): EditorWriteResult {
 }
 
 async function mainWorld(operation: EditorOperation, limits: typeof editorLimits) {
-  const { reference, expiresAt, method, write } = operation
+  const { reference, expiresAt } = operation
+  const method = "method" in operation ? operation.method : undefined
   const error = (code: string) => ({ error: code })
   if (Date.now() >= expiresAt || location.origin !== reference.origin || location.pathname !== "/editor")
     return error("DOCUMENT_CHANGED")
@@ -148,14 +148,15 @@ async function mainWorld(operation: EditorOperation, limits: typeof editorLimits
           length: before.length,
         }
   }
-  if (!write || (method !== "editor.write.check" && method !== "editor.write.prepare")) return error("UNSUPPORTED")
+  if (!("phase" in operation)) return error("UNSUPPORTED")
+  const { write } = operation
   if (!ready || field.readOnly || field.disabled) return error("NOT_EDITABLE")
   if (write.revision !== undefined && write.revision !== revision) return error("REVISION_CONFLICT")
   if (write.selectionFingerprint !== undefined && write.selectionFingerprint !== selectionFingerprint)
     return error("SELECTION_CONFLICT")
-  if (method === "editor.write.check") return { revision, selectionFingerprint, start, end }
+  if (operation.phase === "check") return { revision, selectionFingerprint, start, end }
   if (write.revision !== revision || write.selectionFingerprint !== selectionFingerprint) return error("CONFIRMATION_REQUIRED")
-  const text = write.text.replaceAll("\r\n", "\n").replaceAll("\r", "\n")
+  const text = operation.write.text.replaceAll("\r\n", "\n").replaceAll("\r", "\n")
   const from = write.action === "insert" ? end : start
   const after = before.slice(0, from) + text + before.slice(end)
   if (after.length > limits.documentChars) return error("PAYLOAD_TOO_LARGE")
@@ -172,23 +173,7 @@ export const editorAdapter: EditorAdapterRegistration = {
       name,
       inputSchema: { type: "object" as const },
       outputSchema: { type: "object" as const },
-      mutating: false,
-      requiresConfirmation: false,
     })),
-    {
-      name: "editor.write.check",
-      inputSchema: { type: "object" as const },
-      outputSchema: { type: "object" as const },
-      mutating: false,
-      requiresConfirmation: false,
-    },
-    {
-      name: "editor.write.prepare",
-      inputSchema: { type: "object" as const },
-      outputSchema: { type: "object" as const },
-      mutating: false,
-      requiresConfirmation: false,
-    },
   ],
   identity,
   isTarget: (element) => element === findField(),

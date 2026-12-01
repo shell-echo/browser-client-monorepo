@@ -7,6 +7,7 @@ export type {
   EditorWriteInput,
   EditorWriteResult,
 } from "@browser-client/browser-agent"
+import { validEditorWriteInput } from "@browser-client/browser-agent"
 import {
   boundedJson,
   BridgeError,
@@ -327,6 +328,12 @@ export function createClient(options: ClientOptions) {
       options: { signal?: AbortSignal } = {},
     ): Promise<Methods[M]["result"]> {
       if (options.signal?.aborted) throw new BridgeError("CANCELLED", "Request cancelled")
+      if (
+        editorMethod(method) &&
+        editorWriteMethod(method) &&
+        !validEditorWriteInput(params, method === "editor.content.replace")
+      )
+        throw new BridgeError("INVALID_INPUT", "Invalid editor write input")
       if (requests >= 32) throw new BridgeError("BUSY", "Too many queued extension requests")
       requests++
       try {

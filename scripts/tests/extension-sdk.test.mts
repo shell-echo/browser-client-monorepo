@@ -30,6 +30,7 @@ import {
   PORT_NAME,
 } from "../../packages/extension-sdk/src/protocol.mts"
 import type { Capability, EditorCommitOperation, EditorOperation, Port } from "../../packages/extension-sdk/src/protocol.mts"
+import type { EditorAdapterRegistration } from "../../packages/extension-sdk/src/editor.mts"
 import type { BrokerOptions, Sender } from "../../packages/extension-sdk/src/broker.mts"
 
 const extensionId = "a".repeat(32)
@@ -112,9 +113,7 @@ test("editor runtime accepts only registered editor methods and validates bridge
       required: ["ready"],
       additionalProperties: false,
     },
-    mutating: false,
-    requiresConfirmation: false,
-  }
+  } as const
   const adapter = { descriptor, mainWorldMethods: [method], mainWorld: async () => ({}) }
   const operation = { method: "editor.state.read", reference, expiresAt: Date.now() + 1000, salt: "salt" } as const
   let calls = 0
@@ -133,7 +132,16 @@ test("editor runtime accepts only registered editor methods and validates bridge
   await assert.rejects(runtime.invoke({ ...operation, salt: "invalid" }), { code: "PROTOCOL" })
   await assert.rejects(runtime.invoke({ ...operation, expiresAt: 0 }), { code: "TIMEOUT" })
   await assert.rejects(runtime.invoke({ ...operation, method: "editor.content.read" }), { code: "UNSUPPORTED" })
-  await assert.rejects(runtime.invoke({ ...operation, method: "editor.content.replace" }), { code: "UNSUPPORTED" })
+  const preparation = {
+    phase: "check",
+    reference,
+    expiresAt: operation.expiresAt,
+    salt: operation.salt,
+    write: { action: "replace" },
+  } as const
+  await assert.rejects(runtime.invoke(preparation), { code: "UNSUPPORTED" })
+  const reviewWithText = { ...preparation, write: { ...preparation.write, text: "draft" } }
+  await assert.rejects(runtime.invoke(reviewWithText), { code: "PROTOCOL" })
   await assert.rejects(createChromeEditorRuntime([], scripting).invoke(operation), { code: "ADAPTER_NOT_FOUND" })
   assert.equal(calls, 0, "Rejected inputs must never reach Chrome scripting")
   assert.deepEqual(await runtime.invoke(operation), { ready: true, adapter: descriptor })
@@ -141,12 +149,39 @@ test("editor runtime accepts only registered editor methods and validates bridge
     result = invalid
     await assert.rejects(runtime.invoke(operation), { code: "PROTOCOL" })
   }
+  const writeRuntime = createChromeEditorRuntime(
+    [
+      {
+        ...adapter,
+        descriptor: { ...descriptor, capabilities: ["editor.state.read", "editor.content.replace"] },
+        commit: () => assert.fail("The main-world executor must not commit an edit"),
+      },
+    ],
+    scripting,
+  )
+  const revision = "0".repeat(64)
+  const range = { start: 0, end: 1, revision, selectionFingerprint: revision }
+  result = range
+  assert.deepEqual(await writeRuntime.invoke(preparation), range)
+  result = { ...range, end: -1 }
+  await assert.rejects(writeRuntime.invoke(preparation), { code: "PROTOCOL" })
+  const preparedWrite = {
+    ...preparation,
+    phase: "prepare",
+    write: { ...preparation.write, text: "x", revision, selectionFingerprint: revision },
+  } as const
+  const snapshot = { before: "a", start: 0, end: 1, nextRevision: revision, nextSelection: revision }
+  result = snapshot
+  assert.deepEqual(await writeRuntime.invoke(preparedWrite), snapshot)
+  result = { ...snapshot, end: 2 }
+  await assert.rejects(writeRuntime.invoke(preparedWrite), { code: "PROTOCOL" })
   documentId = "different-document"
   await assert.rejects(runtime.invoke(operation), { code: "DOCUMENT_CHANGED" })
-  assert.throws(
-    () => createChromeEditorRuntime([{ ...adapter, mainWorldMethods: [{ ...method, name: "editor.custom" }] }], scripting),
-    /Invalid editor adapter registry/,
-  )
+  const withInternalMethod = {
+    ...adapter,
+    mainWorldMethods: [method, { ...method, name: "editor.write.check" }],
+  } as unknown as EditorAdapterRegistration
+  assert.throws(() => createChromeEditorRuntime([withInternalMethod], scripting), /Invalid editor adapter registry/)
   assert.equal(validEditorJsonSchema({ type: "object", required: null }), false)
   assert.equal(validEditorJsonSchema({ type: "string", maxItems: 4 }), false)
 })
@@ -171,11 +206,10 @@ test("isolated editor commits match the entire instance token", () => {
           name: "editor.state.read",
           inputSchema: { type: "object" },
           outputSchema: { type: "object" },
-          mutating: false,
-          requiresConfirmation: false,
         },
       ],
       identity: () => ({ id: descriptor.id, version: descriptor.version, instance }),
+      mainWorld: () => ({}),
       commit: ({ reference }) => {
         commits++
         return {
@@ -202,7 +236,7 @@ test("isolated editor commits match the entire instance token", () => {
     },
     expiresAt: Date.now() + 1000,
     salt: "salt",
-    write: { action: "replace", format: "text", text: "x", revision, selectionFingerprint: revision },
+    write: { action: "replace", text: "x", revision, selectionFingerprint: revision },
     commit: { before: "a", start: 0, end: 1, nextRevision: revision, nextSelection: revision },
   }
   assert.equal(editorCommit(operation).accepted, true)
@@ -448,6 +482,21 @@ test("editor calls require named grants and trusted confirmation for the exact i
         const revision = await revisionFor(draft)
         const selectionFor = (revision: string, offset: number) => digest(op, ["selection", revision, offset, offset, ""])
         const selectionFingerprint = await selectionFor(revision, draft.length)
+        if ("phase" in op) {
+          if (op.phase === "check") {
+            assert.equal(Object.hasOwn(op.write, "text"), false, "A proposal reached the page before approval")
+            return { revision, selectionFingerprint, start: draft.length, end: draft.length }
+          }
+          const next = draft + op.write.text
+          const nextRevision = await revisionFor(next)
+          return {
+            before: draft,
+            start: draft.length,
+            end: draft.length,
+            nextRevision,
+            nextSelection: await selectionFor(nextRevision, next.length),
+          }
+        }
         switch (op.method) {
           case "editor.state.read":
             if (pauseRead) await new Promise<void>((resolve) => pendingReads.push(resolve))
@@ -462,22 +511,6 @@ test("editor calls require named grants and trusted confirmation for the exact i
               selectionAvailable: true,
               updatedAt: 1,
             }
-          case "editor.write.check":
-            assert.equal(op.write?.text, "", "A proposal reached the page before approval")
-            assert.equal(op.write?.plainText, undefined)
-            assert.equal(op.write?.contentHash, undefined)
-            return { revision, selectionFingerprint, start: draft.length, end: draft.length }
-          case "editor.write.prepare": {
-            const next = draft + op.write!.text
-            const nextRevision = await revisionFor(next)
-            return {
-              before: draft,
-              start: draft.length,
-              end: draft.length,
-              nextRevision,
-              nextSelection: await selectionFor(nextRevision, next.length),
-            }
-          }
           default:
             assert.fail("The runtime cannot read content without a matching test grant")
         }
@@ -497,7 +530,7 @@ test("editor calls require named grants and trusted confirmation for the exact i
           reference: op.reference,
           accepted: true,
           action: op.write.action,
-          previousRevision: op.write.revision!,
+          previousRevision: op.write.revision,
           revision: op.commit.nextRevision,
           selectionFingerprint: op.commit.nextSelection,
           length: op.write.text.length,
@@ -522,7 +555,7 @@ test("editor calls require named grants and trusted confirmation for the exact i
   await assert.rejects(site.request("editor.write.decide", { id: "made-up", allow: true }), { code: "FORBIDDEN" })
   const write = {
     reference: state.reference,
-    content: { format: "text", value: "!", plainText: "!", contentHash: "1".repeat(64) },
+    content: { format: "text", value: "!" },
     confirm: true,
     expectedRevision: state.revision,
   } as const
@@ -545,7 +578,7 @@ test("editor calls require named grants and trusted confirmation for the exact i
     ),
     { code: "INVALID_INPUT" },
   )
-  await assert.rejects(site.request("editor.content.replace", richWrite), { code: "UNSUPPORTED_FORMAT" })
+  await assert.rejects(site.request("editor.content.replace", richWrite as unknown as typeof write), { code: "INVALID_INPUT" })
   assert.equal(calls, callsBeforeRichText)
   assert.deepEqual(await admin.request("editor.write.pending", {}), { writes: [] })
   await assert.rejects(site.request("editor.content.replace", { ...write, expectedRevision: "0".repeat(64) }), {
@@ -622,12 +655,20 @@ test("editor protocol rejects arbitrary selectors, rich text, and unbounded writ
   const request = { v: 1, kind: "request", id: "request", deadline: Date.now() + 1000, method: "editor.content.replace" }
   const params = { reference, confirm: true, expectedRevision: "0".repeat(64), content: { format: "text", value: "safe" } }
   assert.equal(decodeIncoming({ ...request, params }).kind, "request")
+  assert.equal(
+    decodeIncoming({ ...request, params: { ...params, content: { format: "text", value: "<p>Literal text</p>" } } }).kind,
+    "request",
+  )
+  for (const method of ["editor.write.check", "editor.write.prepare"])
+    assert.throws(() => decodeIncoming({ ...request, method, params }), { code: "PROTOCOL" })
   for (const invalid of [
     { ...params, selector: "textarea" },
     { ...params, confirm: false },
     { ...params, expectedRevision: undefined },
     { ...params, reference: { ...reference, origin: origin + "/editor" } },
-    { ...params, content: { format: "rich-text", value: "<script></script>" } },
+    { ...params, content: { format: "rich-text", value: "<p>Draft</p>" } },
+    { ...params, content: { ...params.content, plainText: "safe" } },
+    { ...params, content: { ...params.content, contentHash: "0".repeat(64) } },
     { ...params, content: { format: "text", value: "x".repeat(editorLimits.inputChars + 1) } },
   ])
     assert.throws(() => decodeIncoming({ ...request, params: invalid }), { code: "PROTOCOL" })

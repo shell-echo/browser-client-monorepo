@@ -28,14 +28,6 @@ export type EditorJsonSchema = Readonly<{
   maxLength?: number
 }>
 
-export interface EditorMainWorldMethod {
-  name: string
-  inputSchema: EditorJsonSchema
-  outputSchema: EditorJsonSchema
-  mutating: boolean
-  requiresConfirmation: boolean
-}
-
 export function validEditorJsonSchema(value: unknown, depth = 0): value is EditorJsonSchema {
   if (depth > 8 || !value || Object.getPrototypeOf(value) !== Object.prototype) return false
   const schema = value as Record<string, unknown>
@@ -72,18 +64,6 @@ export function validEditorJsonSchema(value: unknown, depth = 0): value is Edito
     default:
       return false
   }
-}
-
-export function validEditorMainWorldMethod(value: unknown): value is EditorMainWorldMethod {
-  return (
-    editorRecord(value, ["name", "inputSchema", "outputSchema", "mutating", "requiresConfirmation"]) &&
-    typeof value.name === "string" &&
-    /^[a-z][a-z0-9._-]{0,79}$/.test(value.name) &&
-    validEditorJsonSchema(value.inputSchema) &&
-    validEditorJsonSchema(value.outputSchema) &&
-    typeof value.mutating === "boolean" &&
-    typeof value.requiresConfirmation === "boolean"
-  )
 }
 
 export function editorJsonMatches(schema: EditorJsonSchema, value: unknown): boolean {
@@ -154,10 +134,8 @@ export interface EditorContent {
 }
 
 export interface EditorPayload {
-  format: "text" | "rich-text"
+  format: "text"
   value: string
-  plainText?: string
-  contentHash?: string
 }
 
 export interface EditorWriteInput {
@@ -194,9 +172,6 @@ export const editorLimits = Object.freeze({
   outputChars: 8192,
   documentChars: 32768,
   previewChars: 240,
-  richTextNodes: 512,
-  richTextDepth: 12,
-  richTextAttributes: 64,
 })
 
 export function editorRecord(value: unknown, keys: readonly string[]): value is Record<string, unknown> {
@@ -274,41 +249,15 @@ export function validEditorWriteInput(value: unknown, replace: boolean): value i
   return (
     editorRecord(value, ["reference", "content", "expectedRevision", "expectedSelectionFingerprint", "confirm"]) &&
     validEditorReference(value.reference) &&
-    editorRecord(value.content, ["format", "value", "plainText", "contentHash"]) &&
-    (value.content.format === "text" || value.content.format === "rich-text") &&
+    editorRecord(value.content, ["format", "value"]) &&
+    value.content.format === "text" &&
     typeof value.content.value === "string" &&
     value.content.value.length <= editorLimits.inputChars &&
     !value.content.value.includes("\0") &&
-    (value.content.format === "text" || safeRichText(value.content.value)) &&
-    (value.content.plainText === undefined ||
-      (typeof value.content.plainText === "string" && value.content.plainText.length <= editorLimits.inputChars)) &&
-    (value.content.contentHash === undefined || editorDigest(value.content.contentHash)) &&
     (replace
       ? editorDigest(value.expectedRevision)
       : value.expectedRevision === undefined || editorDigest(value.expectedRevision)) &&
     (value.expectedSelectionFingerprint === undefined || editorDigest(value.expectedSelectionFingerprint)) &&
     value.confirm === true
   )
-}
-
-export function safeRichText(value: string): boolean {
-  if (
-    /<\/?script\b|\bon[a-z][\w-]*\s*=|javascript\s*:|<link\b|\bstyle\s*=|(?:src|href)\s*=\s*["'](?:https?:|data:|file:)/i.test(
-      value,
-    )
-  )
-    return false
-  let depth = 0
-  let nodes = 0
-  let attributes = 0
-  for (const token of value.matchAll(/<\/?([a-z][a-z0-9-]*)(?:\s+[^<>]*?)?\s*\/?>/gi)) {
-    nodes++
-    if (nodes > editorLimits.richTextNodes) return false
-    attributes += (token[0].match(/\s+[a-z_:][-\w:.]*(?:\s*=\s*(?:"[^"]*"|'[^']*'|[^\s>]+))?/gi) ?? []).length
-    if (attributes > editorLimits.richTextAttributes) return false
-    if (token[0].startsWith("</")) depth--
-    else if (!token[0].endsWith("/>") && !["br", "hr", "img", "meta", "input"].includes(token[1].toLowerCase())) depth++
-    if (depth < 0 || depth > editorLimits.richTextDepth) return false
-  }
-  return depth === 0
 }
