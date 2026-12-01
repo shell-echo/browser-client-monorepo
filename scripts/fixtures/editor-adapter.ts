@@ -34,15 +34,15 @@ function identity(): EditorIdentity | null {
 }
 
 function commit(operation: EditorCommitOperation): EditorWriteResult {
-  const field = editorElement
   const current = identity()
+  const field = editorElement
   const { commit: snapshot, write, reference, expiresAt } = operation
   if (
     !current ||
     !field ||
     reference.adapterId !== current.id ||
     reference.adapterVersion !== current.version ||
-    !reference.instanceId.endsWith("_" + current.instance)
+    reference.origin !== location.origin
   )
     throw new BridgeError("DOCUMENT_CHANGED", "The target editor instance changed")
   if (write.format !== "text") throw new BridgeError("UNSUPPORTED", "The fixture accepts text payloads only")
@@ -98,6 +98,10 @@ async function mainWorld(operation: EditorOperation, limits: typeof editorLimits
   const revision = await hash(["revision", reference.instanceId, before])
   const selectionFingerprint = await hash(["selection", revision, start, end, before.slice(start, end)])
   const verify = () => {
+    if (Date.now() >= expiresAt) return "TIMEOUT"
+    const current = document.querySelectorAll('textarea[data-browser-client-editor="plain-text-fixture"]')
+    if (location.origin !== reference.origin || location.pathname !== "/editor" || current.length !== 1 || current[0] !== field)
+      return "DOCUMENT_CHANGED"
     if (field.value !== before) return "REVISION_CONFLICT"
     if (field.selectionStart !== start || field.selectionEnd !== end) return "SELECTION_CONFLICT"
     if (ready !== (field.dataset.editorReady !== "false")) return "EDITOR_NOT_READY"
@@ -131,13 +135,14 @@ async function mainWorld(operation: EditorOperation, limits: typeof editorLimits
   }
   if (method === "editor.content.read") {
     const text = before.slice(0, limits.outputChars)
+    const fingerprint = await hash(["content", revision])
     const result = verify()
     return result
       ? error(result)
       : {
           reference,
           text,
-          fingerprint: await hash(["content", revision]),
+          fingerprint,
           revision,
           truncated: text.length < before.length,
           length: before.length,
@@ -163,12 +168,12 @@ async function mainWorld(operation: EditorOperation, limits: typeof editorLimits
 export const editorAdapter: EditorAdapterRegistration = {
   descriptor,
   mainWorldMethods: [
-    ...editorCapabilities.map((name) => ({
+    ...(["editor.state.read", "editor.selection.read", "editor.content.read"] as const).map((name) => ({
       name,
       inputSchema: { type: "object" as const },
       outputSchema: { type: "object" as const },
-      mutating: name.includes("insert") || name.includes("replace"),
-      requiresConfirmation: name.includes("insert") || name.includes("replace"),
+      mutating: false,
+      requiresConfirmation: false,
     })),
     {
       name: "editor.write.check",
@@ -190,6 +195,7 @@ export const editorAdapter: EditorAdapterRegistration = {
   commit,
   mainWorld,
   errors: {
+    ADAPTER_NOT_FOUND: "No registered editor is present",
     DOCUMENT_CHANGED: "The target editor document changed",
     EDITOR_NOT_READY: "The editor is not ready",
     NOT_EDITABLE: "The editor is read-only",
@@ -197,6 +203,8 @@ export const editorAdapter: EditorAdapterRegistration = {
     SELECTION_CONFLICT: "Editor selection changed; read the current selection again",
     CONFIRMATION_REQUIRED: "The confirmed editor context is unavailable",
     PAYLOAD_TOO_LARGE: "Editor content exceeds the configured limit",
+    TIMEOUT: "Editor call expired",
+    UNSUPPORTED: "This editor operation is unavailable",
   },
 }
 

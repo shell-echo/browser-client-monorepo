@@ -170,7 +170,7 @@ const editorWriteSchema = Object.freeze({
     content: {
       type: "object",
       properties: {
-        format: { type: "string", enum: ["text", "rich-text"] },
+        format: { type: "string", enum: ["text"] },
         value: { type: "string", maxLength: editorLimits.inputChars },
         plainText: { type: "string", maxLength: editorLimits.inputChars },
         contentHash: { type: "string", pattern: "^[a-f0-9]{64}$" },
@@ -283,7 +283,7 @@ export const browserAgentToolDefinitions: readonly BrowserAgentToolDefinition[] 
   Object.freeze({
     name: "browser_editor_content_replace",
     description:
-      "Replace the registered selection after user confirmation and a revision check. Reread on conflict or an unknown result. This tool never retries.",
+      "Replace the registered selection with bounded plain text after user confirmation and a revision check. Reread on conflict or an unknown result. This tool never retries.",
     capability: "editor.content.replace",
     method: "editor.content.replace",
     inputSchema: { ...editorWriteSchema, required: [...editorWriteSchema.required, "expectedRevision"] },
@@ -385,10 +385,11 @@ function validateInput(item: BrowserAgentToolDefinition, input: unknown): Record
         throw new BrowserAgentToolError("INVALID_INPUT", "An editor reference is required")
       break
     case "browser_editor_content_insert":
-      if (!validEditorWriteInput(value, false)) throw new BrowserAgentToolError("INVALID_INPUT", "Invalid editor insert input")
-      break
     case "browser_editor_content_replace":
-      if (!validEditorWriteInput(value, true)) throw new BrowserAgentToolError("INVALID_INPUT", "Invalid editor replace input")
+      if (!validEditorWriteInput(value, item.name === "browser_editor_content_replace"))
+        throw new BrowserAgentToolError("INVALID_INPUT", "Invalid editor write input")
+      if (value.content.format !== "text")
+        throw new BrowserAgentToolError("INVALID_INPUT", "Editor writes currently accept plain text only")
       break
   }
   return Object.fromEntries(Object.entries(value).filter(([, entry]) => entry !== undefined))

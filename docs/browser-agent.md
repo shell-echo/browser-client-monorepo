@@ -102,7 +102,7 @@ The extension template ships with an empty reviewed adapter registry. An applica
 Request `editor.state.read` to discover the editor reference. Selection and content reads take that reference, and full-content access is a separate grant. The reference also names an ephemeral editor instance. Read output is capped at 8,192 UTF-16 code units and reports truncation. The reference adapter accepts up to 4,096 UTF-16 code units per write and a document up to 32,768. Full-content reads allow a burst of four per connected editor document and replenish one request every 1.5 seconds. Calls also share the Port and document budgets.
 
 1. Read state and selection. Use the returned document revision and selection fingerprint when preparing the candidate.
-2. Call `editor.content.insert` or `editor.content.replace` with the reference, a bounded payload and `confirm: true`. Replacement requires the expected revision. Insert targets the adapter-defined insertion position.
+2. Call `editor.content.insert` or `editor.content.replace` with the reference, a bounded plain-text payload and `confirm: true`. Replacement requires the expected revision. Insert targets the adapter-defined insertion position.
 3. Review and confirm the proposal in the extension's **Connections** panel. The default SDK write deadline is 30 seconds. The worker binds the approval to that single request, rechecks the target and grant, and verifies the result with a fresh state read.
 4. Reread after a conflict, disconnection, timeout or unknown result. Chrome can finish an already dispatched operation before the worker knows its outcome. The SDK never replays a write.
 

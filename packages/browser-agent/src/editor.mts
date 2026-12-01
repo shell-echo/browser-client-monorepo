@@ -37,43 +37,41 @@ export interface EditorMainWorldMethod {
 }
 
 export function validEditorJsonSchema(value: unknown, depth = 0): value is EditorJsonSchema {
-  if (
-    depth > 8 ||
-    value === null ||
-    typeof value !== "object" ||
-    Array.isArray(value) ||
-    !["object", "array", "string", "number", "boolean", "null"].includes((value as { type?: unknown }).type as string)
-  )
-    return false
-  const schema = value as EditorJsonSchema
-  if (schema.type === "object") {
-    if (
-      schema.properties !== undefined &&
-      (!schema.properties || typeof schema.properties !== "object" || Array.isArray(schema.properties))
-    )
-      return false
-    if (schema.properties && !Object.values(schema.properties).every((child) => validEditorJsonSchema(child, depth + 1)))
-      return false
-    if (schema.required && (!Array.isArray(schema.required) || !schema.required.every((item) => typeof item === "string")))
-      return false
-    if (schema.additionalProperties !== undefined && typeof schema.additionalProperties !== "boolean") return false
-    if (schema.maxProperties !== undefined && (!Number.isSafeInteger(schema.maxProperties) || schema.maxProperties < 0))
+  if (depth > 8 || !value || Object.getPrototypeOf(value) !== Object.prototype) return false
+  const schema = value as Record<string, unknown>
+  const optionalCount = (count: unknown) =>
+    count === undefined || (typeof count === "number" && Number.isSafeInteger(count) && count >= 0)
+  switch (schema.type) {
+    case "object": {
+      const { properties, required, additionalProperties, maxProperties } = schema
+      return (
+        editorRecord(schema, ["type", "properties", "required", "additionalProperties", "maxProperties"]) &&
+        (properties === undefined ||
+          (properties !== null &&
+            Object.getPrototypeOf(properties) === Object.prototype &&
+            Object.values(properties).every((child) => validEditorJsonSchema(child, depth + 1)))) &&
+        (required === undefined ||
+          (Array.isArray(required) &&
+            required.every((key) => typeof key === "string" && !!properties && Object.hasOwn(properties, key)))) &&
+        (additionalProperties === undefined || typeof additionalProperties === "boolean") &&
+        optionalCount(maxProperties)
+      )
+    }
+    case "array":
+      return (
+        editorRecord(schema, ["type", "items", "maxItems"]) &&
+        (schema.items === undefined || validEditorJsonSchema(schema.items, depth + 1)) &&
+        optionalCount(schema.maxItems)
+      )
+    case "string":
+      return editorRecord(schema, ["type", "maxLength"]) && optionalCount(schema.maxLength)
+    case "number":
+    case "boolean":
+    case "null":
+      return editorRecord(schema, ["type"])
+    default:
       return false
   }
-  if (schema.type === "array" && schema.items && !validEditorJsonSchema(schema.items, depth + 1)) return false
-  if (
-    schema.type === "array" &&
-    schema.maxItems !== undefined &&
-    (!Number.isSafeInteger(schema.maxItems) || schema.maxItems < 0)
-  )
-    return false
-  if (
-    schema.type === "string" &&
-    schema.maxLength !== undefined &&
-    (!Number.isSafeInteger(schema.maxLength) || schema.maxLength < 0)
-  )
-    return false
-  return true
 }
 
 export function validEditorMainWorldMethod(value: unknown): value is EditorMainWorldMethod {
@@ -110,7 +108,8 @@ export function editorJsonMatches(schema: EditorJsonSchema, value: unknown): boo
   )
     return false
   return entries.every(
-    ([key, item]) => !schema.properties || !schema.properties[key] || editorJsonMatches(schema.properties[key], item),
+    ([key, item]) =>
+      !schema.properties || !Object.hasOwn(schema.properties, key) || editorJsonMatches(schema.properties[key], item),
   )
 }
 

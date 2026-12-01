@@ -666,6 +666,7 @@ export function createBroker(options: BrokerOptions) {
     let result: unknown
     if (editorWriteMethod(method)) {
       const input = request.params as unknown as EditorWriteInput
+      if (input.content.format !== "text") fail("UNSUPPORTED_FORMAT", "Editor writes currently accept plain text only")
       if (input.content.value.length > descriptor.maxInputChars) fail("PAYLOAD_TOO_LARGE", "Editor input exceeds adapter limit")
       const action = method === "editor.content.insert" ? "insert" : "replace"
       const write = {
@@ -678,7 +679,13 @@ export function createBroker(options: BrokerOptions) {
         ...(input.expectedSelectionFingerprint !== undefined && { selectionFingerprint: input.expectedSelectionFingerprint }),
       } as const
       await guard()
-      const context = await run("editor.write.check", { ...write, text: "" })
+      const context = await run("editor.write.check", {
+        action,
+        format: write.format,
+        text: "",
+        ...(write.revision !== undefined && { revision: write.revision }),
+        ...(write.selectionFingerprint !== undefined && { selectionFingerprint: write.selectionFingerprint }),
+      })
       if (
         !editorRecord(context, ["revision", "selectionFingerprint", "start", "end"]) ||
         !editorDigest(context.revision) ||

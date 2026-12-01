@@ -10,7 +10,7 @@ import type {
   EditorReference,
   EditorWriteResult,
 } from "@browser-client/browser-agent"
-import { BridgeError, editorMethod } from "./protocol.mts"
+import { boundedJson, BridgeError, decodeEditorIdentity, editorMethod, editorWriteMethod } from "./protocol.mts"
 import type { EditorCommitOperation, EditorIdentity, EditorOperation, EditorRuntime } from "./protocol.mts"
 
 export interface EditorAdapterRegistration {
@@ -50,13 +50,15 @@ function validateRegistry(adapters: readonly EditorAdapterRegistration[]) {
         validEditorDescriptor(adapter.descriptor) &&
         adapter.mainWorldMethods.length > 0 &&
         adapter.mainWorldMethods.every(validEditorMainWorldMethod) &&
-        adapter.mainWorldMethods.every(
-          (method) =>
-            editorMethod(method.name) || method.name === "editor.write.check" || method.name === "editor.write.prepare",
-        ) &&
+        adapter.mainWorldMethods.every(({ name, mutating, requiresConfirmation }) => {
+          if (mutating || requiresConfirmation) return false
+          if (name === "editor.write.check" || name === "editor.write.prepare")
+            return adapter.descriptor.capabilities.some(editorWriteMethod)
+          return editorMethod(name) && !editorWriteMethod(name) && adapter.descriptor.capabilities.includes(name)
+        }) &&
         new Set(adapter.mainWorldMethods.map((method) => method.name)).size === adapter.mainWorldMethods.length,
     ) ||
-    new Set(adapters.map((adapter) => `${adapter.descriptor.id}:${adapter.descriptor.version}`)).size !== adapters.length
+    new Set(adapters.map((adapter) => adapter.descriptor.id)).size !== adapters.length
   )
     throw new Error("Invalid editor adapter registry")
 }
@@ -82,7 +84,15 @@ export function createEditorPageHandlers(adapters: readonly EditorAdapterRegistr
     },
     editorCommit(operation: EditorCommitOperation): EditorWriteResult {
       const adapter = adapterFor(adapters, operation.reference)
-      if (!adapter?.commit) throw new BridgeError("UNSUPPORTED", "Editor commit is unavailable")
+      if (!adapter?.commit || !adapter.descriptor.capabilities.includes(operation.method))
+        throw new BridgeError("UNSUPPORTED", "Editor commit is unavailable")
+      const active = findCurrent()
+      const identity = decodeEditorIdentity(active?.identity ?? null)
+      const { instanceId } = operation.reference
+      const separator = instanceId.indexOf("_")
+      if (active?.adapter !== adapter || !identity || separator < 1 || instanceId.slice(separator + 1) !== identity.instance)
+        throw new BridgeError("DOCUMENT_CHANGED", "The target editor instance changed")
+      if (Date.now() >= operation.expiresAt) throw new BridgeError("TIMEOUT", "Editor approval expired")
       return adapter.commit(operation)
     },
   }
@@ -98,15 +108,30 @@ export function createEditorRuntime(
     async invoke(operation) {
       const adapter = adapterFor(adapters, operation.reference)
       if (!adapter) throw new BridgeError("ADAPTER_NOT_FOUND", "No registered adapter matches the document")
-      if (
-        !editorMethod(operation.method) &&
-        operation.method !== "editor.write.check" &&
-        operation.method !== "editor.write.prepare"
-      )
-        throw new BridgeError("UNSUPPORTED", "This editor operation is unavailable")
-      if (!adapter.mainWorld || !adapter.mainWorldMethods.some((method) => method.name === operation.method))
-        throw new BridgeError("UNSUPPORTED", "This editor operation is unavailable")
-      return execute(adapter, operation)
+      const method = adapter.mainWorldMethods.find((item) => item.name === operation.method)
+      if (!adapter.mainWorld || !method) throw new BridgeError("UNSUPPORTED", "This editor operation is unavailable")
+      if (!boundedJson(operation) || !editorJsonMatches(method.inputSchema, operation))
+        throw new BridgeError("PROTOCOL", "The registered editor method received an invalid input")
+      if (Date.now() >= operation.expiresAt) throw new BridgeError("TIMEOUT", "Editor call expired")
+      const result = await execute(adapter, operation)
+      if (Date.now() >= operation.expiresAt) throw new BridgeError("TIMEOUT", "Editor call expired")
+      if (!boundedJson(result)) throw new BridgeError("PROTOCOL", "The registered editor method returned an invalid result")
+      if (result && typeof result === "object" && !Array.isArray(result) && "error" in result) {
+        const code = result.error
+        if (
+          Object.keys(result).length === 1 &&
+          typeof code === "string" &&
+          adapter.errors &&
+          Object.hasOwn(adapter.errors, code)
+        )
+          throw new BridgeError(code, adapter.errors[code])
+        throw new BridgeError("PROTOCOL", "The registered editor method returned an unknown error")
+      }
+      if (!editorJsonMatches(method.outputSchema, result))
+        throw new BridgeError("PROTOCOL", "The registered editor method returned an invalid result")
+      return operation.method === "editor.state.read" && result && typeof result === "object" && !Array.isArray(result)
+        ? { ...result, adapter: adapter.descriptor }
+        : result
     },
   }
 }
@@ -131,18 +156,6 @@ export function createChromeEditorRuntime(
     const [entry] = results
     if (results.length !== 1 || entry?.frameId !== 0 || entry.documentId !== operation.reference.documentId)
       throw new BridgeError("DOCUMENT_CHANGED", "The target editor document changed")
-    const result = entry.result
-    const method = adapter.mainWorldMethods.find((item) => item.name === operation.method)
-    if (!method || !editorJsonMatches(method.inputSchema, operation))
-      throw new BridgeError("PROTOCOL", "The registered editor method received an invalid input")
-    if (result && typeof result === "object" && !Array.isArray(result) && "error" in result) {
-      const code = typeof result.error === "string" ? result.error : "UNSUPPORTED"
-      throw new BridgeError(code, adapter.errors?.[code] ?? "Editor operation failed")
-    }
-    if (!editorJsonMatches(method.outputSchema, result))
-      throw new BridgeError("PROTOCOL", "The registered editor method returned an invalid result")
-    return operation.method === "editor.state.read" && result && typeof result === "object" && !Array.isArray(result)
-      ? { ...result, adapter: adapter.descriptor }
-      : result
+    return entry.result
   })
 }

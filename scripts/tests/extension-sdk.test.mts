@@ -11,6 +11,7 @@ import {
   browserAgentDescriptor,
   editorCapabilities,
   editorLimits,
+  validEditorJsonSchema,
   createLangChainBrowserAgentTools,
   createMcpBrowserAgentTools,
   createOpenAiBrowserAgentTools,
@@ -18,7 +19,7 @@ import {
 } from "../../packages/browser-agent/src/index.mts"
 import { createBroker, identify } from "../../packages/extension-sdk/src/broker.mts"
 import { attachPageAgent, createPageAgent } from "../../packages/extension-sdk/src/agent.mts"
-import { createEditorRuntime } from "../../packages/extension-sdk/src/editor.mts"
+import { createChromeEditorRuntime, createEditorPageHandlers } from "../../packages/extension-sdk/src/editor.mts"
 import {
   BridgeError,
   boundedJson,
@@ -28,7 +29,7 @@ import {
   decodeSnapshot,
   PORT_NAME,
 } from "../../packages/extension-sdk/src/protocol.mts"
-import type { Capability, EditorOperation, Port } from "../../packages/extension-sdk/src/protocol.mts"
+import type { Capability, EditorCommitOperation, EditorOperation, Port } from "../../packages/extension-sdk/src/protocol.mts"
 import type { BrokerOptions, Sender } from "../../packages/extension-sdk/src/broker.mts"
 
 const extensionId = "a".repeat(32)
@@ -104,25 +105,110 @@ test("editor runtime accepts only registered editor methods and validates bridge
   }
   const method = {
     name: "editor.state.read",
-    inputSchema: { type: "object" as const },
-    outputSchema: { type: "object" as const },
+    inputSchema: { type: "object" as const, properties: { salt: { type: "string" as const, maxLength: 4 } } },
+    outputSchema: {
+      type: "object" as const,
+      properties: { ready: { type: "boolean" as const } },
+      required: ["ready"],
+      additionalProperties: false,
+    },
     mutating: false,
     requiresConfirmation: false,
   }
   const adapter = { descriptor, mainWorldMethods: [method], mainWorld: async () => ({}) }
-  const runtime = createEditorRuntime([adapter], async (_adapter, operation) => ({ reference, operation: operation.method }))
-  assert.deepEqual(
-    await runtime.invoke({ method: "editor.state.read", reference, expiresAt: Date.now() + 1000, salt: "salt" }),
-    { reference, operation: "editor.state.read" },
-  )
-  await assert.rejects(
-    runtime.invoke({ method: "editor.content.read", reference, expiresAt: Date.now() + 1000, salt: "salt" }),
-    { code: "UNSUPPORTED" },
-  )
+  const operation = { method: "editor.state.read", reference, expiresAt: Date.now() + 1000, salt: "salt" } as const
+  let calls = 0
+  let result: unknown = { ready: true }
+  let documentId = reference.documentId
+  const scripting: Parameters<typeof createChromeEditorRuntime>[1] = {
+    async executeScript(details) {
+      calls++
+      assert.deepEqual(details.target, { tabId: reference.tabId, documentIds: [reference.documentId] })
+      assert.equal(details.world, "MAIN")
+      assert.equal(details.func, adapter.mainWorld)
+      return [{ frameId: 0, documentId, result }]
+    },
+  }
+  const runtime = createChromeEditorRuntime([adapter], scripting)
+  await assert.rejects(runtime.invoke({ ...operation, salt: "invalid" }), { code: "PROTOCOL" })
+  await assert.rejects(runtime.invoke({ ...operation, expiresAt: 0 }), { code: "TIMEOUT" })
+  await assert.rejects(runtime.invoke({ ...operation, method: "editor.content.read" }), { code: "UNSUPPORTED" })
+  await assert.rejects(runtime.invoke({ ...operation, method: "editor.content.replace" }), { code: "UNSUPPORTED" })
+  await assert.rejects(createChromeEditorRuntime([], scripting).invoke(operation), { code: "ADAPTER_NOT_FOUND" })
+  assert.equal(calls, 0, "Rejected inputs must never reach Chrome scripting")
+  assert.deepEqual(await runtime.invoke(operation), { ready: true, adapter: descriptor })
+  for (const invalid of [{ ready: "yes" }, { ready: true, extra: true }, { error: "FORBIDDEN" }]) {
+    result = invalid
+    await assert.rejects(runtime.invoke(operation), { code: "PROTOCOL" })
+  }
+  documentId = "different-document"
+  await assert.rejects(runtime.invoke(operation), { code: "DOCUMENT_CHANGED" })
   assert.throws(
-    () => createEditorRuntime([{ descriptor, mainWorldMethods: [{ ...method, name: "editor.custom" }] }], async () => ({})),
+    () => createChromeEditorRuntime([{ ...adapter, mainWorldMethods: [{ ...method, name: "editor.custom" }] }], scripting),
     /Invalid editor adapter registry/,
   )
+  assert.equal(validEditorJsonSchema({ type: "object", required: null }), false)
+  assert.equal(validEditorJsonSchema({ type: "string", maxItems: 4 }), false)
+})
+
+test("isolated editor commits match the entire instance token", () => {
+  const descriptor = {
+    id: "runtime-test",
+    version: 1,
+    origins: [origin],
+    capabilities: ["editor.state.read", "editor.content.replace"] as const,
+    maxInputChars: editorLimits.inputChars,
+    maxOutputChars: editorLimits.outputChars,
+  }
+  let instance = "draft_current"
+  let commits = 0
+  const revision = "0".repeat(64)
+  const { editorCommit } = createEditorPageHandlers([
+    {
+      descriptor,
+      mainWorldMethods: [
+        {
+          name: "editor.state.read",
+          inputSchema: { type: "object" },
+          outputSchema: { type: "object" },
+          mutating: false,
+          requiresConfirmation: false,
+        },
+      ],
+      identity: () => ({ id: descriptor.id, version: descriptor.version, instance }),
+      commit: ({ reference }) => {
+        commits++
+        return {
+          reference,
+          accepted: true,
+          action: "replace",
+          previousRevision: revision,
+          revision,
+          selectionFingerprint: revision,
+          length: 1,
+        }
+      },
+    },
+  ])
+  const operation: EditorCommitOperation = {
+    method: "editor.content.replace",
+    reference: {
+      adapterId: descriptor.id,
+      adapterVersion: descriptor.version,
+      origin,
+      tabId: 7,
+      documentId: "document-one",
+      instanceId: "016d91ce-f63d-4876-90b9-ae553b2fae83_draft_current",
+    },
+    expiresAt: Date.now() + 1000,
+    salt: "salt",
+    write: { action: "replace", format: "text", text: "x", revision, selectionFingerprint: revision },
+    commit: { before: "a", start: 0, end: 1, nextRevision: revision, nextSelection: revision },
+  }
+  assert.equal(editorCommit(operation).accepted, true)
+  instance = "current"
+  assert.throws(() => editorCommit(operation), { code: "DOCUMENT_CHANGED" })
+  assert.equal(commits, 1)
 })
 
 test("Agent tool adapters share one bounded browser control catalog", async () => {
@@ -378,6 +464,8 @@ test("editor calls require named grants and trusted confirmation for the exact i
             }
           case "editor.write.check":
             assert.equal(op.write?.text, "", "A proposal reached the page before approval")
+            assert.equal(op.write?.plainText, undefined)
+            assert.equal(op.write?.contentHash, undefined)
             return { revision, selectionFingerprint, start: draft.length, end: draft.length }
           case "editor.write.prepare": {
             const next = draft + op.write!.text
@@ -434,7 +522,7 @@ test("editor calls require named grants and trusted confirmation for the exact i
   await assert.rejects(site.request("editor.write.decide", { id: "made-up", allow: true }), { code: "FORBIDDEN" })
   const write = {
     reference: state.reference,
-    content: { format: "text", value: "!" },
+    content: { format: "text", value: "!", plainText: "!", contentHash: "1".repeat(64) },
     confirm: true,
     expectedRevision: state.revision,
   } as const
@@ -447,6 +535,19 @@ test("editor calls require named grants and trusted confirmation for the exact i
     return assert.fail("The write was not sent for review")
   }
 
+  const callsBeforeRichText = calls
+  const richWrite = { ...write, content: { format: "rich-text", value: "<p>Draft</p>" } } as const
+  await assert.rejects(
+    invokeBrowserAgentTool(
+      async () => assert.fail("The tool dispatched an unsupported format"),
+      "browser_editor_content_replace",
+      richWrite,
+    ),
+    { code: "INVALID_INPUT" },
+  )
+  await assert.rejects(site.request("editor.content.replace", richWrite), { code: "UNSUPPORTED_FORMAT" })
+  assert.equal(calls, callsBeforeRichText)
+  assert.deepEqual(await admin.request("editor.write.pending", {}), { writes: [] })
   await assert.rejects(site.request("editor.content.replace", { ...write, expectedRevision: "0".repeat(64) }), {
     code: "REVISION_CONFLICT",
   })

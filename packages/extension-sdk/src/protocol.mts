@@ -11,7 +11,6 @@ import {
   editorRecord,
   editorToken,
   editorVersion,
-  safeRichText,
   validEditorDescriptor,
   validEditorReference,
   validEditorWriteInput,
@@ -540,11 +539,10 @@ export function decodeEditorCommit(value: unknown): EditorCommitOperation {
     !editorToken(value.salt) ||
     !editorRecord(value.write, ["action", "format", "text", "plainText", "contentHash", "revision", "selectionFingerprint"]) ||
     value.write.action !== (value.method === "editor.content.insert" ? "insert" : "replace") ||
-    (value.write.format !== "text" && value.write.format !== "rich-text") ||
+    value.write.format !== "text" ||
     typeof value.write.text !== "string" ||
     value.write.text.length > editorLimits.inputChars ||
     value.write.text.includes("\0") ||
-    (value.write.format === "rich-text" && !safeRichText(value.write.text)) ||
     (value.write.plainText !== undefined &&
       (typeof value.write.plainText !== "string" || value.write.plainText.length > editorLimits.inputChars)) ||
     (value.write.contentHash !== undefined && !editorDigest(value.write.contentHash)) ||
