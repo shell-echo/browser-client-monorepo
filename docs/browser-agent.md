@@ -27,7 +27,7 @@ The capability package is intentionally small. It does not import React, Chrome 
 - `editor.state.read`: discover a registered editor and its short-lived document reference;
 - `editor.selection.read`: read the bounded selected text and selection fingerprint;
 - `editor.content.read`: read bounded content under a separate authorization;
-- `editor.content.insert` and `editor.content.replace`: propose confirmed plain-text writes guarded by a revision and selection fingerprint;
+- `editor.content.insert` and `editor.content.replace`: propose confirmed writes guarded by a revision and selection fingerprint;
 - `chrome-port`: the default control transport;
 - `document-scoped`: grants are bound to exact origin, tab and document identity.
 
@@ -97,13 +97,13 @@ This separation lets the repository attract both template users and browser-runt
 
 ## Controlled editor foundation
 
-A built-in plain-text reference adapter is registered for the top-level `/editor` acceptance fixture on the configured loopback origins. The public editor contract is product-neutral. The isolated page agent identifies the editor instance. The worker verifies the Port, exact origin, tab, document, adapter version, browser permission and user grant before dispatching a fixed adapter function into Chrome's MAIN world. The adapter registry is extension code. For the reference textarea, the isolated agent commits against its original node in one synchronous step. Page markup supplies an identity hint, and the request schema accepts editor data and references. Arbitrary selectors, script bodies and method paths are outside the editor protocol.
+The extension template ships with an empty reviewed adapter registry. An application adds its own adapter registration for its supported origins and editor API. The public editor contract is product-neutral. The isolated page agent identifies the registered editor instance. The worker verifies the Port, exact origin, tab, document, adapter version, browser permission and user grant before dispatching only a registered method into Chrome's MAIN world. Arbitrary selectors, script bodies and method paths are outside the editor protocol. The repository's browser acceptance uses a disposable local textarea adapter that is injected into the temporary test copy and is not part of the production template.
 
 Request `editor.state.read` to discover the editor reference. Selection and content reads take that reference, and full-content access is a separate grant. The reference also names an ephemeral editor instance. Read output is capped at 8,192 UTF-16 code units and reports truncation. The reference adapter accepts up to 4,096 UTF-16 code units per write and a document up to 32,768. Full-content reads allow a burst of four per connected editor document and replenish one request every 1.5 seconds. Calls also share the Port and document budgets.
 
 1. Read state and selection. Use the returned document revision and selection fingerprint when preparing the candidate.
-2. Call `editor.content.insert` or `editor.content.replace` with the reference, plain-text payload and `confirm: true`. Replacement requires the expected revision. Insert targets the end of the current selection.
+2. Call `editor.content.insert` or `editor.content.replace` with the reference, a bounded payload and `confirm: true`. Replacement requires the expected revision. Insert targets the adapter-defined insertion position.
 3. Review and confirm the proposal in the extension's **Connections** panel. The default SDK write deadline is 30 seconds. The worker binds the approval to that single request, rechecks the target and grant, and verifies the result with a fresh state read.
 4. Reread after a conflict, disconnection, timeout or unknown result. Chrome can finish an already dispatched operation before the worker knows its outcome. The SDK never replays a write.
 
-MCP, OpenAI and LangChain tool definitions share the five editor methods. The current adapter uses plain text. Event subscriptions, rich text and product integrations are later phases. The local fixture and production-extension test are wired into `pnpm test:extension extension`. The fixture checks separate content authorization, confirmation, insertion, replacement, content and selection conflicts, readiness, and navigation.
+MCP, OpenAI and LangChain tool definitions share the five editor methods. The disposable local fixture uses a plain-text textarea to exercise the contract. Event subscriptions, rich text and product integrations are later phases. The fixture and production-extension test are wired into `pnpm test:extension extension`. The fixture checks separate content authorization, confirmation, insertion, replacement, content and selection conflicts, readiness, and navigation.

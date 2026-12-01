@@ -267,7 +267,7 @@ export const browserAgentToolDefinitions: readonly BrowserAgentToolDefinition[] 
   }),
   Object.freeze({
     name: "browser_editor_content_read",
-    description: "Read bounded plain-text content from a separately approved editor with a revision and fingerprint.",
+    description: "Read bounded content from a separately approved editor with a revision and fingerprint.",
     capability: "editor.content.read",
     method: "editor.content.read",
     inputSchema: editorReadSchema,

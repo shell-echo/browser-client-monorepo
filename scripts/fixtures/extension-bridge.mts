@@ -10,7 +10,7 @@ const editorHtml = `<!doctype html>
 <html lang="en"><head><meta charset="utf-8"><title>Editor fixture</title></head>
 <body><main><h1>Editor fixture</h1>
 <label for="editor">Draft</label>
-<textarea id="editor" data-browser-client-editor="plain-text" data-adapter-version="1">Alpha beta gamma</textarea>
+<textarea id="editor" data-browser-client-editor="plain-text-fixture">Alpha beta gamma</textarea>
 </main><script type="module" src="/fixture.js"></script></body></html>`
 const fixture = `import { createClient, chromeTransport } from "/sdk/client.mts";
 window.__bridgeTest = {

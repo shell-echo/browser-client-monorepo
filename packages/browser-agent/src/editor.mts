@@ -17,6 +17,103 @@ export interface EditorAdapterDescriptor {
   maxOutputChars: number
 }
 
+export type EditorJsonSchema = Readonly<{
+  type: "object" | "array" | "string" | "number" | "boolean" | "null"
+  properties?: Readonly<Record<string, EditorJsonSchema>>
+  required?: readonly string[]
+  items?: EditorJsonSchema
+  additionalProperties?: boolean
+  maxProperties?: number
+  maxItems?: number
+  maxLength?: number
+}>
+
+export interface EditorMainWorldMethod {
+  name: string
+  inputSchema: EditorJsonSchema
+  outputSchema: EditorJsonSchema
+  mutating: boolean
+  requiresConfirmation: boolean
+}
+
+export function validEditorJsonSchema(value: unknown, depth = 0): value is EditorJsonSchema {
+  if (
+    depth > 8 ||
+    value === null ||
+    typeof value !== "object" ||
+    Array.isArray(value) ||
+    !["object", "array", "string", "number", "boolean", "null"].includes((value as { type?: unknown }).type as string)
+  )
+    return false
+  const schema = value as EditorJsonSchema
+  if (schema.type === "object") {
+    if (
+      schema.properties !== undefined &&
+      (!schema.properties || typeof schema.properties !== "object" || Array.isArray(schema.properties))
+    )
+      return false
+    if (schema.properties && !Object.values(schema.properties).every((child) => validEditorJsonSchema(child, depth + 1)))
+      return false
+    if (schema.required && (!Array.isArray(schema.required) || !schema.required.every((item) => typeof item === "string")))
+      return false
+    if (schema.additionalProperties !== undefined && typeof schema.additionalProperties !== "boolean") return false
+    if (schema.maxProperties !== undefined && (!Number.isSafeInteger(schema.maxProperties) || schema.maxProperties < 0))
+      return false
+  }
+  if (schema.type === "array" && schema.items && !validEditorJsonSchema(schema.items, depth + 1)) return false
+  if (
+    schema.type === "array" &&
+    schema.maxItems !== undefined &&
+    (!Number.isSafeInteger(schema.maxItems) || schema.maxItems < 0)
+  )
+    return false
+  if (
+    schema.type === "string" &&
+    schema.maxLength !== undefined &&
+    (!Number.isSafeInteger(schema.maxLength) || schema.maxLength < 0)
+  )
+    return false
+  return true
+}
+
+export function validEditorMainWorldMethod(value: unknown): value is EditorMainWorldMethod {
+  return (
+    editorRecord(value, ["name", "inputSchema", "outputSchema", "mutating", "requiresConfirmation"]) &&
+    typeof value.name === "string" &&
+    /^[a-z][a-z0-9._-]{0,79}$/.test(value.name) &&
+    validEditorJsonSchema(value.inputSchema) &&
+    validEditorJsonSchema(value.outputSchema) &&
+    typeof value.mutating === "boolean" &&
+    typeof value.requiresConfirmation === "boolean"
+  )
+}
+
+export function editorJsonMatches(schema: EditorJsonSchema, value: unknown): boolean {
+  if (schema.type === "null") return value === null
+  if (schema.type === "string")
+    return typeof value === "string" && (schema.maxLength === undefined || value.length <= schema.maxLength)
+  if (schema.type === "number") return typeof value === "number" && Number.isFinite(value)
+  if (schema.type === "boolean") return typeof value === "boolean"
+  if (schema.type === "array")
+    return (
+      Array.isArray(value) &&
+      (schema.maxItems === undefined || value.length <= schema.maxItems) &&
+      (!schema.items || value.every((item) => editorJsonMatches(schema.items!, item)))
+    )
+  if (value === null || typeof value !== "object" || Array.isArray(value)) return false
+  const entries = Object.entries(value)
+  if (schema.maxProperties !== undefined && entries.length > schema.maxProperties) return false
+  if (schema.required && schema.required.some((key) => !Object.hasOwn(value, key))) return false
+  if (
+    schema.additionalProperties === false &&
+    entries.some(([key]) => !schema.properties || !Object.hasOwn(schema.properties, key))
+  )
+    return false
+  return entries.every(
+    ([key, item]) => !schema.properties || !schema.properties[key] || editorJsonMatches(schema.properties[key], item),
+  )
+}
+
 export interface EditorReference {
   adapterId: string
   adapterVersion: number

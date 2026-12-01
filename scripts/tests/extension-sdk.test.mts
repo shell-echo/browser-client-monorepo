@@ -18,6 +18,7 @@ import {
 } from "../../packages/browser-agent/src/index.mts"
 import { createBroker, identify } from "../../packages/extension-sdk/src/broker.mts"
 import { attachPageAgent, createPageAgent } from "../../packages/extension-sdk/src/agent.mts"
+import { createEditorRuntime } from "../../packages/extension-sdk/src/editor.mts"
 import {
   BridgeError,
   boundedJson,
@@ -82,6 +83,46 @@ test("public capability package keeps a stable workspace export boundary", async
   })
   for (const file of ["src/index.mts", "src/capabilities.mts", "src/editor.mts", "src/tools.mts"])
     assert((await readFile(join(root, file))).length > 0)
+})
+
+test("editor runtime accepts only registered editor methods and validates bridge results", async () => {
+  const descriptor = {
+    id: "runtime-test",
+    version: 1,
+    origins: [origin],
+    capabilities: ["editor.state.read"] as const,
+    maxInputChars: editorLimits.inputChars,
+    maxOutputChars: editorLimits.outputChars,
+  }
+  const reference = {
+    adapterId: descriptor.id,
+    adapterVersion: descriptor.version,
+    tabId: 7,
+    documentId: "document-one",
+    origin,
+    instanceId: "instance",
+  }
+  const method = {
+    name: "editor.state.read",
+    inputSchema: { type: "object" as const },
+    outputSchema: { type: "object" as const },
+    mutating: false,
+    requiresConfirmation: false,
+  }
+  const adapter = { descriptor, mainWorldMethods: [method], mainWorld: async () => ({}) }
+  const runtime = createEditorRuntime([adapter], async (_adapter, operation) => ({ reference, operation: operation.method }))
+  assert.deepEqual(
+    await runtime.invoke({ method: "editor.state.read", reference, expiresAt: Date.now() + 1000, salt: "salt" }),
+    { reference, operation: "editor.state.read" },
+  )
+  await assert.rejects(
+    runtime.invoke({ method: "editor.content.read", reference, expiresAt: Date.now() + 1000, salt: "salt" }),
+    { code: "UNSUPPORTED" },
+  )
+  assert.throws(
+    () => createEditorRuntime([{ descriptor, mainWorldMethods: [{ ...method, name: "editor.custom" }] }], async () => ({})),
+    /Invalid editor adapter registry/,
+  )
 })
 
 test("Agent tool adapters share one bounded browser control catalog", async () => {
@@ -1142,9 +1183,12 @@ test("content entry retains its reconnect hook across persisted pagehide and pag
   await mkdir(sdk, { recursive: true })
   await writeFile(
     join(sdk, "package.json"),
-    JSON.stringify({ type: "module", exports: { "./agent": "./agent.mjs", "./protocol": "./protocol.mjs" } }),
+    JSON.stringify({
+      type: "module",
+      exports: { "./agent": "./agent.mjs", "./protocol": "./protocol.mjs", "./editor": "./editor.mjs" },
+    }),
   )
-  for (const name of ["agent", "protocol"]) {
+  for (const name of ["agent", "protocol", "editor"]) {
     await writeFile(
       join(sdk, `${name}.mjs`),
       `export * from ${JSON.stringify(new URL(`../../packages/extension-sdk/src/${name}.mts`, import.meta.url).href)}\n`,
@@ -1159,8 +1203,8 @@ test("content entry retains its reconnect hook across persisted pagehide and pag
   )
   await mkdir(join(root, "lib"))
   await writeFile(
-    join(root, "lib/editor-adapter.ts"),
-    await readFile(new URL("../../templates/extension/src/lib/editor-adapter.ts", import.meta.url)),
+    join(root, "lib/editor-adapters.ts"),
+    await readFile(new URL("../fixtures/editor-adapter.ts", import.meta.url)),
   )
   await writeFile(
     join(root, "content.ts"),

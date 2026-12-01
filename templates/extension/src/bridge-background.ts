@@ -2,12 +2,13 @@ import { createBroker } from "@browser-client/extension-sdk/broker"
 import { PORT_NAME } from "@browser-client/extension-sdk/protocol"
 import { webOrigins } from "./bridge-policy"
 import { readWorkspaceName, validateWorkspaceName } from "./lib/settings"
-import { editorRuntime } from "./lib/editor-adapter.ts"
+import { createChromeEditorRuntime } from "@browser-client/extension-sdk/editor"
+import { editorAdapters } from "./lib/editor-adapters.ts"
 
 const grantKey = `bridge:grants:v1:${chrome.extension.inIncognitoContext ? "private" : "regular"}`
 const broker = createBroker({
   instance: chrome.runtime.id,
-  editor: editorRuntime,
+  editor: createChromeEditorRuntime(editorAdapters, chrome.scripting),
   policy: { extensionId: chrome.runtime.id, origins: webOrigins, incognito: chrome.extension.inIncognitoContext },
   loadGrants: async () => (await chrome.storage.session.get(grantKey))[grantKey],
   saveGrants: async (value) => {

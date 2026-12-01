@@ -10,6 +10,7 @@ import {
 
 export default {
   verifyPage: verifyExtensionPage,
+  editorFixture: true,
   communicationOrigin: "http://127.0.0.1:3000",
   async verifyConnections(context) {
     await verifyExtensionBridge(context)

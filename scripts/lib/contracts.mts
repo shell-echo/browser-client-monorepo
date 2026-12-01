@@ -189,6 +189,7 @@ export interface BrowserConfig {
     verifyBackground(context: { page: Page; until: Until }): void | Promise<void>
     verifyInteractions?(context: { popup: Page; options: Page; until: Until; runDir: string; profile: string }): Promise<void>
     verifyPreview?(context: { page: Page; until: Until; runDir: string }): Promise<void>
+    editorFixture?: boolean
     communicationOrigin?: string
     verifyConnections?(context: {
       context: BrowserContext

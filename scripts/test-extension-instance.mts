@@ -40,6 +40,7 @@ const runner = createVerificationRunner({
 const { start, run, until, phase } = runner
 let server: CommandHandle | undefined, context: BrowserContext | undefined
 let config: { extension: BrowserConfig["extension"] }
+const sourceConfig = await loadApplicationBrowserConfig(root, selected)
 const removeSignalHandlers = handleCancellation(runner, () => {
   console.error("Cancellation requested; closing the browser and test processes.")
   void context?.close().catch(() => {})
@@ -122,6 +123,14 @@ try {
   await phase("Source copy", async () => {
     for (const name of await readdir(root)) {
       if (!ignored(name)) await copySource(join(root, name), join(workspace, name), { root })
+    }
+    if (sourceConfig.extension?.editorFixture) {
+      // The production template has no editor adapter. Browser acceptance adds
+      // a local, reviewed fixture adapter only inside this disposable workspace.
+      await writeFile(
+        join(app, "src/lib/editor-adapters.ts"),
+        `${await readFile(join(root, "scripts/fixtures/editor-adapter.ts"), "utf8")}\n`,
+      )
     }
   })
   await run("git", ["init", "--quiet"], "git.log")

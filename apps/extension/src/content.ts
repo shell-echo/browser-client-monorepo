@@ -1,7 +1,7 @@
 import { createPageAgent } from "@browser-client/extension-sdk/agent"
 import { BridgeError, PORT_NAME } from "@browser-client/extension-sdk/protocol"
 import type { PageAction, PageActionResult, PageInfo, PageObservation } from "@browser-client/extension-sdk/protocol"
-import { editorCommit, editorIdentity, isRegisteredEditorTarget } from "./lib/editor-adapter.ts"
+import { editorCommit, editorIdentity, isRegisteredEditorTarget } from "./lib/editor-adapters.ts"
 
 // ISOLATED world only. No window.postMessage/CustomEvent bridge into page scripts.
 const scope = globalThis as typeof globalThis & { __browserClientPageAgent?: { connect(): void } }
