@@ -845,9 +845,8 @@
           }
         ],
         "strictLatest": false,
-        "version": "8.4.0",
-        "reasons": [],
-        "origin": "Existing verified lockfile baseline; latest was not queried during policy migration."
+        "version": "8.5.1",
+        "reasons": ["Security fixes for GHSA-2rq8-3rm6-2w8f and GHSA-qhgm-jj2j-75wj."]
       },
       {
         "id": "catalog:tooling:typescript",

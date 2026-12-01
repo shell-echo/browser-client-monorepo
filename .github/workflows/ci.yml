@@ -35,16 +35,19 @@ jobs:
       - name: Run check
         run: |
           set -o pipefail
-          pnpm check 2>&1 | tee check.log
-          status=${PIPESTATUS[0]}
-          if [ "$status" -ne 0 ]; then
+          # Maintenance tests fingerprint the source tree during this command.
+          check_log="$RUNNER_TEMP/browser-client-check.log"
+          if pnpm check 2>&1 | tee "$check_log"; then
+            exit 0
+          else
+            status=$?
             while IFS= read -r line; do
               [ -z "$line" ] && continue
               line=${line//'%'/'%25'}
               line=${line//$'\r'/'%0D'}
               line=${line//$'\n'/'%0A'}
               printf '::error title=pnpm check::%s\n' "$line"
-            done < <(tail -n 80 check.log)
+            done < <(tail -n 80 "$check_log")
             exit "$status"
           fi
       - run: pnpm audit:security

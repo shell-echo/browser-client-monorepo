@@ -69,6 +69,7 @@ patchedDependencies:
 # is limited to the v10 range; older v3 consumers retain their compatible API.
 overrides:
   "@hono/node-server": 2.1.6
+  "cross-spawn@^7.0.0": 7.1.0
   hono: 4.13.16
   "minimatch@^10.2.4": 11.0.1
 
