@@ -105,16 +105,22 @@ const server = createServer((request, response) => {
       response.end(await readFile(new URL(name, source)))
       return
     }
+    if (url.pathname === "/sdk/browser-agent.mts") {
+      response.setHeader("Content-Type", "text/javascript; charset=utf-8")
+      response.end('export * from "./capabilities.mts"; export * from "./editor.mts";')
+      return
+    }
     const modules: Record<string, string> = {
       "/sdk/client.mts": "packages/extension-sdk/src/client.mts",
       "/sdk/protocol.mts": "packages/extension-sdk/src/protocol.mts",
       "/sdk/capabilities.mts": "packages/browser-agent/src/capabilities.mts",
+      "/sdk/editor.mts": "packages/browser-agent/src/editor.mts",
       "/sdk/tools.mts": "packages/browser-agent/src/tools.mts",
     }
     if (modules[url.pathname]) {
       const text = (await readFile(join(root, modules[url.pathname]), "utf8")).replaceAll(
         '"@browser-client/browser-agent"',
-        '"/sdk/capabilities.mts"',
+        '"/sdk/browser-agent.mts"',
       )
       response.setHeader("Content-Type", "text/javascript; charset=utf-8")
       response.end(stripTypeScriptTypes(text, { mode: "strip" }))

@@ -1,5 +1,6 @@
 import { createPageAgent } from "@browser-client/extension-sdk/agent"
 import { PORT_NAME } from "@browser-client/extension-sdk/protocol"
+import { editorCommit, editorIdentity } from "./lib/editor-adapter.ts"
 
 // ISOLATED world only. No window.postMessage/CustomEvent bridge into page scripts.
 const scope = globalThis as typeof globalThis & { __browserClientPageAgent?: { connect(): void } }
@@ -16,6 +17,8 @@ if (!scope.__browserClientPageAgent) {
       })
       return port
     },
+    editorIdentity,
+    editorCommit,
     read: () => ({
       title: document.title.slice(0, 512),
       url: `${location.origin}${location.pathname}`.slice(0, 2048),

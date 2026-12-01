@@ -6,6 +6,12 @@ const port = Number(process.argv[2])
 if (!Number.isSafeInteger(port) || port < 1024 || port > 65535) throw new Error("Invalid fixture port")
 const html =
   '<!doctype html><html lang="en"><head><meta charset="utf-8"><title>Bridge fixture</title></head><body><main><h1>Bridge fixture</h1><p id="selection">Selected through the isolated agent</p></main><script type="module" src="/fixture.js"></script></body></html>'
+const editorHtml = `<!doctype html>
+<html lang="en"><head><meta charset="utf-8"><title>Editor fixture</title></head>
+<body><main><h1>Editor fixture</h1>
+<label for="editor">Draft</label>
+<textarea id="editor" data-browser-client-editor="plain-text" data-adapter-version="1">Alpha beta gamma</textarea>
+</main><script type="module" src="/fixture.js"></script></body></html>`
 const fixture = `import { createClient, chromeTransport } from "/sdk/client.mts";
 window.__bridgeTest = {
   client: null, access: [], values: [],
@@ -30,9 +36,9 @@ const server = createServer((request, response) => {
     const path = new URL(request.url ?? "/", `http://127.0.0.1:${port}`).pathname
     response.setHeader("Cache-Control", "no-store")
     response.setHeader("Content-Security-Policy", "default-src 'self'; script-src 'self'; object-src 'none'")
-    if (path === "/") {
+    if (path === "/" || path === "/editor") {
       response.setHeader("Content-Type", "text/html; charset=utf-8")
-      response.end(html)
+      response.end(path === "/editor" ? editorHtml : html)
       return
     }
     if (path === "/fixture.js") {
@@ -54,7 +60,12 @@ const server = createServer((request, response) => {
       return
     }
     if (path === "/sdk/browser-agent.mts") {
-      const source = await readFile(new URL("../../packages/browser-agent/src/capabilities.mts", import.meta.url), "utf8")
+      response.setHeader("Content-Type", "text/javascript; charset=utf-8")
+      response.end('export * from "./capabilities.mts"; export * from "./editor.mts";')
+      return
+    }
+    if (path === "/sdk/capabilities.mts" || path === "/sdk/editor.mts") {
+      const source = await readFile(new URL(`../../packages/browser-agent/src/${path.slice(5)}`, import.meta.url), "utf8")
       response.setHeader("Content-Type", "text/javascript; charset=utf-8")
       response.end(stripTypeScriptTypes(source, { mode: "strip" }))
       return

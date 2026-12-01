@@ -1,8 +1,19 @@
+export type {
+  EditorContent,
+  EditorReference,
+  EditorSelection,
+  EditorState,
+  EditorWriteApproval,
+  EditorWriteInput,
+  EditorWriteResult,
+} from "@browser-client/browser-agent"
 import {
   boundedJson,
   BridgeError,
   decodeResult,
   decodeSnapshot,
+  editorMethod,
+  editorWriteMethod,
   identifier,
   PORT_NAME,
   record,
@@ -65,14 +76,25 @@ export function createClient(options: ClientOptions) {
       }
     }
   }
+  function editorRetryHint(method: Method) {
+    return editorMethod(method) && editorWriteMethod(method)
+      ? " Editor write outcome may be unknown. Reread before editing again."
+      : ""
+  }
   function settle(id: string, value: unknown, error?: Error) {
     const entry = pending.get(id)
     if (!entry) return
     pending.delete(id)
     clearTimeout(entry.timer)
     entry.abort?.()
-    if (error) entry.reject(error)
-    else entry.resolve(value)
+    if (error) {
+      const hint = editorRetryHint(entry.method)
+      entry.reject(
+        hint && error instanceof BridgeError && ["TIMEOUT", "CANCELLED", "DISCONNECTED", "CLOSED"].includes(error.code)
+          ? new BridgeError(error.code, error.message + hint)
+          : error,
+      )
+    } else entry.resolve(value)
   }
   function schedule() {
     if (!options.reconnect || !subscriptions.size || state === "closed" || reconnectTimer || attempts >= 5) return
@@ -169,7 +191,8 @@ export function createClient(options: ClientOptions) {
     if (pending.size >= 32) return Promise.reject(new BridgeError("BUSY", "Too many pending extension requests"))
     if (signal?.aborted) return Promise.reject(new BridgeError("CANCELLED", "Request cancelled"))
     const id = `${prefix}_${++counter}`
-    const timeout = Math.min(Math.max(options.timeoutMs ?? 10_000, 100), 30_000)
+    const defaultTimeout = editorMethod(method) && editorWriteMethod(method) ? 30_000 : 10_000
+    const timeout = Math.min(Math.max(options.timeoutMs ?? defaultTimeout, 100), 30_000)
     const normalizedParams = record(params)
       ? Object.fromEntries(Object.entries(params).filter(([, value]) => value !== undefined))
       : params

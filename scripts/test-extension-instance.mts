@@ -331,10 +331,13 @@ try {
       )
       const allowedFixturePaths = [
         "/",
+        "/editor",
         "/fixture.js",
         "/sdk/client.mts",
         "/sdk/protocol.mts",
         "/sdk/browser-agent.mts",
+        "/sdk/capabilities.mts",
+        "/sdk/editor.mts",
         "/favicon.ico",
       ]
       assert(

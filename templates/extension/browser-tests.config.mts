@@ -1,5 +1,6 @@
 import type { BrowserConfig } from "../../scripts/lib/contracts.mts"
 import assert from "node:assert/strict"
+import { verifyEditorBridge } from "../../scripts/lib/editor-verification.mts"
 import { verifyExtensionBridge } from "../../scripts/lib/extension-bridge-verification.mts"
 import {
   verifyExtensionPage,
@@ -10,7 +11,10 @@ import {
 export default {
   verifyPage: verifyExtensionPage,
   communicationOrigin: "http://127.0.0.1:3000",
-  verifyConnections: verifyExtensionBridge,
+  async verifyConnections(context) {
+    await verifyExtensionBridge(context)
+    await verifyEditorBridge(context.context, context.options, context.fixtureOrigin, context.until)
+  },
   verifyInteractions: verifyExtensionSettings,
   verifyPreview: verifyExtensionPreview,
   async verifyBackground({ page, until }) {

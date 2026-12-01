@@ -4,6 +4,28 @@ import {
   isBrowserKey,
   isBrowserNavigationUrl,
 } from "@browser-client/browser-agent"
+import {
+  editorDigest,
+  editorId,
+  editorLimits,
+  editorRecord,
+  editorToken,
+  editorVersion,
+  safeRichText,
+  validEditorDescriptor,
+  validEditorReference,
+  validEditorWriteInput,
+} from "@browser-client/browser-agent"
+import type {
+  EditorContent,
+  EditorAdapterDescriptor,
+  EditorReference,
+  EditorSelection,
+  EditorState,
+  EditorWriteApproval,
+  EditorWriteInput,
+  EditorWriteResult,
+} from "@browser-client/browser-agent"
 import type { BrowserAgentCapability } from "@browser-client/browser-agent"
 
 export const VERSION = 1
@@ -73,6 +95,64 @@ export interface AccessRequest {
   documentId: string
   capabilities: Capability[]
   expiresAt: number
+  editor?: { id: string; version: number }
+}
+export interface EditorOperation {
+  method: EditorMethod | "editor.write.check" | "editor.write.prepare"
+  reference: EditorReference
+  expiresAt: number
+  salt: string
+  write?: {
+    action: "insert" | "replace"
+    format: "text" | "rich-text"
+    text: string
+    plainText?: string
+    contentHash?: string
+    revision?: string
+    selectionFingerprint?: string
+  }
+  commit?: { before: string; start: number; end: number; nextRevision: string; nextSelection: string }
+}
+export interface EditorRuntime {
+  descriptors: readonly EditorAdapterDescriptor[]
+  invoke(operation: EditorOperation): Promise<unknown>
+}
+export type EditorCommitOperation = EditorOperation & {
+  method: EditorWriteMethod
+  write: NonNullable<EditorOperation["write"]>
+  commit: NonNullable<EditorOperation["commit"]>
+}
+export type EditorReadMethod = "editor.state.read" | "editor.selection.read" | "editor.content.read"
+export type EditorWriteMethod = "editor.content.insert" | "editor.content.replace"
+export type EditorMethod = EditorReadMethod | EditorWriteMethod
+export function editorMethod(value: unknown): value is EditorMethod {
+  return (
+    value === "editor.state.read" ||
+    value === "editor.selection.read" ||
+    value === "editor.content.read" ||
+    value === "editor.content.insert" ||
+    value === "editor.content.replace"
+  )
+}
+export function editorWriteMethod(value: EditorMethod): value is EditorWriteMethod {
+  return value === "editor.content.insert" || value === "editor.content.replace"
+}
+export interface EditorIdentity {
+  id: string
+  version: number
+  instance: string
+}
+export function decodeEditorIdentity(value: unknown): EditorIdentity | null {
+  if (value === null) return null
+  if (
+    !editorRecord(value, ["id", "version", "instance"]) ||
+    !editorId(value.id) ||
+    !editorVersion(value.version) ||
+    !editorToken(value.instance) ||
+    value.instance.length > 64
+  )
+    fail("PROTOCOL", "Invalid isolated editor identity")
+  return { id: value.id, version: value.version, instance: value.instance }
 }
 export interface Methods {
   "bridge.info": {
@@ -88,6 +168,13 @@ export interface Methods {
   "page.type": { params: { text: string; replace?: boolean }; result: PageActionResult }
   "page.keypress": { params: { key: string; confirm?: boolean }; result: PageActionResult }
   "page.navigate": { params: { url: string; confirm?: boolean }; result: PageActionResult }
+  "editor.state.read": { params: { reference?: EditorReference }; result: EditorState }
+  "editor.selection.read": { params: { reference: EditorReference }; result: EditorSelection }
+  "editor.content.read": { params: { reference: EditorReference }; result: EditorContent }
+  "editor.content.insert": { params: EditorWriteInput; result: EditorWriteResult }
+  "editor.content.replace": { params: EditorWriteInput & { expectedRevision: string }; result: EditorWriteResult }
+  "editor.write.pending": { params: Record<string, never>; result: { writes: EditorWriteApproval[] } }
+  "editor.write.decide": { params: { id: string; allow: boolean }; result: { accepted: boolean } }
   "access.request": { params: { capabilities: Capability[] }; result: { id: string; status: "pending" | "granted" } }
   "access.pending": { params: Record<string, never>; result: { requests: AccessRequest[] } }
   "access.decide": { params: { id: string; allow: boolean }; result: { accepted: boolean } }
@@ -105,7 +192,14 @@ export type Outgoing =
   | { v: 1; kind: "agent.read" | "agent.observe"; id: string }
   | { v: 1; kind: "agent.action"; id: string; action: PageAction }
   | { v: 1; kind: "agent.cancel"; id: string }
-  | { v: 1; kind: "agent.result"; id: string; value: PageInfo | PageObservation | PageActionResult }
+  | { v: 1; kind: "agent.editor.identity"; id: string }
+  | { v: 1; kind: "agent.editor.commit"; id: string; operation: EditorCommitOperation }
+  | {
+      v: 1
+      kind: "agent.result"
+      id: string
+      value: PageInfo | PageObservation | PageActionResult | EditorIdentity | EditorWriteResult | null
+    }
   | { v: 1; kind: "agent.error"; id: string; code: string; message: string }
 
 export class BridgeError extends Error {
@@ -178,7 +272,19 @@ export function decodeIncoming(value: unknown): Incoming {
     case "workspace.get":
     case "access.pending":
     case "access.grants":
+    case "editor.write.pending":
       valid = empty()
+      break
+    case "editor.state.read":
+    case "editor.selection.read":
+    case "editor.content.read":
+      valid =
+        exact(p, ["reference"]) &&
+        ((value.method === "editor.state.read" && p.reference === undefined) || validEditorReference(p.reference))
+      break
+    case "editor.content.insert":
+    case "editor.content.replace":
+      valid = validEditorWriteInput(p, value.method === "editor.content.replace")
       break
     case "workspace.set":
       valid = exact(p, ["name"]) && typeof p.name === "string" && p.name.trim().length > 0 && p.name.length <= 80
@@ -233,6 +339,7 @@ export function decodeIncoming(value: unknown): Incoming {
         new Set(p.capabilities).size === p.capabilities.length &&
         p.capabilities.every((c) => capabilities.includes(c as Capability))
       break
+    case "editor.write.decide":
     case "access.decide":
       valid = exact(p, ["id", "allow"]) && identifier(p.id) && typeof p.allow === "boolean"
       break
@@ -387,7 +494,7 @@ function validCapabilities(value: unknown) {
 function accessRecord(value: unknown) {
   if (
     !record(value) ||
-    !exact(value, ["id", "origin", "tabId", "documentId", "capabilities", "expiresAt"]) ||
+    !exact(value, ["id", "origin", "tabId", "documentId", "capabilities", "expiresAt", "editor"]) ||
     !identifier(value.id) ||
     typeof value.origin !== "string" ||
     typeof value.documentId !== "string" ||
@@ -395,7 +502,9 @@ function accessRecord(value: unknown) {
     !Number.isSafeInteger(value.tabId) ||
     Number(value.tabId) < 0 ||
     !Number.isSafeInteger(value.expiresAt) ||
-    !validCapabilities(value.capabilities)
+    !validCapabilities(value.capabilities) ||
+    (value.editor !== undefined &&
+      (!editorRecord(value.editor, ["id", "version"]) || !editorId(value.editor.id) || !editorVersion(value.editor.version)))
   )
     return false
   try {
@@ -405,7 +514,137 @@ function accessRecord(value: unknown) {
     return false
   }
 }
+function count(value: unknown, max: number): value is number {
+  return typeof value === "number" && Number.isSafeInteger(value) && value >= 0 && value <= max
+}
+
+export function validEditorCommitSnapshot(value: unknown): value is EditorCommitOperation["commit"] {
+  return (
+    editorRecord(value, ["before", "start", "end", "nextRevision", "nextSelection"]) &&
+    typeof value.before === "string" &&
+    value.before.length <= editorLimits.documentChars &&
+    count(value.start, value.before.length) &&
+    count(value.end, value.before.length) &&
+    value.start <= value.end &&
+    editorDigest(value.nextRevision) &&
+    editorDigest(value.nextSelection)
+  )
+}
+
+export function decodeEditorCommit(value: unknown): EditorCommitOperation {
+  if (
+    !editorRecord(value, ["method", "reference", "expiresAt", "salt", "write", "commit"]) ||
+    (value.method !== "editor.content.insert" && value.method !== "editor.content.replace") ||
+    !validEditorReference(value.reference) ||
+    !count(value.expiresAt, Number.MAX_SAFE_INTEGER) ||
+    !editorToken(value.salt) ||
+    !editorRecord(value.write, ["action", "format", "text", "plainText", "contentHash", "revision", "selectionFingerprint"]) ||
+    value.write.action !== (value.method === "editor.content.insert" ? "insert" : "replace") ||
+    (value.write.format !== "text" && value.write.format !== "rich-text") ||
+    typeof value.write.text !== "string" ||
+    value.write.text.length > editorLimits.inputChars ||
+    value.write.text.includes("\0") ||
+    (value.write.format === "rich-text" && !safeRichText(value.write.text)) ||
+    (value.write.plainText !== undefined &&
+      (typeof value.write.plainText !== "string" || value.write.plainText.length > editorLimits.inputChars)) ||
+    (value.write.contentHash !== undefined && !editorDigest(value.write.contentHash)) ||
+    !editorDigest(value.write.revision) ||
+    !editorDigest(value.write.selectionFingerprint) ||
+    !validEditorCommitSnapshot(value.commit)
+  )
+    fail("PROTOCOL", "Invalid editor commit")
+  return value as unknown as EditorCommitOperation
+}
+
+export function decodeEditorResult<M extends EditorMethod>(method: M, value: unknown): Methods[M]["result"] {
+  if (!record(value) || !boundedJson(value) || !validEditorReference(value.reference))
+    fail("PROTOCOL", "Invalid editor response")
+  let valid: boolean
+  switch (method) {
+    case "editor.state.read":
+      valid =
+        exact(value, [
+          "reference",
+          "adapter",
+          "ready",
+          "editable",
+          "focused",
+          "selectionAvailable",
+          "contentAvailable",
+          "revision",
+          "updatedAt",
+        ]) &&
+        validEditorDescriptor(value.adapter) &&
+        value.adapter.id === value.reference.adapterId &&
+        value.adapter.version === value.reference.adapterVersion &&
+        value.adapter.origins.includes(value.reference.origin) &&
+        ["ready", "editable", "focused", "selectionAvailable", "contentAvailable"].every(
+          (key) => typeof value[key] === "boolean",
+        ) &&
+        editorDigest(value.revision) &&
+        count(value.updatedAt, Number.MAX_SAFE_INTEGER)
+      break
+    case "editor.selection.read":
+      valid =
+        exact(value, ["reference", "text", "fingerprint", "documentRevision", "truncated", "start", "end"]) &&
+        typeof value.text === "string" &&
+        value.text.length <= editorLimits.outputChars &&
+        editorDigest(value.fingerprint) &&
+        editorDigest(value.documentRevision) &&
+        typeof value.truncated === "boolean" &&
+        editorRecord(value.start, ["offset"]) &&
+        count(value.start.offset, editorLimits.documentChars) &&
+        editorRecord(value.end, ["offset"]) &&
+        count(value.end.offset, editorLimits.documentChars) &&
+        value.start.offset <= value.end.offset &&
+        (value.truncated
+          ? value.text.length < value.end.offset - value.start.offset
+          : value.text.length === value.end.offset - value.start.offset)
+      break
+    case "editor.content.read":
+      valid =
+        exact(value, ["reference", "text", "fingerprint", "revision", "truncated", "length"]) &&
+        typeof value.text === "string" &&
+        value.text.length <= editorLimits.outputChars &&
+        editorDigest(value.fingerprint) &&
+        editorDigest(value.revision) &&
+        count(value.length, editorLimits.documentChars) &&
+        value.truncated === value.text.length < value.length &&
+        value.text.length <= value.length
+      break
+    default:
+      valid =
+        exact(value, ["reference", "accepted", "action", "previousRevision", "revision", "selectionFingerprint", "length"]) &&
+        value.accepted === true &&
+        value.action === (method === "editor.content.insert" ? "insert" : "replace") &&
+        editorDigest(value.previousRevision) &&
+        editorDigest(value.revision) &&
+        editorDigest(value.selectionFingerprint) &&
+        count(value.length, editorLimits.inputChars)
+  }
+  if (!valid) fail("PROTOCOL", "Editor response does not match its contract")
+  return value as unknown as Methods[M]["result"]
+}
+
+function validEditorApproval(value: unknown) {
+  return (
+    editorRecord(value, ["id", "reference", "action", "preview", "length", "start", "end", "expiresAt"]) &&
+    editorToken(value.id) &&
+    validEditorReference(value.reference) &&
+    (value.action === "insert" || value.action === "replace") &&
+    typeof value.preview === "string" &&
+    value.preview.length <= editorLimits.previewChars &&
+    count(value.length, editorLimits.inputChars) &&
+    value.preview.length <= value.length &&
+    count(value.start, editorLimits.documentChars) &&
+    count(value.end, editorLimits.documentChars) &&
+    value.start <= value.end &&
+    count(value.expiresAt, Number.MAX_SAFE_INTEGER)
+  )
+}
+
 export function decodeResult(method: Method, value: unknown): unknown {
+  if (editorMethod(method)) return decodeEditorResult(method, value)
   if (!record(value) || !boundedJson(value)) fail("PROTOCOL", "Invalid method result")
   let valid = false
   switch (method) {
@@ -435,6 +674,13 @@ export function decodeResult(method: Method, value: unknown): unknown {
     case "access.request":
       valid = exact(value, ["id", "status"]) && identifier(value.id) && ["pending", "granted"].includes(String(value.status))
       break
+    case "editor.write.pending":
+      valid =
+        exact(value, ["writes"]) &&
+        Array.isArray(value.writes) &&
+        value.writes.length <= 8 &&
+        value.writes.every(validEditorApproval)
+      break
     case "access.pending":
       valid =
         exact(value, ["requests"]) &&
@@ -446,6 +692,7 @@ export function decodeResult(method: Method, value: unknown): unknown {
       valid =
         exact(value, ["grants"]) && Array.isArray(value.grants) && value.grants.length <= 64 && value.grants.every(accessRecord)
       break
+    case "editor.write.decide":
     case "access.decide":
     case "access.revoke":
       valid = exact(value, ["accepted"]) && typeof value.accepted === "boolean"

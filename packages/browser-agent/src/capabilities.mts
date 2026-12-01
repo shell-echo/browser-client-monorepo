@@ -1,3 +1,5 @@
+import { editorCapabilities } from "./editor.mts"
+
 /**
  * Public capability names shared by Agent adapters and template runtimes.
  *
@@ -14,6 +16,7 @@ export const browserAgentCapabilities = Object.freeze([
   "page.type",
   "page.keypress",
   "page.navigate",
+  ...editorCapabilities,
 ] as const)
 
 export type BrowserAgentCapability = (typeof browserAgentCapabilities)[number]

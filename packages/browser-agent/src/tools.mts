@@ -1,5 +1,6 @@
 import type { BrowserAgentCapability } from "./capabilities.mts"
 import { browserActionLimits, isBrowserClickCoordinate, isBrowserKey, isBrowserNavigationUrl } from "./capabilities.mts"
+import { editorLimits, validEditorReference, validEditorWriteInput } from "./editor.mts"
 
 export type BrowserAgentToolName =
   | "browser_bridge_info"
@@ -11,6 +12,11 @@ export type BrowserAgentToolName =
   | "browser_page_type"
   | "browser_page_keypress"
   | "browser_page_navigate"
+  | "browser_editor_state_read"
+  | "browser_editor_selection_read"
+  | "browser_editor_content_read"
+  | "browser_editor_content_insert"
+  | "browser_editor_content_replace"
 
 export interface BrowserAgentJsonSchema {
   type: "object"
@@ -33,6 +39,11 @@ export interface BrowserAgentToolDefinition {
     | "page.type"
     | "page.keypress"
     | "page.navigate"
+    | "editor.state.read"
+    | "editor.selection.read"
+    | "editor.content.read"
+    | "editor.content.insert"
+    | "editor.content.replace"
   inputSchema: BrowserAgentJsonSchema
 }
 
@@ -133,6 +144,47 @@ const navigateSchema = Object.freeze({
   required: ["url", "confirm"],
   additionalProperties: false,
 } satisfies BrowserAgentJsonSchema)
+const referenceSchema = {
+  type: "object",
+  properties: {
+    adapterId: { type: "string", minLength: 1, maxLength: 80 },
+    adapterVersion: { type: "integer", minimum: 1 },
+    tabId: { type: "integer", minimum: 0 },
+    documentId: { type: "string", minLength: 1, maxLength: 128 },
+    origin: { type: "string", format: "uri" },
+    instanceId: { type: "string", maxLength: 128 },
+  },
+  required: ["adapterId", "adapterVersion", "tabId", "documentId", "origin", "instanceId"],
+  additionalProperties: false,
+} as const
+const editorReadSchema = Object.freeze({
+  type: "object",
+  properties: { reference: referenceSchema },
+  required: ["reference"],
+  additionalProperties: false,
+} satisfies BrowserAgentJsonSchema)
+const editorWriteSchema = Object.freeze({
+  type: "object",
+  properties: {
+    reference: referenceSchema,
+    content: {
+      type: "object",
+      properties: {
+        format: { type: "string", enum: ["text", "rich-text"] },
+        value: { type: "string", maxLength: editorLimits.inputChars },
+        plainText: { type: "string", maxLength: editorLimits.inputChars },
+        contentHash: { type: "string", pattern: "^[a-f0-9]{64}$" },
+      },
+      required: ["format", "value"],
+      additionalProperties: false,
+    },
+    expectedRevision: { type: "string", minLength: 64, maxLength: 64 },
+    expectedSelectionFingerprint: { type: "string", minLength: 64, maxLength: 64 },
+    confirm: { type: "boolean", description: "Set true to request a separate confirmation in the extension." },
+  },
+  required: ["reference", "content", "confirm"],
+  additionalProperties: false,
+} satisfies BrowserAgentJsonSchema)
 
 export const browserAgentToolDefinitions: readonly BrowserAgentToolDefinition[] = Object.freeze([
   Object.freeze({
@@ -198,6 +250,43 @@ export const browserAgentToolDefinitions: readonly BrowserAgentToolDefinition[] 
     capability: "page.navigate",
     method: "page.navigate",
     inputSchema: navigateSchema,
+  }),
+  Object.freeze({
+    name: "browser_editor_state_read",
+    description: "Read the registered editor state for the approved document.",
+    capability: "editor.state.read",
+    method: "editor.state.read",
+    inputSchema: { ...editorReadSchema, required: [] },
+  }),
+  Object.freeze({
+    name: "browser_editor_selection_read",
+    description: "Read the bounded selection from the registered editor.",
+    capability: "editor.selection.read",
+    method: "editor.selection.read",
+    inputSchema: editorReadSchema,
+  }),
+  Object.freeze({
+    name: "browser_editor_content_read",
+    description: "Read bounded plain-text content from a separately approved editor with a revision and fingerprint.",
+    capability: "editor.content.read",
+    method: "editor.content.read",
+    inputSchema: editorReadSchema,
+  }),
+  Object.freeze({
+    name: "browser_editor_content_insert",
+    description:
+      "Insert bounded plain text after user confirmation in the extension. Reread on conflict or an unknown result. This tool never retries.",
+    capability: "editor.content.insert",
+    method: "editor.content.insert",
+    inputSchema: editorWriteSchema,
+  }),
+  Object.freeze({
+    name: "browser_editor_content_replace",
+    description:
+      "Replace the registered selection after user confirmation and a revision check. Reread on conflict or an unknown result. This tool never retries.",
+    capability: "editor.content.replace",
+    method: "editor.content.replace",
+    inputSchema: { ...editorWriteSchema, required: [...editorWriteSchema.required, "expectedRevision"] },
   }),
 ])
 
@@ -283,6 +372,23 @@ function validateInput(item: BrowserAgentToolDefinition, input: unknown): Record
       if (!exact(value, ["url", "confirm"]) || !isBrowserNavigationUrl(value.url))
         throw new BrowserAgentToolError("INVALID_INPUT", "Use an HTTP or HTTPS URL without embedded credentials")
       if (value.confirm !== true) throw new BrowserAgentToolError("INVALID_INPUT", "Navigation requires confirm=true")
+      break
+    case "browser_editor_state_read":
+      if (Object.keys(value).length === 0) break
+      // A subsequent state read accepts the same reference as other reads.
+      if (!exact(value, ["reference"]) || !validEditorReference(value.reference))
+        throw new BrowserAgentToolError("INVALID_INPUT", "Invalid editor reference")
+      break
+    case "browser_editor_selection_read":
+    case "browser_editor_content_read":
+      if (!exact(value, ["reference"]) || !validEditorReference(value.reference))
+        throw new BrowserAgentToolError("INVALID_INPUT", "An editor reference is required")
+      break
+    case "browser_editor_content_insert":
+      if (!validEditorWriteInput(value, false)) throw new BrowserAgentToolError("INVALID_INPUT", "Invalid editor insert input")
+      break
+    case "browser_editor_content_replace":
+      if (!validEditorWriteInput(value, true)) throw new BrowserAgentToolError("INVALID_INPUT", "Invalid editor replace input")
       break
   }
   return Object.fromEntries(Object.entries(value).filter(([, entry]) => entry !== undefined))

@@ -4,6 +4,7 @@ import {
   createClient,
   type AccessRequest,
   type BridgeClient,
+  type EditorWriteApproval,
   type PageInfo,
 } from "@browser-client/extension-sdk"
 import { Button } from "@browser-client/ui/components/button"
@@ -14,6 +15,7 @@ import { isExtensionContext } from "../lib/settings"
 export function ConnectionPanel() {
   const client = useRef<BridgeClient | null>(null)
   const [requests, setRequests] = useState<AccessRequest[]>([])
+  const [writes, setWrites] = useState<EditorWriteApproval[]>([])
   const [grants, setGrants] = useState<AccessRequest[]>([])
   const [workspace, setWorkspace] = useState("")
   const [page, setPage] = useState<PageInfo | null>(null)
@@ -26,10 +28,15 @@ export function ConnectionPanel() {
     const sdk = createClient({ connect: chromeTransport(), reconnect: true })
     const refresh = async () => {
       try {
-        const [pending, approved] = await Promise.all([sdk.request("access.pending", {}), sdk.request("access.grants", {})])
+        const [pending, approved, pendingWrites] = await Promise.all([
+          sdk.request("access.pending", {}),
+          sdk.request("access.grants", {}),
+          sdk.request("editor.write.pending", {}),
+        ])
         if (current) {
           setRequests(pending.requests)
           setGrants(approved.grants)
+          setWrites(pendingWrites.writes)
         }
       } catch (reason) {
         if (current) setError(reason instanceof Error ? reason.message : "Unable to load connections")
@@ -96,6 +103,11 @@ export function ConnectionPanel() {
                 <p>
                   Tab {request.tabId} requests: {request.capabilities.join(", ")}
                 </p>
+                {request.editor && (
+                  <p>
+                    Editor adapter: {request.editor.id} v{request.editor.version}
+                  </p>
+                )}
                 <div className="flex flex-wrap gap-2">
                   <Button
                     size="sm"
@@ -114,6 +126,38 @@ export function ConnectionPanel() {
                   </Button>
                 </div>
               </div>
+            ))}
+            {writes.map((write) => (
+              <section key={write.id} className="space-y-2 rounded-lg border p-3" aria-label="Pending editor write">
+                <p className="font-medium">Review editor {write.action}</p>
+                <p className="break-all">
+                  {write.reference.origin} · tab {write.reference.tabId}
+                </p>
+                <p>
+                  {write.reference.adapterId} v{write.reference.adapterVersion} · {write.length} characters · plain text
+                </p>
+                <p>Target {write.action === "replace" ? `offsets ${write.start}–${write.end}` : `offset ${write.end}`}</p>
+                <p>Revision and selection matched at review. Both are checked again before writing.</p>
+                <p className="max-h-40 overflow-auto break-words whitespace-pre-wrap">{write.preview || "Empty text"}</p>
+                {write.preview.length < write.length && <p>Preview truncated.</p>}
+                <div className="flex flex-wrap gap-2">
+                  <Button
+                    size="sm"
+                    disabled={busy}
+                    onClick={() => void act((sdk) => sdk.request("editor.write.decide", { id: write.id, allow: true }))}
+                  >
+                    Confirm editor write
+                  </Button>
+                  <Button
+                    size="sm"
+                    variant="outline"
+                    disabled={busy}
+                    onClick={() => void act((sdk) => sdk.request("editor.write.decide", { id: write.id, allow: false }))}
+                  >
+                    Decline editor write
+                  </Button>
+                </div>
+              </section>
             ))}
             {grants.map((grant) => (
               <div key={grant.id} className="space-y-2 rounded-lg border p-3">

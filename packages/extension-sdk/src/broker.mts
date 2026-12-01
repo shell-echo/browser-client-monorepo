@@ -1,8 +1,22 @@
 import {
+  editorCapabilities,
+  editorDigest,
+  editorLimits,
+  editorRecord,
+  validEditorDescriptor,
+} from "@browser-client/browser-agent"
+import type { EditorReference, EditorWriteApproval, EditorWriteInput } from "@browser-client/browser-agent"
+import {
   boundedJson,
   BridgeError,
   capabilities,
   decodeActionResult,
+  decodeEditorIdentity,
+  decodeEditorCommit,
+  validEditorCommitSnapshot,
+  decodeEditorResult,
+  editorMethod,
+  editorWriteMethod,
   decodeIncoming,
   decodeObservation,
   decodePage,
@@ -13,7 +27,20 @@ import {
   VERSION,
   MAX_SCREENSHOT_CHARS,
 } from "./protocol.mts"
-import type { AccessRequest, Capability, Incoming, Json, PageAction, Port, Request, Topic } from "./protocol.mts"
+import type {
+  AccessRequest,
+  Capability,
+  EditorMethod,
+  EditorCommitOperation,
+  EditorOperation,
+  EditorRuntime,
+  Incoming,
+  Json,
+  PageAction,
+  Port,
+  Request,
+  Topic,
+} from "./protocol.mts"
 
 export interface Sender {
   id?: string
@@ -82,6 +109,8 @@ interface Grant extends AccessRequest {
 }
 interface Session {
   port: Port
+  editorInstance: string
+  editorSalt: string
   identity: Identity
   topics: Set<Topic>
   pending: Map<string, AbortController>
@@ -95,6 +124,7 @@ interface Session {
 }
 export interface BrokerOptions {
   instance: string
+  editor?: EditorRuntime
   policy: Policy
   loadGrants(): Promise<unknown>
   saveGrants(value: unknown): Promise<void>
@@ -118,6 +148,21 @@ export function createBroker(options: BrokerOptions) {
   const actionTails = new Map<string, Promise<void>>()
   const buckets = new Map<string, { tokens: number; at: number }>()
   let grants: Grant[] = []
+  const editorApprovals = new Map<
+    string,
+    {
+      summary: EditorWriteApproval
+      session: Session
+      agent: Session
+      grant: Grant
+      finish(error?: BridgeError): void
+    }
+  >()
+  const editorCalls = new Map<string, symbol>()
+  const contentBuckets = new WeakMap<Session, { tokens: number; at: number }>()
+  const descriptors = options.editor?.descriptors ?? []
+  if (!descriptors.every(validEditorDescriptor) || new Set(descriptors.map((item) => item.id)).size !== descriptors.length)
+    throw new Error("Invalid editor adapter registry")
   let revision = 0
   let globalTokens = 120
   let globalAt = Date.now()
@@ -151,6 +196,15 @@ export function createBroker(options: BrokerOptions) {
           typeof g.expiresAt === "number" &&
           g.expiresAt > Date.now() &&
           g.expiresAt <= Date.now() + 3_600_000 &&
+          (g.editor === undefined ||
+            descriptors.some(
+              (item) =>
+                record(g.editor) &&
+                g.editor.id === item.id &&
+                g.editor.version === item.version &&
+                item.origins.includes(g.origin as string),
+            )) &&
+          (!g.capabilities.some(editorMethod) || g.editor !== undefined) &&
           g.key === `web:${g.origin}:${g.tabId}:${g.documentId}`,
       )
     }
@@ -162,18 +216,21 @@ export function createBroker(options: BrokerOptions) {
     writes = result.catch(() => undefined)
     return result
   }
-  function persist() {
-    const value = { version: 1, grants }
+  function persist(receipts = grants) {
+    const value = { version: 1, grants: receipts }
     if (!boundedJson(value)) fail("BUSY", "Stored authorization capacity exceeded")
     return options.saveGrants(value)
   }
-  function granted(session: Session, capability: Capability) {
+  function granted(session: Session, capability: Capability, editor?: AccessRequest["editor"]) {
     return (
       session.identity.kind === "ui" ||
       (!invalidatedTabs.has(session.identity.tabId) &&
         grants.some(
           (grant) =>
-            grant.key === session.identity.key && grant.expiresAt > Date.now() && grant.capabilities.includes(capability),
+            grant.key === session.identity.key &&
+            grant.expiresAt > Date.now() &&
+            grant.capabilities.includes(capability) &&
+            (!editor || (grant.editor?.id === editor.id && grant.editor.version === editor.version)),
         ))
     )
   }
@@ -290,11 +347,13 @@ export function createBroker(options: BrokerOptions) {
   async function requestAgent<T>(
     agent: Session,
     message:
-      | { v: 1; kind: "agent.read" | "agent.observe"; id: string }
-      | { v: 1; kind: "agent.action"; id: string; action: PageAction },
+      | { v: 1; kind: "agent.read" | "agent.observe" | "agent.editor.identity"; id: string }
+      | { v: 1; kind: "agent.action"; id: string; action: PageAction }
+      | { v: 1; kind: "agent.editor.commit"; id: string; operation: EditorCommitOperation },
     decode: (value: unknown) => T,
     signal: AbortSignal,
   ): Promise<T> {
+    if (signal.aborted) fail("CANCELLED", "Request cancelled")
     const id = message.id
     const result = await new Promise<unknown>((resolve, reject) => {
       const finish = (value?: unknown, reason?: Error) => {
@@ -437,6 +496,321 @@ export function createBroker(options: BrokerOptions) {
     await options.navigatePage(tabId, target.href)
     return { accepted: true as const, action: "navigate" as const, url: target.href }
   }
+  async function editorTarget(session: Session, signal: AbortSignal) {
+    if (session.identity.kind !== "web" || !options.editor)
+      fail("ADAPTER_NOT_FOUND", "No editor adapter is available for this connection")
+    if (!descriptors.some((item) => item.origins.includes(session.identity.origin)))
+      fail("ADAPTER_NOT_FOUND", "No editor adapter is registered for this origin")
+    const { tabId, documentId, agent } = await pageTarget(session, {}, signal)
+    const identity = await requestAgent(
+      agent,
+      { v: VERSION, kind: "agent.editor.identity", id: crypto.randomUUID() },
+      decodeEditorIdentity,
+      signal,
+    )
+    const descriptor = descriptors.find((item) => item.id === identity?.id && item.origins.includes(session.identity.origin))
+    if (!descriptor) fail("ADAPTER_NOT_FOUND", "This document has no registered editor")
+    if (descriptor.version !== identity?.version)
+      fail("ADAPTER_VERSION_UNSUPPORTED", "This editor adapter version is unavailable")
+    return {
+      agent,
+      descriptor,
+      reference: {
+        adapterId: descriptor.id,
+        adapterVersion: descriptor.version,
+        tabId,
+        documentId,
+        origin: session.identity.origin,
+        instanceId: `${agent.editorInstance}_${identity.instance}`,
+      },
+    }
+  }
+
+  function sameReference(left: EditorReference, right: EditorReference) {
+    return (
+      left.adapterId === right.adapterId &&
+      left.adapterVersion === right.adapterVersion &&
+      left.tabId === right.tabId &&
+      left.documentId === right.documentId &&
+      left.origin === right.origin &&
+      left.instanceId === right.instanceId
+    )
+  }
+
+  async function editorGuard(session: Session, agent: Session, grant: Grant, signal: AbortSignal) {
+    if (signal.aborted || !sessions.has(session)) fail("CANCELLED", "Editor request expired or was cancelled")
+    if (agents.get(agentKey(agent.identity.tabId, agent.identity.documentId)) !== agent)
+      fail("DOCUMENT_CHANGED", "The editor document is no longer connected")
+    if (!(await options.authorizeOrigin(session.identity.origin))) fail("NOT_AUTHORIZED", "Browser website access was revoked")
+    if (signal.aborted || !sessions.has(session)) fail("CANCELLED", "Editor request expired or was cancelled")
+    if (agents.get(agentKey(agent.identity.tabId, agent.identity.documentId)) !== agent)
+      fail("DOCUMENT_CHANGED", "The editor document is no longer connected")
+    if (invalidatedTabs.has(agent.identity.tabId) || !grants.includes(grant) || grant.expiresAt <= Date.now())
+      fail("NOT_AUTHORIZED", "Editor approval expired or was replaced")
+  }
+
+  function confirmEditorWrite(
+    session: Session,
+    agent: Session,
+    operation: NonNullable<EditorOperation["write"]>,
+    reference: EditorReference,
+    range: { start: number; end: number },
+    grant: Grant,
+    deadline: number,
+    signal: AbortSignal,
+  ) {
+    if (signal.aborted || Date.now() >= deadline) fail("CANCELLED", "Editor confirmation expired")
+    if (editorApprovals.size >= 8) fail("BUSY", "Too many editor writes are awaiting approval")
+    const id = crypto.randomUUID()
+    const summary: EditorWriteApproval = {
+      id,
+      reference,
+      action: operation.action,
+      length: operation.text.length,
+      preview: operation.text.slice(0, editorLimits.previewChars),
+      start: range.start,
+      end: range.end,
+      expiresAt: deadline,
+    }
+    return new Promise<void>((resolve, reject) => {
+      const cancel = () => finish(new BridgeError("CANCELLED", "Editor confirmation expired or was cancelled"))
+      function finish(error?: BridgeError) {
+        if (!editorApprovals.delete(id)) return
+        signal.removeEventListener("abort", cancel)
+        changed("access")
+        if (error) reject(error)
+        else resolve()
+      }
+      editorApprovals.set(id, { summary, session, agent, grant, finish })
+      signal.addEventListener("abort", cancel, { once: true })
+      changed("access")
+    })
+  }
+
+  async function invokeEditor(operation: EditorOperation, signal: AbortSignal) {
+    if (signal.aborted) fail("CANCELLED", "Editor request expired or was cancelled")
+    const key = agentKey(operation.reference.tabId, operation.reference.documentId)
+    if (editorCalls.has(key) || editorCalls.size >= 8) fail("BUSY", "Editor is handling another request")
+    const token = Symbol()
+    editorCalls.set(key, token)
+    return new Promise<unknown>((resolve, reject) => {
+      const release = () => {
+        if (editorCalls.get(key) === token) editorCalls.delete(key)
+        clearTimeout(timer)
+        signal.removeEventListener("abort", abort)
+      }
+      const end = (code: "CANCELLED" | "TIMEOUT") => {
+        // An abandoned read or preparation must not occupy an editor slot.
+        release()
+        reject(new BridgeError(code, code === "TIMEOUT" ? "Editor call timed out" : "Editor call cancelled"))
+      }
+      const abort = () => end("CANCELLED")
+      const timer = setTimeout(() => end("TIMEOUT"), Math.max(0, operation.expiresAt - Date.now()) + 300)
+      signal.addEventListener("abort", abort, { once: true })
+      void Promise.resolve()
+        .then(() => {
+          if (signal.aborted) fail("CANCELLED", "Editor request expired or was cancelled")
+          return options.editor!.invoke(operation)
+        })
+        .then(resolve, reject)
+        .finally(release)
+    })
+  }
+
+  async function editorRequest(session: Session, method: EditorMethod, request: Request, signal: AbortSignal) {
+    if (session.identity.kind !== "web") fail("FORBIDDEN", "Editor access requires an approved Web document")
+    requireCapability(session, method)
+    const { agent, descriptor, reference } = await editorTarget(session, signal)
+    if (!descriptor.capabilities.includes(method))
+      fail("UNSUPPORTED", "This adapter does not support the requested editor capability")
+    if (request.params.reference && !sameReference(request.params.reference as unknown as EditorReference, reference))
+      fail("DOCUMENT_CHANGED", "The editor reference is no longer current")
+    const grant = grants.find(
+      (item) =>
+        item.key === session.identity.key &&
+        item.expiresAt > Date.now() &&
+        item.capabilities.includes(method) &&
+        item.editor?.id === reference.adapterId &&
+        item.editor.version === reference.adapterVersion,
+    )
+    if (!grant) fail("NOT_AUTHORIZED", "Approve the current editor adapter in the extension first")
+    const guard = () => editorGuard(session, agent, grant, signal)
+    const revalidateTarget = async () => {
+      const target = await editorTarget(session, signal)
+      if (target.agent !== agent || !sameReference(target.reference, reference))
+        fail("DOCUMENT_CHANGED", "The editor instance changed")
+    }
+    const operation = (
+      name: EditorOperation["method"],
+      write?: EditorOperation["write"],
+      commit?: EditorOperation["commit"],
+    ) => ({
+      method: name,
+      reference,
+      salt: agent.editorSalt,
+      expiresAt: Math.min(request.deadline, grant.expiresAt, Date.now() + (commit ? 500 : 1_500)),
+      ...(write && { write }),
+      ...(commit && { commit }),
+    })
+    const run = (name: EditorOperation["method"], write?: EditorOperation["write"]) =>
+      invokeEditor(operation(name, write), signal)
+    if (method === "editor.content.read") {
+      const now = Date.now()
+      const bucket = contentBuckets.get(agent) ?? { tokens: 4, at: now }
+      bucket.tokens = Math.min(4, bucket.tokens + Math.max(0, now - bucket.at) / 1500)
+      bucket.at = now
+      contentBuckets.set(agent, bucket)
+      if (bucket.tokens < 1) fail("BUSY", "Editor content read rate exceeded")
+      bucket.tokens--
+    }
+    let result: unknown
+    if (editorWriteMethod(method)) {
+      const input = request.params as unknown as EditorWriteInput
+      if (input.content.value.length > descriptor.maxInputChars) fail("PAYLOAD_TOO_LARGE", "Editor input exceeds adapter limit")
+      const action = method === "editor.content.insert" ? "insert" : "replace"
+      const write = {
+        action,
+        format: input.content.format,
+        text: input.content.value,
+        ...(input.content.plainText !== undefined && { plainText: input.content.plainText }),
+        ...(input.content.contentHash !== undefined && { contentHash: input.content.contentHash }),
+        ...(input.expectedRevision !== undefined && { revision: input.expectedRevision }),
+        ...(input.expectedSelectionFingerprint !== undefined && { selectionFingerprint: input.expectedSelectionFingerprint }),
+      } as const
+      await guard()
+      const context = await run("editor.write.check", { ...write, text: "" })
+      if (
+        !editorRecord(context, ["revision", "selectionFingerprint", "start", "end"]) ||
+        !editorDigest(context.revision) ||
+        !editorDigest(context.selectionFingerprint) ||
+        typeof context.start !== "number" ||
+        !Number.isSafeInteger(context.start) ||
+        context.start < 0 ||
+        typeof context.end !== "number" ||
+        !Number.isSafeInteger(context.end) ||
+        context.end < context.start ||
+        context.end > editorLimits.documentChars
+      )
+        fail("PROTOCOL", "Invalid editor write context")
+      if (write.revision !== undefined && write.revision !== context.revision)
+        fail("REVISION_CONFLICT", "Editor content changed; read the current revision again")
+      if (write.selectionFingerprint !== undefined && write.selectionFingerprint !== context.selectionFingerprint)
+        fail("SELECTION_CONFLICT", "Editor selection changed; read the current selection again")
+      const checked = { ...write, revision: context.revision, selectionFingerprint: context.selectionFingerprint }
+      await guard()
+      await confirmEditorWrite(
+        session,
+        agent,
+        checked,
+        reference,
+        { start: context.start, end: context.end },
+        grant,
+        Math.min(request.deadline, grant.expiresAt),
+        signal,
+      )
+      await revalidateTarget()
+      await guard()
+      const prepared = await run("editor.write.prepare", checked)
+      if (
+        !boundedJson(prepared) ||
+        !validEditorCommitSnapshot(prepared) ||
+        prepared.start !== context.start ||
+        prepared.end !== context.end
+      )
+        fail("PROTOCOL", "Invalid editor commit context")
+      const digest = async (parts: (string | number)[]) => {
+        const bytes = await crypto.subtle.digest(
+          "SHA-256",
+          new TextEncoder().encode(JSON.stringify([agent.editorSalt, ...parts])),
+        )
+        return Array.from(new Uint8Array(bytes), (byte) => byte.toString(16).padStart(2, "0")).join("")
+      }
+      if ((await digest(["revision", reference.instanceId, prepared.before])) !== checked.revision)
+        fail("REVISION_CONFLICT", "Editor content changed; read the current revision again")
+      if (
+        (await digest([
+          "selection",
+          checked.revision,
+          prepared.start,
+          prepared.end,
+          prepared.before.slice(prepared.start, prepared.end),
+        ])) !== checked.selectionFingerprint
+      )
+        fail("SELECTION_CONFLICT", "Editor selection changed; read the current selection again")
+      const text = checked.text.replaceAll("\r\n", "\n").replaceAll("\r", "\n")
+      const from = action === "insert" ? prepared.end : prepared.start
+      const after = prepared.before.slice(0, from) + text + prepared.before.slice(prepared.end)
+      const revision = await digest(["revision", reference.instanceId, after])
+      const offset = from + text.length
+      const fingerprint = await digest(["selection", revision, offset, offset, ""])
+      if (prepared.nextRevision !== revision || prepared.nextSelection !== fingerprint)
+        fail("PROTOCOL", "Invalid editor commit digest")
+      await revalidateTarget()
+      await guard()
+      const commit = decodeEditorCommit(operation(method, checked, prepared))
+      const message = { v: VERSION, kind: "agent.editor.commit", id: crypto.randomUUID(), operation: commit } as const
+      if (!boundedJson(message)) fail("PAYLOAD_TOO_LARGE", "Editor context exceeds the bridge limit")
+      let written: unknown
+      try {
+        const key = agentKey(reference.tabId, reference.documentId)
+        if (editorCalls.has(key) || editorCalls.size >= 8) fail("BUSY", "Editor is handling another request")
+        const lease = Symbol()
+        editorCalls.set(key, lease)
+        try {
+          written = await requestAgent(agent, message, (value) => value, signal)
+        } finally {
+          if (editorCalls.get(key) === lease) editorCalls.delete(key)
+        }
+      } catch (error) {
+        if (
+          error instanceof BridgeError &&
+          [
+            "REVISION_CONFLICT",
+            "SELECTION_CONFLICT",
+            "DOCUMENT_CHANGED",
+            "NOT_EDITABLE",
+            "EDITOR_NOT_READY",
+            "PAYLOAD_TOO_LARGE",
+            "CONFIRMATION_REQUIRED",
+            "UNSUPPORTED",
+          ].includes(error.code)
+        )
+          throw error
+        fail("EDITOR_RESULT_UNKNOWN", "Editor write outcome is unknown; reread before editing")
+      }
+      try {
+        const receipt = decodeEditorResult(method, written)
+        if (
+          !sameReference(receipt.reference, reference) ||
+          receipt.previousRevision !== checked.revision ||
+          receipt.revision !== revision ||
+          receipt.selectionFingerprint !== fingerprint ||
+          receipt.length !== checked.text.length
+        )
+          fail("PROTOCOL", "Invalid editor write receipt")
+        await revalidateTarget()
+        await guard()
+        const state = decodeEditorResult("editor.state.read", await run("editor.state.read"))
+        await guard()
+        if (!sameReference(state.reference, reference) || state.revision !== revision)
+          fail("REVISION_CONFLICT", "Editor changed after writing")
+        return receipt
+      } catch {
+        fail("EDITOR_RESULT_UNKNOWN", "Editor write result could not be verified; reread before editing")
+      }
+    } else {
+      await guard()
+      result = await run(method)
+    }
+    await revalidateTarget()
+    await guard()
+    const decoded = decodeEditorResult(method, result)
+    if (!sameReference(decoded.reference, reference) || ("text" in decoded && decoded.text.length > descriptor.maxOutputChars))
+      fail("PROTOCOL", "Editor result differs from the registered target or limits")
+    if ("adapter" in decoded) return { ...decoded, adapter: descriptor }
+    return decoded
+  }
+
   async function handle(session: Session, request: Request, signal: AbortSignal): Promise<unknown> {
     await ready
     if (!sessions.has(session) || signal.aborted) fail("CANCELLED", "Request cancelled")
@@ -447,7 +821,21 @@ export function createBroker(options: BrokerOptions) {
       !(await options.authorizeOrigin(session.identity.origin))
     )
       fail("FORBIDDEN", "Browser website access is unavailable")
+    if (editorMethod(method)) return editorRequest(session, method, request, signal)
     switch (method) {
+      case "editor.write.pending":
+        requireUI(session)
+        return {
+          writes: [...editorApprovals.values()].map((entry) => entry.summary).filter((item) => item.expiresAt > Date.now()),
+        }
+      case "editor.write.decide": {
+        requireUI(session)
+        const approval = editorApprovals.get(String(params.id))
+        if (!approval || !grants.includes(approval.grant) || approval.summary.expiresAt <= Date.now())
+          fail("EXPIRED", "Editor confirmation is no longer pending")
+        approval.finish(params.allow ? undefined : new BridgeError("CONFIRMATION_REQUIRED", "Editor write was declined"))
+        return { accepted: params.allow === true }
+      }
       case "bridge.info":
         return { version: VERSION, epoch, instance: options.instance, context: session.identity.kind }
       case "workspace.get": {
@@ -515,11 +903,29 @@ export function createBroker(options: BrokerOptions) {
       case "access.request": {
         if (session.identity.kind !== "web") fail("FORBIDDEN", "Only a Web document requests access")
         const requested = params.capabilities as Capability[]
-        if (requested.every((c) => granted(session, c))) return { id: "existing", status: "granted" }
+        if (!requested.some(editorMethod) && requested.every((c) => granted(session, c)))
+          return { id: "existing", status: "granted" }
         cleanupApprovals()
         const previous = [...approvals.values()].find((entry) => entry.session === session)
         if (previous) return { id: previous.request.id, status: "pending" }
         if (approvals.size >= 20) fail("BUSY", "Too many pending access requests")
+        let editor: AccessRequest["editor"]
+        if (requested.some((item) => editorCapabilities.some((capability) => capability === item))) {
+          const { descriptor } = await editorTarget(session, signal)
+          if (
+            requested.some(
+              (item) =>
+                editorCapabilities.some((capability) => capability === item) &&
+                !descriptor.capabilities.some((capability) => capability === item),
+            )
+          )
+            fail("UNSUPPORTED", "Editor adapter does not offer all requested capabilities")
+          editor = { id: descriptor.id, version: descriptor.version }
+          if (requested.every((capability) => granted(session, capability, editorMethod(capability) ? editor : undefined)))
+            return { id: "existing", status: "granted" }
+          if (approvals.size >= 20 || [...approvals.values()].some((entry) => entry.session === session))
+            fail("BUSY", "An access request is already pending")
+        }
         const requestValue: AccessRequest = {
           id: crypto.randomUUID(),
           origin: session.identity.origin,
@@ -527,6 +933,7 @@ export function createBroker(options: BrokerOptions) {
           documentId: session.identity.documentId,
           capabilities: requested,
           expiresAt: Date.now() + 120_000,
+          ...(editor && { editor }),
         }
         approvals.set(requestValue.id, { request: requestValue, session })
         changed("access")
@@ -545,17 +952,26 @@ export function createBroker(options: BrokerOptions) {
           if (params.allow) {
             if (!(await options.authorizeOrigin(entry.request.origin)))
               fail("FORBIDDEN", "Enable this website in the browser's extension permissions first")
-            if (!sessions.has(entry.session) || signal.aborted) fail("EXPIRED", "The requesting document disconnected")
-            grants = grants.filter((g) => g.expiresAt > Date.now() && g.key !== entry.session.identity.key)
-            if (grants.length >= 64) fail("BUSY", "Revoke an existing grant first")
-            const previous = [...grants]
-            grants.push({ ...entry.request, key: entry.session.identity.key, expiresAt: Date.now() + 3_600_000 })
-            try {
-              await persist()
-            } catch (reason) {
-              grants = previous
-              throw reason
+            if (entry.request.editor) {
+              const { reference } = await editorTarget(entry.session, signal)
+              if (reference.adapterId !== entry.request.editor.id || reference.adapterVersion !== entry.request.editor.version)
+                fail("DOCUMENT_CHANGED", "The editor changed before approval")
             }
+            if (!sessions.has(entry.session) || signal.aborted) fail("EXPIRED", "The requesting document disconnected")
+            const previous = grants
+            const candidate = grants.filter((g) => g.expiresAt > Date.now() && g.key !== entry.session.identity.key)
+            if (candidate.length >= 64) fail("BUSY", "Revoke an existing grant first")
+            candidate.push({ ...entry.request, key: entry.session.identity.key, expiresAt: Date.now() + 3_600_000 })
+            await persist(candidate)
+            // Permission removal clears live receipts immediately, even during persistence.
+            if (grants !== previous || !sessions.has(entry.session) || invalidatedTabs.has(entry.request.tabId)) {
+              await persist()
+              fail("EXPIRED", "The requesting document or permission changed")
+            }
+            grants = candidate
+            for (const approval of editorApprovals.values())
+              if (!grants.includes(approval.grant))
+                approval.finish(new BridgeError("NOT_AUTHORIZED", "Editor approval was replaced"))
           }
           approvals.delete(String(params.id))
           changed("access")
@@ -573,12 +989,17 @@ export function createBroker(options: BrokerOptions) {
               documentId: g.documentId,
               capabilities: g.capabilities,
               expiresAt: g.expiresAt,
+              ...(g.editor && { editor: g.editor }),
             })),
         }
       case "access.revoke":
         requireUI(session)
         return serial(async () => {
+          const revoked = grants.find((g) => g.id === params.id)
           grants = grants.filter((g) => g.id !== params.id)
+          for (const approval of editorApprovals.values())
+            if (approval.session.identity.key === revoked?.key)
+              approval.finish(new BridgeError("NOT_AUTHORIZED", "Editor access was revoked"))
           await persist()
           changed("access")
           return { accepted: true }
@@ -624,6 +1045,8 @@ export function createBroker(options: BrokerOptions) {
     const session: Session = {
       port,
       identity,
+      editorInstance: crypto.randomUUID(),
+      editorSalt: crypto.randomUUID(),
       topics: new Set(),
       pending: new Map(),
       seen: new Map(),
@@ -644,8 +1067,14 @@ export function createBroker(options: BrokerOptions) {
           call.reject(new BridgeError("DISCONNECTED", "Page navigated or disconnected"))
           agentCalls.delete(id)
         }
-      if (agents.get(agentKey(identity.tabId, identity.documentId)) === session)
-        agents.delete(agentKey(identity.tabId, identity.documentId))
+      const key = agentKey(identity.tabId, identity.documentId)
+      if (agents.get(key) === session) {
+        agents.delete(key)
+        editorCalls.delete(key)
+      }
+      for (const approval of editorApprovals.values())
+        if (approval.session === session || approval.agent === session)
+          approval.finish(new BridgeError("DISCONNECTED", "Editor document or connection closed"))
       let removedApproval = false
       for (const [id, entry] of approvals)
         if (entry.session === session) {
@@ -774,6 +1203,8 @@ export function createBroker(options: BrokerOptions) {
     revokeAll() {
       revokedDuringLoad = true
       grants = []
+      for (const approval of editorApprovals.values())
+        approval.finish(new BridgeError("NOT_AUTHORIZED", "Editor access was revoked"))
       return serial(async () => {
         await ready
         grants = []

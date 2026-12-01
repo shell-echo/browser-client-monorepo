@@ -9,6 +9,8 @@ import { createClient } from "../../packages/extension-sdk/src/client.mts"
 import {
   BrowserAgentToolError,
   browserAgentDescriptor,
+  editorCapabilities,
+  editorLimits,
   createLangChainBrowserAgentTools,
   createMcpBrowserAgentTools,
   createOpenAiBrowserAgentTools,
@@ -25,7 +27,7 @@ import {
   decodeSnapshot,
   PORT_NAME,
 } from "../../packages/extension-sdk/src/protocol.mts"
-import type { Capability, Port } from "../../packages/extension-sdk/src/protocol.mts"
+import type { Capability, EditorOperation, Port } from "../../packages/extension-sdk/src/protocol.mts"
 import type { BrokerOptions, Sender } from "../../packages/extension-sdk/src/broker.mts"
 
 const extensionId = "a".repeat(32)
@@ -52,6 +54,11 @@ test("public Agent descriptor stays independent from the template UI", () => {
       "page.type",
       "page.keypress",
       "page.navigate",
+      "editor.state.read",
+      "editor.selection.read",
+      "editor.content.read",
+      "editor.content.insert",
+      "editor.content.replace",
     ],
     transports: ["chrome-port"],
     authorization: "document-scoped",
@@ -70,9 +77,10 @@ test("public capability package keeps a stable workspace export boundary", async
   assert.deepEqual(manifest.exports, {
     ".": "./src/index.mts",
     "./capabilities": "./src/capabilities.mts",
+    "./editor": "./src/editor.mts",
     "./tools": "./src/tools.mts",
   })
-  for (const file of ["src/index.mts", "src/capabilities.mts", "src/tools.mts"])
+  for (const file of ["src/index.mts", "src/capabilities.mts", "src/editor.mts", "src/tools.mts"])
     assert((await readFile(join(root, file))).length > 0)
 })
 
@@ -95,6 +103,11 @@ test("Agent tool adapters share one bounded browser control catalog", async () =
     "browser_page_type",
     "browser_page_keypress",
     "browser_page_navigate",
+    "browser_editor_state_read",
+    "browser_editor_selection_read",
+    "browser_editor_content_read",
+    "browser_editor_content_insert",
+    "browser_editor_content_replace",
   ]
   assert.deepEqual(
     createMcpBrowserAgentTools().map((tool) => tool.name),
@@ -276,6 +289,207 @@ function fixture(t: import("node:test").TestContext, overrides: Partial<BrokerOp
   }
   return { broker, client, admin, approve, options }
 }
+
+test("editor calls require named grants and trusted confirmation for the exact instance", async (t) => {
+  const id = "test-editor"
+  const descriptor = {
+    id,
+    version: 1,
+    origins: [origin],
+    capabilities: editorCapabilities,
+    maxInputChars: 4096,
+    maxOutputChars: 8192,
+  }
+  let instance = "first"
+  let version = 1
+  let calls = 0
+  let commits = 0
+  let draft = "old"
+  let pauseRead = false
+  const pendingReads: (() => void)[] = []
+  t.after(() => pendingReads.forEach((resolve) => resolve()))
+  const digest = async (operation: EditorOperation, parts: (string | number)[]) =>
+    Buffer.from(
+      await crypto.subtle.digest("SHA-256", new TextEncoder().encode(JSON.stringify([operation.salt, ...parts]))),
+    ).toString("hex")
+  const { client, broker, admin, approve } = fixture(t, {
+    editor: {
+      descriptors: [descriptor],
+      async invoke(op) {
+        calls++
+        const revisionFor = (text: string) => digest(op, ["revision", op.reference.instanceId, text])
+        const revision = await revisionFor(draft)
+        const selectionFor = (revision: string, offset: number) => digest(op, ["selection", revision, offset, offset, ""])
+        const selectionFingerprint = await selectionFor(revision, draft.length)
+        switch (op.method) {
+          case "editor.state.read":
+            if (pauseRead) await new Promise<void>((resolve) => pendingReads.push(resolve))
+            return {
+              reference: op.reference,
+              adapter: descriptor,
+              revision,
+              ready: true,
+              editable: true,
+              focused: true,
+              contentAvailable: true,
+              selectionAvailable: true,
+              updatedAt: 1,
+            }
+          case "editor.write.check":
+            assert.equal(op.write?.text, "", "A proposal reached the page before approval")
+            return { revision, selectionFingerprint, start: draft.length, end: draft.length }
+          case "editor.write.prepare": {
+            const next = draft + op.write!.text
+            const nextRevision = await revisionFor(next)
+            return {
+              before: draft,
+              start: draft.length,
+              end: draft.length,
+              nextRevision,
+              nextSelection: await selectionFor(nextRevision, next.length),
+            }
+          }
+          default:
+            assert.fail("The runtime cannot read content without a matching test grant")
+        }
+      },
+    },
+  })
+  const agent = pair()
+  broker.attach(agent.server, { ...web, id: extensionId }, false)
+  t.after(
+    attachPageAgent(agent.client, {
+      read: () => ({ title: "Test", url: web.url!, selection: "" }),
+      editorCommit(op) {
+        assert.equal(op.commit.before, draft)
+        commits++
+        draft += op.write.text
+        return {
+          reference: op.reference,
+          accepted: true,
+          action: op.write.action,
+          previousRevision: op.write.revision!,
+          revision: op.commit.nextRevision,
+          selectionFingerprint: op.commit.nextSelection,
+          length: op.write.text.length,
+        }
+      },
+      editorIdentity: () => ({ id, version, instance }),
+    }),
+  )
+  const site = client()
+  await assert.rejects(site.request("editor.state.read", {}), { code: "NOT_AUTHORIZED" })
+  assert.equal(calls, 0)
+  version++
+  await assert.rejects(site.request("access.request", { capabilities: ["editor.state.read"] }), {
+    code: "ADAPTER_VERSION_UNSUPPORTED",
+  })
+  version--
+  const allowed = ["editor.state.read", "editor.content.replace"] satisfies Capability[]
+  await approve(site, allowed)
+  const state = await site.request("editor.state.read", {})
+  await assert.rejects(site.request("editor.content.read", { reference: state.reference }), { code: "NOT_AUTHORIZED" })
+  await assert.rejects(site.request("editor.write.pending", {}), { code: "FORBIDDEN" })
+  await assert.rejects(site.request("editor.write.decide", { id: "made-up", allow: true }), { code: "FORBIDDEN" })
+  const write = {
+    reference: state.reference,
+    content: { format: "text", value: "!" },
+    confirm: true,
+    expectedRevision: state.revision,
+  } as const
+  const waiting = async () => {
+    for (let attempt = 0; attempt < 8; attempt++) {
+      const { writes } = await admin.request("editor.write.pending", {})
+      if (writes[0]) return writes[0]
+      await delay(10)
+    }
+    return assert.fail("The write was not sent for review")
+  }
+
+  await assert.rejects(site.request("editor.content.replace", { ...write, expectedRevision: "0".repeat(64) }), {
+    code: "REVISION_CONFLICT",
+  })
+  await assert.rejects(site.request("editor.content.replace", { ...write, expectedSelectionFingerprint: "0".repeat(64) }), {
+    code: "SELECTION_CONFLICT",
+  })
+  const cancel = new AbortController()
+  const cancelled = assert.rejects(site.request("editor.content.replace", write, { signal: cancel.signal }), {
+    code: "CANCELLED",
+  })
+  const expired = await waiting()
+  assert.deepEqual([expired.preview, expired.start, expired.end], ["!", 3, 3])
+  cancel.abort()
+  await cancelled
+  await delay(5)
+  await assert.rejects(admin.request("editor.write.decide", { id: expired.id, allow: true }), { code: "EXPIRED" })
+  assert.equal(commits, 0)
+
+  const pending = site.request("editor.content.replace", write)
+  const approval = await waiting()
+  assert.equal(draft, "old")
+  await admin.request("editor.write.decide", { id: approval.id, allow: true })
+  const result = await pending
+  assert.equal(draft, "old!")
+  assert.equal(commits, 1)
+  assert.equal(result.revision, (await site.request("editor.state.read", {})).revision)
+  await assert.rejects(admin.request("editor.write.decide", { id: approval.id, allow: true }), { code: "EXPIRED" })
+  instance = "replacement"
+  await assert.rejects(site.request("editor.state.read", { reference: state.reference }), { code: "DOCUMENT_CHANGED" })
+
+  // An abandoned read cannot occupy the per-Document slot permanently.
+  pauseRead = true
+  const readController = new AbortController()
+  const abandoned = assert.rejects(site.request("editor.state.read", {}, { signal: readController.signal }), {
+    code: "CANCELLED",
+  })
+  for (let attempt = 0; !pendingReads.length && attempt < 20; attempt++) await delay(5)
+  assert.equal(pendingReads.length, 1)
+  readController.abort()
+  await abandoned
+  await delay(5)
+  pauseRead = false
+  const current = await site.request("editor.state.read", {})
+  pendingReads.pop()!()
+  const revoke = assert.rejects(
+    site.request("editor.content.replace", {
+      ...write,
+      reference: current.reference,
+      expectedRevision: current.revision,
+    }),
+    { code: "NOT_AUTHORIZED" },
+  )
+  const revokedWrite = await waiting()
+  const { grants } = await admin.request("access.grants", {})
+  assert.equal(grants.length, 1)
+  await admin.request("access.revoke", { id: grants[0].id })
+  await revoke
+  await approve(site, allowed)
+  await assert.rejects(admin.request("editor.write.decide", { id: revokedWrite.id, allow: true }), { code: "EXPIRED" })
+  assert.equal(commits, 1)
+})
+
+test("editor protocol rejects arbitrary selectors, rich text, and unbounded writes", () => {
+  const reference = {
+    adapterId: "test",
+    adapterVersion: 1,
+    origin,
+    tabId: 7,
+    documentId: "document-one",
+    instanceId: "instance",
+  }
+  const request = { v: 1, kind: "request", id: "request", deadline: Date.now() + 1000, method: "editor.content.replace" }
+  const params = { reference, confirm: true, expectedRevision: "0".repeat(64), content: { format: "text", value: "safe" } }
+  assert.equal(decodeIncoming({ ...request, params }).kind, "request")
+  for (const invalid of [
+    { ...params, selector: "textarea" },
+    { ...params, confirm: false },
+    { ...params, expectedRevision: undefined },
+    { ...params, reference: { ...reference, origin: origin + "/editor" } },
+    { ...params, content: { format: "rich-text", value: "<script></script>" } },
+    { ...params, content: { format: "text", value: "x".repeat(editorLimits.inputChars + 1) } },
+  ])
+    assert.throws(() => decodeIncoming({ ...request, params: invalid }), { code: "PROTOCOL" })
+})
 
 test("protocol rejects extra authority fields, unknown methods, non-JSON and oversized/deep payloads", () => {
   const request = { v: 1, kind: "request", id: "id", method: "page.read", params: {}, deadline: Date.now() + 1000 }
@@ -936,6 +1150,18 @@ test("content entry retains its reconnect hook across persisted pagehide and pag
       `export * from ${JSON.stringify(new URL(`../../packages/extension-sdk/src/${name}.mts`, import.meta.url).href)}\n`,
     )
   }
+  const capabilityPackage = join(root, "node_modules/@browser-client/browser-agent")
+  await mkdir(capabilityPackage, { recursive: true })
+  await writeFile(join(capabilityPackage, "package.json"), JSON.stringify({ type: "module", exports: "./index.mjs" }))
+  await writeFile(
+    join(capabilityPackage, "index.mjs"),
+    `export * from ${JSON.stringify(new URL("../../packages/browser-agent/src/index.mts", import.meta.url).href)}\n`,
+  )
+  await mkdir(join(root, "lib"))
+  await writeFile(
+    join(root, "lib/editor-adapter.ts"),
+    await readFile(new URL("../../templates/extension/src/lib/editor-adapter.ts", import.meta.url)),
+  )
   await writeFile(
     join(root, "content.ts"),
     await readFile(new URL("../../templates/extension/src/content.ts", import.meta.url)),

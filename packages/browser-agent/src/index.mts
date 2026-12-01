@@ -6,6 +6,7 @@ export {
   isBrowserNavigationUrl,
 } from "./capabilities.mts"
 export type { BrowserAgentCapability, BrowserAgentDescriptor, BrowserAgentTransport } from "./capabilities.mts"
+export * from "./editor.mts"
 export {
   BrowserAgentToolError,
   browserAgentToolDefinitions,

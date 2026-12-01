@@ -6,6 +6,7 @@
   "exports": {
     ".": "./src/index.mts",
     "./capabilities": "./src/capabilities.mts",
+    "./editor": "./src/editor.mts",
     "./tools": "./src/tools.mts"
   }
 }

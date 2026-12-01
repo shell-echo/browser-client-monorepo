@@ -3,15 +3,29 @@ import {
   BridgeError,
   decodeAction,
   decodeActionResult,
+  decodeEditorIdentity,
+  decodeEditorCommit,
+  decodeEditorResult,
   decodeObservation,
   decodePage,
   identifier,
   record,
   VERSION,
 } from "./protocol.mts"
-import type { PageAction, PageActionResult, PageInfo, PageObservation, Port } from "./protocol.mts"
+import type { EditorWriteResult } from "@browser-client/browser-agent"
+import type {
+  EditorCommitOperation,
+  EditorIdentity,
+  PageAction,
+  PageActionResult,
+  PageInfo,
+  PageObservation,
+  Port,
+} from "./protocol.mts"
 
 export interface PageAgentHandlers {
+  editorCommit?(operation: EditorCommitOperation): EditorWriteResult
+  editorIdentity?(): EditorIdentity | null
   read(): PageInfo
   observe?(signal?: AbortSignal): PageObservation | Promise<PageObservation>
   action?(action: PageAction, signal?: AbortSignal): PageActionResult | Promise<PageActionResult>
@@ -58,6 +72,38 @@ export function attachPageAgent(port: Port, value: PageAgentHandlers | (() => Pa
         return
       }
       pending.get(id)?.abort()
+      return
+    }
+    if (value.kind === "agent.editor.identity") {
+      if (!Object.keys(value).every((key) => ["v", "kind", "id"].includes(key))) {
+        disconnect()
+        return
+      }
+      try {
+        port.postMessage({
+          v: VERSION,
+          kind: "agent.result",
+          id,
+          value: decodeEditorIdentity(handlers.editorIdentity?.() ?? null),
+        })
+      } catch (reason) {
+        sendError(id, reason)
+      }
+      return
+    }
+    if (value.kind === "agent.editor.commit") {
+      if (!Object.keys(value).every((key) => ["v", "kind", "id", "operation"].includes(key))) {
+        disconnect()
+        return
+      }
+      try {
+        if (!handlers.editorCommit) throw new BridgeError("UNSUPPORTED", "Editor commit is unavailable")
+        const operation = decodeEditorCommit(value.operation)
+        const result = decodeEditorResult(operation.method, handlers.editorCommit(operation))
+        port.postMessage({ v: VERSION, kind: "agent.result", id, value: result })
+      } catch (reason) {
+        sendError(id, reason)
+      }
       return
     }
     if (value.kind === "agent.read") {

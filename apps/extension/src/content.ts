@@ -1,6 +1,7 @@
 import { createPageAgent } from "@browser-client/extension-sdk/agent"
 import { BridgeError, PORT_NAME } from "@browser-client/extension-sdk/protocol"
 import type { PageAction, PageActionResult, PageInfo, PageObservation } from "@browser-client/extension-sdk/protocol"
+import { editorCommit, editorIdentity, isRegisteredEditorTarget } from "./lib/editor-adapter.ts"
 
 // ISOLATED world only. No window.postMessage/CustomEvent bridge into page scripts.
 const scope = globalThis as typeof globalThis & { __browserClientPageAgent?: { connect(): void } }
@@ -45,6 +46,8 @@ if (!scope.__browserClientPageAgent) {
       const target = document.elementFromPoint(value.x, value.y)
       if (!(target instanceof Element)) throw new BridgeError("TARGET_NOT_FOUND", "No page element is at those coordinates")
       const interactive = target.closest("button, a, input, textarea, select, [role=button], [contenteditable=true]") ?? target
+      if (isRegisteredEditorTarget(interactive))
+        throw new BridgeError("CONFIRMATION_REQUIRED", "Use the editor write tools for this field")
       if (sensitive(interactive)) throw new BridgeError("SENSITIVE_FIELD", "Sensitive fields cannot be controlled")
       if (requiresConfirmation(interactive) && value.confirm !== true)
         throw new BridgeError("CONFIRMATION_REQUIRED", "This action requires explicit confirmation")
@@ -60,6 +63,8 @@ if (!scope.__browserClientPageAgent) {
     if (value.action === "type") {
       const active = document.activeElement instanceof HTMLElement ? document.activeElement : null
       if (!active) throw new BridgeError("NO_TEXT_TARGET", "Focus a text field before typing")
+      if (isRegisteredEditorTarget(active))
+        throw new BridgeError("CONFIRMATION_REQUIRED", "Use the editor write tools for this field")
       const editable = active.isContentEditable
       if (!(active instanceof HTMLInputElement || active instanceof HTMLTextAreaElement || editable))
         throw new BridgeError("NO_TEXT_TARGET", "Focus a text field before typing")
@@ -82,6 +87,8 @@ if (!scope.__browserClientPageAgent) {
     }
     if (value.action === "keypress") {
       const active = document.activeElement
+      if (isRegisteredEditorTarget(active))
+        throw new BridgeError("CONFIRMATION_REQUIRED", "Use the editor write tools for this field")
       if (active && sensitive(active)) throw new BridgeError("SENSITIVE_FIELD", "Sensitive fields cannot be controlled")
       if (value.key === "Enter" && active && requiresConfirmation(active) && value.confirm !== true)
         throw new BridgeError("CONFIRMATION_REQUIRED", "Submitting this form requires explicit confirmation")
@@ -104,6 +111,8 @@ if (!scope.__browserClientPageAgent) {
       })
       return port
     },
+    editorIdentity,
+    editorCommit,
     read: pageInfo,
     observe: (): PageObservation => ({
       page: pageInfo(),
