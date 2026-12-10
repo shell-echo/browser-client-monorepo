@@ -25,28 +25,70 @@ export function ConnectionPanel() {
   useEffect(() => {
     if (!isExtensionContext()) return
     let current = true
+    let hasRequests = false
+    let grantCount = 0
+    let hasWrites = false
+    let refreshing = false
+    let pendingSnapshot: { pending: number; grants: number } | null = null
     const sdk = createClient({ connect: chromeTransport(), reconnect: true })
-    const refresh = async () => {
+    const refresh = async (snapshot: { pending: number; grants: number }) => {
+      if (refreshing) {
+        pendingSnapshot = snapshot
+        return
+      }
+      refreshing = true
       try {
+        const needRequests = snapshot.pending > 0
+        const needGrants = snapshot.grants > 0 && (hasRequests || snapshot.grants !== grantCount)
+        const needWrites = snapshot.grants > 0 || hasWrites
         const [pending, approved, pendingWrites] = await Promise.all([
-          sdk.request("access.pending", {}),
-          sdk.request("access.grants", {}),
-          sdk.request("editor.write.pending", {}),
+          needRequests ? sdk.request("access.pending", {}) : Promise.resolve({ requests: [] as AccessRequest[] }),
+          needGrants
+            ? sdk.request("access.grants", {})
+            : snapshot.grants === 0
+              ? Promise.resolve({ grants: [] as AccessRequest[] })
+              : Promise.resolve(null),
+          needWrites ? sdk.request("editor.write.pending", {}) : Promise.resolve({ writes: [] as EditorWriteApproval[] }),
         ])
         if (current) {
+          hasRequests = pending.requests.length > 0
           setRequests(pending.requests)
-          setGrants(approved.grants)
+          if (approved) {
+            grantCount = approved.grants.length
+            setGrants(approved.grants)
+          }
+          hasWrites = pendingWrites.writes.length > 0
           setWrites(pendingWrites.writes)
+          setError("")
         }
       } catch (reason) {
         if (current) setError(reason instanceof Error ? reason.message : "Unable to load connections")
+      } finally {
+        refreshing = false
+        if (current && pendingSnapshot) {
+          const next = pendingSnapshot
+          pendingSnapshot = null
+          void refresh(next)
+        }
       }
     }
     const stopState = sdk.onState((state) => {
+      if (state !== "connected") {
+        hasRequests = false
+        grantCount = 0
+        hasWrites = false
+      }
       if (current) setStatus(state)
     })
-    const stopAccess = sdk.subscribe("access", () => {
-      void refresh()
+    const stopAccess = sdk.subscribe("access", (value) => {
+      if (
+        value &&
+        typeof value === "object" &&
+        !Array.isArray(value) &&
+        typeof value.pending === "number" &&
+        typeof value.grants === "number"
+      )
+        void refresh({ pending: value.pending, grants: value.grants })
     })
     const stopWorkspace = sdk.subscribe("workspace", (value) => {
       if (current && value && typeof value === "object" && !Array.isArray(value) && typeof value.name === "string")
@@ -108,6 +150,17 @@ export function ConnectionPanel() {
                     Editor adapter: {request.editor.id} v{request.editor.version}
                   </p>
                 )}
+                <p className="text-xs text-muted-foreground">
+                  {[
+                    request.capabilities.includes("editor.content.read") ? "Includes full-content read" : null,
+                    request.capabilities.some((c) => c === "editor.content.insert" || c === "editor.content.replace")
+                      ? "Includes editor write (each write requires confirmation)"
+                      : null,
+                    `Request expires at ${new Date(request.expiresAt).toLocaleTimeString()}`,
+                  ]
+                    .filter(Boolean)
+                    .join(" · ")}
+                </p>
                 <div className="flex flex-wrap gap-2">
                   <Button
                     size="sm"
@@ -137,7 +190,10 @@ export function ConnectionPanel() {
                   {write.reference.adapterId} v{write.reference.adapterVersion} · {write.length} characters · plain text
                 </p>
                 <p>Target {write.action === "replace" ? `offsets ${write.start}–${write.end}` : `offset ${write.end}`}</p>
-                <p>Revision and selection matched at review. Both are checked again before writing.</p>
+                <p>
+                  Revision and selection captured at review; both are rechecked before writing. Expires at{" "}
+                  {new Date(write.expiresAt).toLocaleTimeString()}.
+                </p>
                 <p className="max-h-40 overflow-auto break-words whitespace-pre-wrap">{write.preview || "Empty text"}</p>
                 {write.preview.length < write.length && <p>Preview truncated.</p>}
                 <div className="flex flex-wrap gap-2">
@@ -165,6 +221,12 @@ export function ConnectionPanel() {
                   {grant.origin} · tab {grant.tabId}
                 </p>
                 <p>{grant.capabilities.join(", ")}</p>
+                {grant.editor && (
+                  <p className="text-xs text-muted-foreground">
+                    Editor adapter: {grant.editor.id} v{grant.editor.version}
+                  </p>
+                )}
+                <p className="text-xs text-muted-foreground">Expires at {new Date(grant.expiresAt).toLocaleTimeString()}</p>
                 <Button
                   size="sm"
                   variant="outline"

@@ -278,6 +278,10 @@ test("Agent tool adapters share one bounded browser control catalog", async () =
     createOpenAiBrowserAgentTools().map((tool) => tool.function.name),
     names,
   )
+  const editorRead = createMcpBrowserAgentTools().find((tool) => tool.name === "browser_editor_selection_read")
+  const refProps = (editorRead?.inputSchema.properties.reference as { properties?: Record<string, { minLength?: number }> })
+    ?.properties
+  assert.equal(refProps?.instanceId?.minLength, 1)
   const langChainTools = createLangChainBrowserAgentTools(request)
   assert.deepEqual(await langChainTools[2].invoke({}), { method: "page.read", params: {} })
   assert.deepEqual(await invokeBrowserAgentTool(request, "browser_workspace_get"), { method: "workspace.get", params: {} })
@@ -1474,4 +1478,14 @@ test("late messages and disconnects from a retired transport cannot replace or c
   assert.deepEqual(received, [])
   assert.equal(connections.length, 2)
   assert.deepEqual(await sdk.request("workspace.get", {}), { name: "Workspace" })
+})
+
+test("unsolicited agent replies are rate-limited while broker-initiated replies are not amplified into self-disconnect", async (t) => {
+  const { broker } = fixture(t)
+  const flood = pair()
+  broker.attach(flood.server, { ...web, id: extensionId }, false)
+  for (let index = 0; index < 40; index++)
+    flood.client.postMessage({ v: 1, kind: "agent.result", id: `unsolicited-${index}`, value: null })
+  await delay(10)
+  assert.equal(flood.stopped(), true)
 })

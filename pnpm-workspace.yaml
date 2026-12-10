@@ -69,9 +69,10 @@ patchedDependencies:
 # is limited to the v10 range; older v3 consumers retain their compatible API.
 overrides:
   "@hono/node-server": 2.1.6
-  "cross-spawn@^7.0.0": 7.1.0
+  "cross-spawn@^7.0.0": 7.1.2
+  "css-what@^6.1.0": 8.1.0
   hono: 4.13.16
-  "minimatch@^10.2.4": 11.0.1
+  "minimatch@^10.2.4": 11.0.10
 
 # Next 16.4.5 adapts legacy rule contexts for ESLint 10. Keep exceptions scoped
 # to tested plugin versions; scripts/tests/eslint.test.mts exercises their rules.

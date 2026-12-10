@@ -184,9 +184,13 @@ export function createBroker(options: BrokerOptions) {
           typeof g.origin === "string" &&
           options.policy.origins.includes(g.origin) &&
           Number.isSafeInteger(g.tabId) &&
+          Number(g.tabId) >= 0 &&
           typeof g.documentId === "string" &&
+          g.documentId.length > 0 &&
+          g.documentId.length <= 128 &&
           Array.isArray(g.capabilities) &&
           g.capabilities.length > 0 &&
+          new Set(g.capabilities).size === g.capabilities.length &&
           g.capabilities.every((c) => capabilities.includes(c as Capability)) &&
           typeof g.expiresAt === "number" &&
           g.expiresAt > Date.now() &&
@@ -771,9 +775,10 @@ export function createBroker(options: BrokerOptions) {
         )
         await guard()
         if (!sameReference(state.reference, reference) || state.revision !== revision)
-          fail("REVISION_CONFLICT", "Editor changed after writing")
+          fail("EDITOR_RESULT_UNKNOWN", "Editor changed after writing")
         return receipt
       } catch {
+        // Any post-commit verification failure leaves the document state uncertain; never replay.
         fail("EDITOR_RESULT_UNKNOWN", "Editor write result could not be verified; reread before editing")
       }
     } else {
@@ -1067,17 +1072,16 @@ export function createBroker(options: BrokerOptions) {
       if (removedApproval) changed("access")
     }
     function receive(value: unknown) {
-      if (!budget(session)) {
-        dispose()
-        return
-      }
       if (identity.kind === "agent") {
         try {
           if (!record(value) || !boundedJson(value) || value.v !== VERSION || !identifier(value.id))
             fail("PROTOCOL", "Invalid agent response")
           if (value.kind !== "agent.result" && value.kind !== "agent.error") fail("PROTOCOL", "Invalid agent response")
           const pending = agentCalls.get(value.id)
-          if (!pending || pending.session !== session) return
+          if (!pending || pending.session !== session) {
+            if (!budget(session)) dispose()
+            return
+          }
           if (value.kind === "agent.error") {
             if (typeof value.code !== "string" || typeof value.message !== "string") fail("PROTOCOL", "Invalid agent error")
             pending.reject(new BridgeError(value.code, value.message))
@@ -1092,6 +1096,10 @@ export function createBroker(options: BrokerOptions) {
             }
           dispose()
         }
+        return
+      }
+      if (!budget(session)) {
+        dispose()
         return
       }
       let message: Incoming

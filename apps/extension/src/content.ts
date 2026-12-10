@@ -11,8 +11,6 @@ if (!scope.__browserClientPageAgent) {
     url: `${location.origin}${location.pathname}`.slice(0, 2048),
     selection: window.getSelection()?.toString().slice(0, 4096) ?? "",
   })
-  const sensitiveSelector =
-    'input[type="password"], input[autocomplete*="cc-" i], input[name*="password" i], input[name*="card" i], input[name*="cvv" i], input[name*="cvc" i], textarea[autocomplete*="cc-" i]'
   const sensitive = (element: Element | null) => {
     const field = element?.closest("input, textarea, select")
     if (!(field instanceof HTMLInputElement || field instanceof HTMLTextAreaElement || field instanceof HTMLSelectElement))
@@ -26,7 +24,9 @@ if (!scope.__browserClientPageAgent) {
   // The template intentionally runs only in the top frame. An iframe may host
   // a cross-origin payment/password control we cannot inspect, so suppress the
   // screenshot conservatively instead of trying to inspect another origin.
-  const hasSensitiveFields = () => Boolean(document.querySelector(sensitiveSelector) || document.querySelector("iframe"))
+  const hasSensitiveFields = () =>
+    Boolean(document.querySelector("iframe")) ||
+    Array.from(document.querySelectorAll("input, textarea, select")).some((element) => sensitive(element))
   const impactText = (element: Element) =>
     `${element.textContent ?? ""} ${element.getAttribute("aria-label") ?? ""} ${element.getAttribute("name") ?? ""}`
       .trim()
@@ -77,9 +77,14 @@ if (!scope.__browserClientPageAgent) {
         active.dispatchEvent(new InputEvent("input", { bubbles: true, inputType: "insertText", data: value.text }))
       } else {
         const field = active as HTMLInputElement | HTMLTextAreaElement
-        const start = value.replace === false ? (field.selectionStart ?? field.value.length) : 0
-        const end = value.replace === false ? (field.selectionEnd ?? field.value.length) : field.value.length
-        field.setRangeText(value.text, start, end, "end")
+        const supportsSelection = field instanceof HTMLTextAreaElement || ["text", "search", "url", "tel"].includes(field.type)
+        if (supportsSelection) {
+          const start = value.replace === false ? (field.selectionStart ?? field.value.length) : 0
+          const end = value.replace === false ? (field.selectionEnd ?? field.value.length) : field.value.length
+          field.setRangeText(value.text, start, end, "end")
+        } else {
+          field.value = value.replace === false ? `${field.value}${value.text}` : value.text
+        }
         field.dispatchEvent(new InputEvent("input", { bubbles: true, inputType: "insertText", data: value.text }))
         field.dispatchEvent(new Event("change", { bubbles: true }))
       }

@@ -14,7 +14,7 @@ const help = `Usage:
   pnpm app remove INSTANCE [--apply] [--offline]
   pnpm app restore ARCHIVE [--apply] [--offline]
   pnpm app recover OPERATION [--apply]
-  pnpm app dev|build|start|preview INSTANCE
+  pnpm app dev|build|start|preview|preview-ui INSTANCE
   pnpm app run dev|build|lint|typecheck
 
 Maintenance previews are read-only and do not query the network.
@@ -63,6 +63,8 @@ async function main() {
         const app = selectApplications(apps, args[0])[0]
         assert(app)
         if (command === "preview-ui") assert.equal(app.type, "extension", "UI preview requires an extension instance")
+        if (command === "start") assert.equal(app.type, "web", "Production start requires a web instance")
+        if (command === "preview") assert(app.type !== "web", "Vite preview requires an admin or extension instance")
         await runner.run("pnpm", ["--filter", app.packageName, command === "preview-ui" ? "preview:ui" : command])
       }
     } finally {

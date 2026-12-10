@@ -152,7 +152,7 @@ const referenceSchema = {
     tabId: { type: "integer", minimum: 0 },
     documentId: { type: "string", minLength: 1, maxLength: 128 },
     origin: { type: "string", format: "uri" },
-    instanceId: { type: "string", maxLength: 128 },
+    instanceId: { type: "string", minLength: 1, maxLength: 128 },
   },
   required: ["adapterId", "adapterVersion", "tabId", "documentId", "origin", "instanceId"],
   additionalProperties: false,
@@ -254,7 +254,7 @@ export const browserAgentToolDefinitions: readonly BrowserAgentToolDefinition[] 
     description: "Read the registered editor state for the approved document.",
     capability: "editor.state.read",
     method: "editor.state.read",
-    inputSchema: { ...editorReadSchema, required: [] },
+    inputSchema: Object.freeze({ ...editorReadSchema, required: [] }),
   }),
   Object.freeze({
     name: "browser_editor_selection_read",
@@ -284,7 +284,7 @@ export const browserAgentToolDefinitions: readonly BrowserAgentToolDefinition[] 
       "Replace the registered selection with bounded plain text after user confirmation and a revision check. Reread on conflict or an unknown result. This tool never retries.",
     capability: "editor.content.replace",
     method: "editor.content.replace",
-    inputSchema: { ...editorWriteSchema, required: [...editorWriteSchema.required, "expectedRevision"] },
+    inputSchema: Object.freeze({ ...editorWriteSchema, required: [...editorWriteSchema.required, "expectedRevision"] }),
   }),
 ])
 

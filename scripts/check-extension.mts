@@ -81,6 +81,27 @@ export async function checkExtension(
     assert(script.js?.length > 0, "Content script has no entry")
     for (const path of [...script.js, ...(script.css ?? [])]) await localAsset(path)
   }
+  const allowedWebMatches = new Set([
+    ...(source.host_permissions ?? []),
+    ...(source.content_scripts ?? []).flatMap((script) => script.matches ?? []),
+  ])
+  for (const entry of manifest.web_accessible_resources ?? []) {
+    assert(entry && typeof entry === "object", "Invalid web_accessible_resources entry")
+    const matches: unknown[] = Array.isArray(entry.matches) ? entry.matches : []
+    assert(matches.length > 0, "Production web_accessible_resources entry must declare explicit matches")
+    for (const match of matches) {
+      assert(
+        typeof match === "string" && allowedWebMatches.has(match),
+        `Production web_accessible_resources widens allowed matches: ${String(match)}`,
+      )
+    }
+    const resources: unknown[] = Array.isArray(entry.resources) ? entry.resources : []
+    assert(resources.length > 0, "Production web_accessible_resources entry has no resources")
+    for (const resource of resources) {
+      assert(typeof resource === "string" && resource.length > 0, "Invalid web_accessible_resources path")
+      if (!resource.includes("*")) await localAsset(resource)
+    }
+  }
   for (const page of [
     manifest.action.default_popup,
     manifest.options_page,
@@ -101,14 +122,15 @@ export async function checkExtension(
   async function scan(dir: string) {
     for (const entry of await readdir(dir, { withFileTypes: true })) {
       const file = resolve(dir, entry.name)
+      assert(!entry.isSymbolicLink(), `Production output cannot include symbolic links: ${file}`)
       if (entry.isDirectory()) await scan(file)
-      else if (/\.(?:js|html|json)$/.test(entry.name)) {
+      else if (/\.(?:js|mjs|html|json)$/.test(entry.name)) {
         const content = await readFile(file, "utf8")
         assert(
           !/@vite\/client|@react-refresh|@crx\/client|__CRX_HMR_TOKEN__|crx:runtime-reload/.test(content),
           `Production output contains a development client: ${file}`,
         )
-        if (entry.name.endsWith(".js")) {
+        if (entry.name.endsWith(".js") || entry.name.endsWith(".mjs")) {
           const [imports] = parse(content, file)
           for (const dependency of imports) {
             // import.meta and imports whose paths are computed at runtime have

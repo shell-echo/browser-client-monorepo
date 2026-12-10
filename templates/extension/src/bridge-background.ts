@@ -1,11 +1,13 @@
 import { createBroker } from "@browser-client/extension-sdk/broker"
-import { PORT_NAME } from "@browser-client/extension-sdk/protocol"
+import { BridgeError, PORT_NAME } from "@browser-client/extension-sdk/protocol"
 import { webOrigins } from "./bridge-policy"
 import { readWorkspaceName, validateWorkspaceName } from "./lib/settings"
+import { createViewportCapture } from "./lib/viewport-capture"
 import { createChromeEditorRuntime } from "@browser-client/extension-sdk/editor"
 import { editorAdapters } from "./lib/editor-adapters.ts"
 
 const grantKey = `bridge:grants:v1:${chrome.extension.inIncognitoContext ? "private" : "regular"}`
+const captureViewport = createViewportCapture()
 const broker = createBroker({
   instance: chrome.runtime.id,
   editor: createChromeEditorRuntime(editorAdapters, chrome.scripting),
@@ -21,6 +23,27 @@ const broker = createBroker({
   authorizeOrigin: async (origin) => {
     const url = new URL(origin)
     return chrome.permissions.contains({ origins: [`${url.protocol}//${url.hostname}/*`] })
+  },
+  capturePage: async (tabId, { signal, assertAuthorized }) => {
+    const tab = await chrome.tabs.get(tabId)
+    const assertVisible = async () => {
+      const current = await chrome.tabs.query({ active: true, windowId: tab.windowId })
+      if (current[0]?.id !== tabId) throw new BridgeError("TAB_NOT_ACTIVE", "The selected tab is no longer visible")
+    }
+    const frame = await captureViewport(async () => {
+      await assertVisible()
+      assertAuthorized()
+      const frame = await chrome.tabs.captureVisibleTab(tab.windowId, { format: "jpeg", quality: 40 })
+      await assertVisible()
+      assertAuthorized()
+      return frame
+    }, signal)
+    await assertVisible()
+    assertAuthorized()
+    return { ...frame, mimeType: "image/jpeg" as const }
+  },
+  navigatePage: async (tabId, url) => {
+    await chrome.tabs.update(tabId, { url })
   },
   activeTab: async () => {
     const [tab] = await chrome.tabs.query({ active: true, lastFocusedWindow: true })

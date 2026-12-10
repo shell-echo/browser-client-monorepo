@@ -84,6 +84,37 @@ test("production bridge policy and side panel/content entry assets are checked",
   await assert.rejects(checkExtension(dist, source), /ENOENT/)
   await manifest({ ...source, side_panel: { default_path: "missing.html" } })
   await assert.rejects(checkExtension(dist, source), /Production bridge policy/)
+  await manifest({
+    ...source,
+    web_accessible_resources: [{ matches: ["http://localhost/*"], resources: ["agent.js"], use_dynamic_url: false }],
+  })
+  await checkExtension(dist, source)
+  await manifest({
+    ...source,
+    web_accessible_resources: [{ matches: ["<all_urls>"], resources: ["agent.js"], use_dynamic_url: false }],
+  })
+  await assert.rejects(checkExtension(dist, source), /web_accessible_resources widens/)
+  await manifest({
+    ...source,
+    web_accessible_resources: [{ matches: ["http://localhost/*"], resources: ["missing-war.js"], use_dynamic_url: false }],
+  })
+  await assert.rejects(checkExtension(dist, source), /ENOENT/)
+})
+
+test("independent extension and web-extension-demo seeds retain full browser-agent runtime", async () => {
+  const extRoot = new URL("../../templates/extension/", import.meta.url)
+  const background = await readFile(new URL("src/bridge-background.ts", extRoot), "utf8")
+  const content = await readFile(new URL("src/content.ts", extRoot), "utf8")
+  const capture = await readFile(new URL("src/lib/viewport-capture.ts", extRoot), "utf8")
+  const captureTest = await readFile(new URL("tests/viewport-capture.test.mts", extRoot), "utf8")
+  assert(
+    background.includes("capturePage") && background.includes("navigatePage") && background.includes("createViewportCapture"),
+  )
+  assert(content.includes("observe:") && content.includes("isRegisteredEditorTarget") && content.includes("hasSensitiveFields"))
+  assert(capture.includes("createViewportCapture") && captureTest.includes("createViewportCapture"))
+  const demoRoot = new URL("../../templates/web-extension-demo/", import.meta.url)
+  const connection = await readFile(new URL("src/app/extension/connection.tsx", demoRoot), "utf8")
+  assert(connection.includes("@browser-client/browser-agent") && connection.includes("browser_page_observe"))
 })
 
 test("production checker rejects leaked dev permissions, CSP, clients and missing assets", async (t) => {
