@@ -11,6 +11,7 @@ import {
   browserAgentDescriptor,
   editorCapabilities,
   editorLimits,
+  editorOrigin,
   validEditorJsonSchema,
   createLangChainBrowserAgentTools,
   createMcpBrowserAgentTools,
@@ -1678,16 +1679,24 @@ test("tool JSON schemas encode runtime constraints for scroll, confirm, patterns
     ["https://example.com", true],
     ["http://[::1]:8080", true],
     ["http://127.0.0.1:3000", true],
+    ["http://localhost:3000", true],
     ["https://example.com:8443", true],
+    ["https://example.com:65535", true],
     ["HTTPS://example.com", false],
     ["https://EXAMPLE.com", false],
     ["https://example.com:443", false],
     ["http://example.com:80", false],
+    ["https://example.com:0", false],
     ["https://example.com:08443", false],
     ["https://example.com:65536", false],
+    ["https://example.com.", false],
+    ["http://127.1", false],
+    ["http://[0:0:0:0:0:0:0:1]", false],
     ["https://example.com/", false],
   ] as const) {
     assert.equal(originPattern.test(sample), expected, `origin schema mismatch for ${sample}`)
+    assert.equal(editorOrigin(sample), expected, `editorOrigin mismatch for ${sample}`)
+    assert.equal(originPattern.test(sample), editorOrigin(sample), `schema vs runtime drift for ${sample}`)
   }
 })
 

@@ -192,8 +192,20 @@ export function editorVersion(value: unknown): value is number {
   return typeof value === "number" && Number.isSafeInteger(value) && value > 0
 }
 
+const VALID_PORT = "(?:[1-9][0-9]{0,3}|[1-5][0-9]{4}|6[0-4][0-9]{3}|65[0-4][0-9]{2}|655[0-2][0-9]|6553[0-5])"
+const IPV4_OCTET = "(?:25[0-5]|2[0-4][0-9]|1[0-9]{2}|[1-9]?[0-9])"
+const IPV4_HOST = `${IPV4_OCTET}(?:\\.${IPV4_OCTET}){3}`
+const DOMAIN_LABEL = "[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?"
+const ALPHA_TLD = "(?:[a-z](?:[a-z0-9-]{0,61}[a-z0-9])?|xn--[a-z0-9-]{1,59})"
+const DOMAIN_HOST = `(?:${DOMAIN_LABEL}\\.)*${ALPHA_TLD}`
+const CANONICAL_IPV6_HOST = "\\[(?!.*(?:\\[|:)0[0-9a-f])(?!.*(?:\\[|:)0:0(?::|\\]))(?!.*::.*::)[0-9a-f:]+\\]"
+const NORMALIZED_HOST = `(?:${IPV4_HOST}|${DOMAIN_HOST}|${CANONICAL_IPV6_HOST})`
+
+export const normalizedOriginPattern = `^(?:http://${NORMALIZED_HOST}(?::(?!80$)${VALID_PORT})?|https://${NORMALIZED_HOST}(?::(?!443$)${VALID_PORT})?)$`
+const normalizedOriginRegex = new RegExp(normalizedOriginPattern)
+
 export function editorOrigin(value: unknown): value is string {
-  if (typeof value !== "string" || value.length > 256) return false
+  if (typeof value !== "string" || value.length > 256 || !normalizedOriginRegex.test(value)) return false
   try {
     const url = new URL(value)
     return (url.protocol === "http:" || url.protocol === "https:") && value === url.origin
