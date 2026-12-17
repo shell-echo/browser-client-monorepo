@@ -214,7 +214,7 @@ const IPV6_BODY = [
   `(?:${HEXTET}:){3}${NZ_HEXTET}::${NZ_HEXTET}(?::${HEXTET})?`,
   `(?:${HEXTET}:){4}${NZ_HEXTET}::${NZ_HEXTET}`,
 ].join("|")
-const CANONICAL_IPV6_HOST = `\\[(?!.*(?:\\[|:)0:0(?::|\\]))(?:${IPV6_BODY})\\]`
+const CANONICAL_IPV6_HOST = `(?!.*(?:\\[|:)0:0(?::|\\]))\\[(?:${IPV6_BODY})\\]`
 const NORMALIZED_HOST = `(?:${IPV4_HOST}|${DOMAIN_HOST}|${CANONICAL_IPV6_HOST})`
 
 export const normalizedOriginPattern = `^(?:http://${NORMALIZED_HOST}(?::(?!80$)${VALID_PORT})?|https://${NORMALIZED_HOST}(?::(?!443$)${VALID_PORT})?)$`

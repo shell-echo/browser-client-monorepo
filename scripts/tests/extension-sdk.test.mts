@@ -1701,6 +1701,8 @@ test("tool JSON schemas encode runtime constraints for scroll, confirm, patterns
     ["https://example.com.", false],
     ["http://127.1", false],
     ["http://[0:0:0:0:0:0:0:1]", false],
+    ["http://[0:0:1:2:3:4:5:6]", false],
+    ["http://[0:0:1:2:3:4::]", false],
     ["http://[1:2:3:4:5:6:7::]", false],
     ["http://[::01]", false],
     ["http://[1]", false],
