@@ -147,6 +147,7 @@ export function createBroker(options: BrokerOptions) {
     string,
     {
       summary: EditorWriteApproval
+      fullText: string
       session: Session
       agent: Session
       grant: Grant
@@ -469,8 +470,14 @@ export function createBroker(options: BrokerOptions) {
       return { ...observation, screenshotSuppressedReason: "unavailable" as const }
     }
   }
-  async function pageAction(session: Session, capability: Capability, action: PageAction, signal: AbortSignal) {
-    const grant = requireGrant(session, capability)
+  async function pageAction(
+    session: Session,
+    capability: Capability,
+    action: PageAction,
+    signal: AbortSignal,
+    expectedGrant?: Grant,
+  ) {
+    const grant = requireGrant(session, capability, expectedGrant)
     const selectedTab = session.identity.kind === "ui" ? await options.activeTab() : undefined
     const key = selectedTab !== undefined ? `tab:${selectedTab}` : agentKey(session.identity.tabId, session.identity.documentId)
     const previous = actionTails.get(key) ?? Promise.resolve()
@@ -500,8 +507,8 @@ export function createBroker(options: BrokerOptions) {
       if (actionTails.get(key) === tail) actionTails.delete(key)
     }
   }
-  async function pageNavigate(session: Session, params: Record<string, unknown>, signal: AbortSignal) {
-    const grant = requireGrant(session, "page.navigate")
+  async function pageNavigate(session: Session, params: Record<string, unknown>, signal: AbortSignal, expectedGrant?: Grant) {
+    const grant = requireGrant(session, "page.navigate", expectedGrant)
     if (params.confirm !== true) fail("CONFIRMATION_REQUIRED", "Navigation requires explicit confirmation")
     const target = new URL(String(params.url))
     if (session.identity.kind === "web" && target.origin !== session.identity.origin)
@@ -587,7 +594,6 @@ export function createBroker(options: BrokerOptions) {
       action: operation.action,
       length: operation.text.length,
       preview: operation.text.slice(0, editorLimits.previewChars),
-      fullText: operation.text,
       start: range.start,
       end: range.end,
       expiresAt: deadline,
@@ -601,7 +607,7 @@ export function createBroker(options: BrokerOptions) {
         if (error) reject(error)
         else resolve()
       }
-      editorApprovals.set(id, { summary, session, agent, grant, finish })
+      editorApprovals.set(id, { summary, fullText: operation.text, session, agent, grant, finish })
       signal.addEventListener("abort", cancel, { once: true })
       changed("access")
     })
@@ -819,12 +825,21 @@ export function createBroker(options: BrokerOptions) {
     await ready
     if (!sessions.has(session) || signal.aborted) fail("CANCELLED", "Request cancelled")
     const { method, params } = request
+    const actionGrant =
+      method === "page.click" ||
+      method === "page.scroll" ||
+      method === "page.type" ||
+      method === "page.keypress" ||
+      method === "page.navigate"
+        ? requireGrant(session, method)
+        : undefined
     if (
       method !== "bridge.info" &&
       session.identity.kind === "web" &&
       !(await options.authorizeOrigin(session.identity.origin))
     )
       fail("FORBIDDEN", "Browser website access is unavailable")
+    if (actionGrant) requireGrant(session, method as Capability, actionGrant)
     if (editorMethod(method)) return editorRequest(session, method, request, signal)
     switch (method) {
       case "editor.write.pending":
@@ -832,6 +847,13 @@ export function createBroker(options: BrokerOptions) {
         return {
           writes: [...editorApprovals.values()].map((entry) => entry.summary).filter((item) => item.expiresAt > Date.now()),
         }
+      case "editor.write.detail": {
+        requireUI(session)
+        const approval = editorApprovals.get(String(params.id))
+        if (!approval || !grants.includes(approval.grant) || approval.summary.expiresAt <= Date.now())
+          fail("EXPIRED", "Editor confirmation is no longer pending")
+        return { id: approval.summary.id, fullText: approval.fullText }
+      }
       case "editor.write.decide": {
         requireUI(session)
         const approval = editorApprovals.get(String(params.id))
@@ -872,6 +894,7 @@ export function createBroker(options: BrokerOptions) {
             ...(params.confirm === undefined ? {} : { confirm: params.confirm as boolean }),
           },
           signal,
+          actionGrant,
         )
       case "page.scroll":
         return pageAction(
@@ -879,6 +902,7 @@ export function createBroker(options: BrokerOptions) {
           "page.scroll",
           { action: "scroll", deltaX: Number(params.deltaX), deltaY: Number(params.deltaY) },
           signal,
+          actionGrant,
         )
       case "page.type":
         return pageAction(
@@ -890,6 +914,7 @@ export function createBroker(options: BrokerOptions) {
             ...(params.replace === undefined ? {} : { replace: params.replace as boolean }),
           },
           signal,
+          actionGrant,
         )
       case "page.keypress":
         return pageAction(
@@ -901,9 +926,10 @@ export function createBroker(options: BrokerOptions) {
             ...(params.confirm === undefined ? {} : { confirm: params.confirm as boolean }),
           },
           signal,
+          actionGrant,
         )
       case "page.navigate":
-        return pageNavigate(session, params, signal)
+        return pageNavigate(session, params, signal, actionGrant)
       case "access.request": {
         if (session.identity.kind !== "web") fail("FORBIDDEN", "Only a Web document requests access")
         const requested = params.capabilities as Capability[]

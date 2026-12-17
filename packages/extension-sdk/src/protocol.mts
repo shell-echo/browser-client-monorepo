@@ -174,6 +174,7 @@ export interface Methods {
   "editor.content.insert": { params: EditorWriteInput; result: EditorWriteResult }
   "editor.content.replace": { params: EditorWriteInput & { expectedRevision: string }; result: EditorWriteResult }
   "editor.write.pending": { params: Record<string, never>; result: { writes: EditorWriteApproval[] } }
+  "editor.write.detail": { params: { id: string }; result: { id: string; fullText: string } }
   "editor.write.decide": { params: { id: string; allow: boolean }; result: { accepted: boolean } }
   "access.request": { params: { capabilities: Capability[] }; result: { id: string; status: "pending" | "granted" } }
   "access.pending": { params: Record<string, never>; result: { requests: AccessRequest[] } }
@@ -343,6 +344,7 @@ export function decodeIncoming(value: unknown): Incoming {
     case "access.decide":
       valid = exact(p, ["id", "allow"]) && identifier(p.id) && typeof p.allow === "boolean"
       break
+    case "editor.write.detail":
     case "access.revoke":
       valid = exact(p, ["id"]) && identifier(p.id)
       break
@@ -693,6 +695,14 @@ export function decodeResult(method: Method, value: unknown): unknown {
         Array.isArray(value.writes) &&
         value.writes.length <= 8 &&
         value.writes.every(validEditorApproval)
+      break
+    case "editor.write.detail":
+      valid =
+        exact(value, ["id", "fullText"]) &&
+        editorToken(value.id) &&
+        typeof value.fullText === "string" &&
+        value.fullText.length <= editorLimits.inputChars &&
+        !value.fullText.includes("\0")
       break
     case "access.pending":
       valid =

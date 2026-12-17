@@ -1746,7 +1746,8 @@ test("page privacy policy unifies sensitive selection suppression, screenshot su
     activeElement,
     querySelector: (selector) =>
       elements.find((el) => el.closest(selector) !== null || el.tagName.toLowerCase() === selector) ?? null,
-    querySelectorAll: () => elements,
+    querySelectorAll: (selector) =>
+      elements.filter((el) => el.closest(selector) !== null || el.tagName.toLowerCase() === selector),
   })
 
   assert.equal(policy.hasSensitiveContent(docWith(null, [normalParagraph])), false)

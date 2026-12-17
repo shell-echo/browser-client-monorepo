@@ -5,7 +5,16 @@ import { setTimeout as delay } from "node:timers/promises"
 import { editorCapabilities, editorLimits } from "../../packages/browser-agent/src/index.mts"
 import { BridgeError, createClient, type ClientDiagnosticEvent } from "../../packages/extension-sdk/src/client.mts"
 import { classifyBridgeError, createBrowserAgentClient } from "../../packages/extension-sdk/src/high-level.mts"
-import { createMemoryBridgeHarness, createMemoryPortPair } from "../../packages/extension-sdk/src/testing.mts"
+import {
+  createPagePrivacyPolicy,
+  type PageDocumentLike,
+  type PageElementLike,
+} from "../../packages/extension-sdk/src/page-policy.mts"
+import {
+  createMemoryBridgeHarness,
+  createMemoryPortPair,
+  verifyEditorAdapterCompliance,
+} from "../../packages/extension-sdk/src/testing.mts"
 
 const sha256 = (value: string) => createHash("sha256").update(value).digest("hex")
 
@@ -245,4 +254,375 @@ test("client diagnostics and redacted onDiagnostic events track state, epoch and
   )
   // Verify no sensitive fields appear in any diagnostic event.
   assert.equal(JSON.stringify(events).includes("Diag"), false)
+})
+
+test("grant replacement during initial authorizeOrigin rejects old scroll and navigate requests (P1-A)", async (t) => {
+  let agentCalls = 0
+  let navigateCalls = 0
+  let pauseAuth = false
+  let releaseAuth!: () => void
+  let authGate = Promise.resolve()
+  const harness = createMemoryBridgeHarness({
+    brokerOverrides: {
+      authorizeOrigin: async () => {
+        if (pauseAuth) await authGate
+        return true
+      },
+      navigatePage: async () => {
+        navigateCalls++
+      },
+    },
+  })
+  t.after(() => harness.close())
+  harness.attachAgent({
+    read: () => ({ title: "P", url: `${harness.origin}/`, selection: "" }),
+    action: (act) => {
+      agentCalls++
+      return { accepted: true, action: act.action }
+    },
+  })
+  const site = harness.client()
+  await harness.approve(site, ["page.scroll", "page.navigate"])
+  // Repeat approve fast path works (P3-B).
+  assert.equal((await harness.approve(site, ["page.scroll"])).status, "granted")
+
+  // Pause initial authorizeOrigin during scroll, replace grant with same capability, then release.
+  pauseAuth = true
+  authGate = new Promise<void>((resolve) => {
+    releaseAuth = resolve
+  })
+  const scrollPromise = site.request("page.scroll", { deltaX: 0, deltaY: 120 })
+  await delay(10)
+  // Replace grant via a second approval containing page.scroll + page.navigate + page.read.
+  pauseAuth = false
+  const replacement = await site.request("access.request", { capabilities: ["page.scroll", "page.navigate", "page.read"] })
+  await harness.admin.request("access.decide", { id: replacement.id, allow: true })
+  releaseAuth()
+  await assert.rejects(scrollPromise, { code: "NOT_AUTHORIZED" })
+  assert.equal(agentCalls, 0)
+
+  // Same check for page.navigate during initial authorizeOrigin.
+  pauseAuth = true
+  authGate = new Promise<void>((resolve) => {
+    releaseAuth = resolve
+  })
+  const navPromise = site.request("page.navigate", { url: `${harness.origin}/next`, confirm: true })
+  await delay(10)
+  pauseAuth = false
+  const replacement2 = await site.request("access.request", { capabilities: ["page.navigate", "workspace.read"] })
+  await harness.admin.request("access.decide", { id: replacement2.id, allow: true })
+  releaseAuth()
+  await assert.rejects(navPromise, { code: "NOT_AUTHORIZED" })
+  assert.equal(navigateCalls, 0)
+})
+
+test("late-arriving editor read and mutable params cannot bypass unknown-outcome guard (P1-B)", async (t) => {
+  const pair = createMemoryPortPair()
+  const reference = {
+    adapterId: "seq-editor",
+    adapterVersion: 1,
+    tabId: 7,
+    documentId: "document-one",
+    origin: "http://127.0.0.1:3000",
+    instanceId: "inst-1",
+  }
+  const descriptor = {
+    id: reference.adapterId,
+    version: reference.adapterVersion,
+    origins: [reference.origin],
+    capabilities: editorCapabilities,
+    maxInputChars: editorLimits.inputChars,
+    maxOutputChars: editorLimits.outputChars,
+  }
+  const rev = "a".repeat(64)
+  let pendingReadReply: (() => void) | undefined
+  pair.server.onMessage.addListener((raw) => {
+    const msg = raw as { kind?: string; id?: string; method?: string }
+    if (msg.kind !== "request" || !msg.id) return
+    if (msg.method === "bridge.info") {
+      pair.server.postMessage({
+        v: 1,
+        kind: "result",
+        id: msg.id,
+        value: { version: 1, epoch: "epoch-1", instance: "a".repeat(32), context: "web" },
+      })
+    } else if (msg.method === "editor.content.read") {
+      const id = msg.id
+      pendingReadReply = () => {
+        pair.server.postMessage({
+          v: 1,
+          kind: "result",
+          id,
+          value: { reference, text: "abc", fingerprint: rev, revision: rev, truncated: false, length: 3 },
+        })
+      }
+    } else if (msg.method === "editor.content.replace") {
+      pair.server.postMessage({
+        v: 1,
+        kind: "error",
+        id: msg.id,
+        code: "EDITOR_RESULT_UNKNOWN",
+        message: "Uncertain outcome",
+      })
+    } else if (msg.method === "editor.state.read") {
+      pair.server.postMessage({
+        v: 1,
+        kind: "result",
+        id: msg.id,
+        value: {
+          reference,
+          adapter: descriptor,
+          ready: true,
+          editable: true,
+          focused: true,
+          selectionAvailable: true,
+          contentAvailable: true,
+          revision: rev,
+          updatedAt: Date.now(),
+        },
+      })
+    }
+  })
+
+  const sdk = createClient({ connect: () => pair.client })
+  t.after(() => sdk.close())
+
+  // 1. Start a read BEFORE the unknown write.
+  const staleRead = sdk.request("editor.content.read", { reference })
+  for (let attempt = 0; !pendingReadReply && attempt < 30; attempt++) await delay(5)
+  assert(pendingReadReply)
+
+  // 2. Write fails with EDITOR_RESULT_UNKNOWN.
+  const writeInput = {
+    reference: { ...reference },
+    content: { format: "text" as const, value: "x" },
+    expectedRevision: rev,
+    confirm: true as const,
+  }
+  await assert.rejects(sdk.request("editor.content.replace", writeInput), { code: "EDITOR_RESULT_UNKNOWN" })
+  assert.equal(sdk.isEditorOutcomeUnknown(reference), true)
+
+  // 3. Deliver the earlier read response — it MUST NOT clear the unknown-outcome guard.
+  pendingReadReply()
+  await staleRead
+  assert.equal(sdk.isEditorOutcomeUnknown(reference), true)
+  await assert.rejects(sdk.request("editor.content.replace", writeInput), { code: "EDITOR_RESULT_UNKNOWN" })
+
+  // 4. A fresh read started AFTER the unknown outcome clears the guard.
+  await sdk.request("editor.state.read", { reference })
+  assert.equal(sdk.isEditorOutcomeUnknown(reference), false)
+})
+
+test("selection spanning an intermediate sensitive node is suppressed and high-impact ancestor/regex flags work (P1-C, P2-F)", () => {
+  const makeEl = (
+    tagName: string,
+    opts: { attrs?: Record<string, string>; textContent?: string; parents?: PageElementLike[] } = {},
+  ): PageElementLike => {
+    const attrs = opts.attrs ?? {}
+    const self: PageElementLike = {
+      tagName,
+      textContent: opts.textContent ?? "",
+      hasAttribute: (n) => Object.hasOwn(attrs, n),
+      getAttribute: (n) => (Object.hasOwn(attrs, n) ? attrs[n] : null),
+      closest(selector) {
+        for (const el of [self, ...(opts.parents ?? [])]) {
+          if (selector === "[data-browser-client-sensitive]" && el.hasAttribute("data-browser-client-sensitive")) return el
+          if (selector === "[data-browser-client-high-impact]" && el.hasAttribute("data-browser-client-high-impact")) return el
+        }
+        return null
+      },
+    }
+    return self
+  }
+  const policy = createPagePrivacyPolicy({ extraHighImpactPattern: /发布/g })
+  const before = makeEl("p", { textContent: "start" })
+  const secret = makeEl("span", { attrs: { "data-browser-client-sensitive": "" }, textContent: "SECRET" })
+  const after = makeEl("p", { textContent: "end" })
+  const doc: PageDocumentLike = {
+    activeElement: null,
+    querySelector: (sel) => (sel === "[data-browser-client-sensitive]" ? secret : null),
+    querySelectorAll: (sel) => (sel === "[data-browser-client-sensitive]" ? [secret] : []),
+  }
+  assert.equal(
+    policy.readSafeSelection(doc, {
+      anchorNode: { nodeType: 3, parentElement: before },
+      focusNode: { nodeType: 3, parentElement: after },
+      rangeCount: 1,
+      getRangeAt: () => ({ intersectsNode: (node) => node === secret }),
+      toString: () => "start SECRET end",
+    }),
+    "",
+  )
+  // High-impact ancestor marker + stateful global regex do not drift.
+  const highImpactParent = makeEl("div", { attrs: { "data-browser-client-high-impact": "" } })
+  const childIcon = makeEl("span", { parents: [highImpactParent] })
+  assert.equal(policy.requiresConfirmation(childIcon), true)
+  const publishBtn = makeEl("button", { textContent: "立即发布" })
+  assert.equal(policy.requiresConfirmation(publishBtn), true)
+  assert.equal(policy.requiresConfirmation(publishBtn), true)
+})
+
+test("access.ensure handles timeout and client close without unhandledRejection or hang (P2-A)", async (t) => {
+  const harness = createMemoryBridgeHarness()
+  t.after(() => harness.close())
+  const agent = createBrowserAgentClient(harness.client())
+  let unhandled: unknown
+  const onUnhandled = (reason: unknown) => {
+    unhandled = reason
+  }
+  process.on("unhandledRejection", onUnhandled)
+  t.after(() => process.off("unhandledRejection", onUnhandled))
+
+  await assert.rejects(agent.access.ensure(["page.read"], { timeoutMs: 15 }), { code: "TIMEOUT" })
+  await delay(30)
+  assert.equal(unhandled, undefined)
+
+  // Closing the client while ensure() is pending rejects immediately with CLOSED.
+  const pendingEnsure = agent.access.ensure(["page.read"])
+  await delay(10)
+  agent.close()
+  await assert.rejects(pendingEnsure, { code: "CLOSED" })
+})
+
+test("classifyBridgeError accounts for write and side-effect action contexts (P2-B)", () => {
+  const writeDisconnect = classifyBridgeError(new BridgeError("DISCONNECTED", "Closed"), { operation: "write" })
+  assert.equal(writeDisconnect.category, "unknown_outcome")
+  assert.equal(writeDisconnect.retryable, false)
+  assert.equal(writeDisconnect.requiresReread, true)
+
+  const actionDisconnect = classifyBridgeError(new BridgeError("DISCONNECTED", "Closed"), { method: "page.click" })
+  assert.equal(actionDisconnect.retryable, false)
+  assert.equal(actionDisconnect.requiresReread, true)
+})
+
+test("multiple large escaped editor approvals stay within bridge limits and expose fullText via editor.write.detail (P2-C)", async (t) => {
+  const descriptor = {
+    id: "big-editor",
+    version: 1,
+    origins: ["http://127.0.0.1:3000"],
+    capabilities: editorCapabilities,
+    maxInputChars: editorLimits.inputChars,
+    maxOutputChars: editorLimits.outputChars,
+  }
+  const revisionOf = (salt: string, instanceId: string, text: string) =>
+    sha256(JSON.stringify([salt, "revision", instanceId, text]))
+  const selectionOf = (salt: string, revision: string) => sha256(JSON.stringify([salt, "selection", revision, 0, 0, ""]))
+
+  const harness = createMemoryBridgeHarness({
+    brokerOverrides: {
+      editor: {
+        descriptors: [descriptor],
+        async invoke(operation) {
+          const { salt, reference } = operation
+          const rev = revisionOf(salt, reference.instanceId, "")
+          const sel = selectionOf(salt, rev)
+          if ("phase" in operation) {
+            if (operation.phase === "check") return { start: 0, end: 0, revision: rev, selectionFingerprint: sel }
+            return { before: "", start: 0, end: 0, nextRevision: rev, nextSelection: sel }
+          }
+          return {
+            reference,
+            adapter: descriptor,
+            ready: true,
+            editable: true,
+            focused: true,
+            selectionAvailable: true,
+            contentAvailable: true,
+            revision: rev,
+            updatedAt: Date.now(),
+          }
+        },
+      },
+    },
+  })
+  t.after(() => harness.close())
+  harness.attachAgent({
+    read: () => ({ title: "B", url: `${harness.origin}/`, selection: "" }),
+    editorIdentity: () => ({ id: descriptor.id, version: descriptor.version, instance: "inst-1" }),
+  })
+  const site = harness.client()
+  await harness.approve(site, [...editorCapabilities])
+  const state = await site.request("editor.state.read", {})
+
+  // Queue 6 max-length heavily-escaped payloads (would exceed 128 KiB if fullText were embedded in pending list).
+  const heavyText = "\x01".repeat(editorLimits.inputChars)
+  const pendingWrites: Array<Promise<unknown>> = []
+  let list: { writes: Array<{ id: string; fullText?: string; preview: string; length: number }> } = { writes: [] }
+  for (let count = 1; count <= 6; count++) {
+    pendingWrites.push(
+      site.request("editor.content.insert", {
+        reference: state.reference,
+        content: { format: "text", value: heavyText },
+        confirm: true,
+      }),
+    )
+    for (let attempt = 0; list.writes.length < count && attempt < 40; attempt++) {
+      list = await harness.admin.request("editor.write.pending", {})
+      if (list.writes.length < count) await delay(5)
+    }
+    assert.equal(list.writes.length, count)
+  }
+  assert.equal(list.writes[0].fullText, undefined)
+  const detail = await harness.admin.request("editor.write.detail", { id: list.writes[0].id })
+  assert.equal(detail.fullText, heavyText)
+  for (const w of list.writes) await harness.admin.request("editor.write.decide", { id: w.id, allow: false })
+  for (const p of pendingWrites) await assert.rejects(p, { code: "CONFIRMATION_REQUIRED" })
+})
+
+test("onDiagnostic sanitizes arbitrary error codes to UNKNOWN and isolates async rejections (P2-D)", async (t) => {
+  const pair = createMemoryPortPair()
+  pair.server.onMessage.addListener((raw) => {
+    const msg = raw as { kind?: string; id?: string; method?: string }
+    if (msg.kind === "request" && msg.method === "bridge.info") {
+      pair.server.postMessage({
+        v: 1,
+        kind: "result",
+        id: msg.id,
+        value: { version: 1, epoch: "epoch-1", instance: "a".repeat(32), context: "web" },
+      })
+    } else if (msg.kind === "request" && msg.method === "page.read") {
+      pair.server.postMessage({
+        v: 1,
+        kind: "error",
+        id: msg.id,
+        code: "https://secret.example/token=leak",
+        message: "Custom failure",
+      })
+    }
+  })
+  const events: ClientDiagnosticEvent[] = []
+  const sdk = createClient({
+    connect: () => pair.client,
+    onDiagnostic: async (event) => {
+      events.push(event)
+      throw new Error("async observer error")
+    },
+  })
+  t.after(() => sdk.close())
+  await assert.rejects(sdk.request("page.read", {}))
+  const errEvent = events.find((e) => e.type === "request" && e.method === "page.read" && e.status === "error")
+  assert(errEvent && errEvent.type === "request")
+  assert.equal(errEvent.code, "UNKNOWN")
+  assert.equal(JSON.stringify(events).includes("secret.example"), false)
+})
+
+test("verifyEditorAdapterCompliance rejects non-boolean isTarget return values (P3-A)", () => {
+  assert.throws(
+    () =>
+      verifyEditorAdapterCompliance({
+        descriptor: {
+          id: "bad-target",
+          version: 1,
+          origins: ["http://127.0.0.1:3000"],
+          capabilities: ["editor.state.read"],
+          maxInputChars: editorLimits.inputChars,
+          maxOutputChars: editorLimits.outputChars,
+        },
+        mainWorldMethods: [{ name: "editor.state.read", inputSchema: { type: "object" }, outputSchema: { type: "object" } }],
+        identity: () => null,
+        isTarget: (() => "yes") as unknown as (el: Element | null) => boolean,
+        mainWorld: async () => ({}),
+      }),
+    /must return a boolean/,
+  )
 })

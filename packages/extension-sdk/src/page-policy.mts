@@ -8,11 +8,16 @@ export interface PageElementLike {
   name?: string
   id?: string
   autocomplete?: string
+  isContentEditable?: boolean
 }
 
 export interface PageNodeLike {
   nodeType: number
   parentElement: PageElementLike | null
+}
+
+export interface PageRangeLike {
+  intersectsNode?(node: never): boolean
 }
 
 export interface PageDocumentLike {
@@ -24,6 +29,8 @@ export interface PageDocumentLike {
 export interface PageSelectionLike {
   anchorNode: PageNodeLike | null
   focusNode: PageNodeLike | null
+  rangeCount?: number
+  getRangeAt?(index: number): PageRangeLike
   toString(): string
 }
 
@@ -34,12 +41,13 @@ export interface PagePrivacyPolicyOptions {
   isSensitiveDocument?: (document: PageDocumentLike) => boolean
   /** Extension-configured hook to classify custom or localized high-impact controls. */
   isHighImpactElement?: (element: PageElementLike) => boolean
-  /** Additional pattern matched against control text, aria-label and name. */
+  /** Additional pattern matched against control text, aria-label and name. Stateful g/y flags are stripped automatically. */
   extraHighImpactPattern?: RegExp
 }
 
-const SENSITIVE_FIELD_SELECTOR = 'input, textarea, select, [role="textbox"], [contenteditable="true"]'
+const SENSITIVE_FIELD_SELECTOR = 'input, textarea, select, [role="textbox"], [contenteditable]:not([contenteditable="false"])'
 const SENSITIVE_MARKER_SELECTOR = "[data-browser-client-sensitive]"
+const HIGH_IMPACT_MARKER_SELECTOR = "[data-browser-client-high-impact]"
 const SENSITIVE_AUTOCOMPLETE = /\b(current-password|new-password|one-time-code|cc-[a-z-]+)\b/i
 const SENSITIVE_METADATA = /password|passcode|secret|otp|token|card|cvv|cvc|security.?code|iban|ssn/i
 const DEFAULT_HIGH_IMPACT = /\b(submit|send|purchase|buy|pay|delete|remove|transfer|publish|confirm)\b/i
@@ -62,12 +70,20 @@ function fieldMetadata(element: PageElementLike) {
   return { name, id, autocomplete, ariaLabel }
 }
 
+function statelessPattern(pattern: RegExp | undefined): RegExp | undefined {
+  if (!pattern) return undefined
+  const flags = pattern.flags.replace(/[gy]/g, "")
+  return new RegExp(pattern.source, flags)
+}
+
 export function createPagePrivacyPolicy(options: PagePrivacyPolicyOptions = {}) {
+  const extraHighImpact = statelessPattern(options.extraHighImpactPattern)
+
   function isSensitiveElement(element: PageElementLike | null): boolean {
     if (!element) return false
     if (element.closest(SENSITIVE_MARKER_SELECTOR) !== null) return true
     if (options.isSensitiveElement?.(element)) return true
-    const field = element.closest(SENSITIVE_FIELD_SELECTOR)
+    const field = element.isContentEditable ? element : element.closest(SENSITIVE_FIELD_SELECTOR)
     if (!field) return false
     if (field !== element && options.isSensitiveElement?.(field)) return true
     const tag = field.tagName.toLowerCase()
@@ -77,6 +93,15 @@ export function createPagePrivacyPolicy(options: PagePrivacyPolicyOptions = {}) 
     if (SENSITIVE_AUTOCOMPLETE.test(autocomplete)) return true
     if (SENSITIVE_METADATA.test(`${name} ${id} ${autocomplete} ${ariaLabel}`)) return true
     return false
+  }
+
+  function sensitiveElementsIn(doc: PageDocumentLike): PageElementLike[] {
+    const found: PageElementLike[] = []
+    for (const element of doc.querySelectorAll(SENSITIVE_MARKER_SELECTOR)) found.push(element)
+    for (const element of doc.querySelectorAll(SENSITIVE_FIELD_SELECTOR)) {
+      if (isSensitiveElement(element) && !found.includes(element)) found.push(element)
+    }
+    return found
   }
 
   function hasSensitiveContent(doc: PageDocumentLike): boolean {
@@ -89,10 +114,38 @@ export function createPagePrivacyPolicy(options: PagePrivacyPolicyOptions = {}) 
     return false
   }
 
+  function selectionIntersectsSensitive(doc: PageDocumentLike, selection: PageSelectionLike): boolean {
+    const targets = sensitiveElementsIn(doc)
+    if (!targets.length) return Boolean(options.isSensitiveDocument?.(doc))
+    const count = selection.rangeCount
+    if (typeof count !== "number" || typeof selection.getRangeAt !== "function") {
+      // Cannot inspect intermediate nodes safely when sensitive elements exist in the document; fail closed.
+      return true
+    }
+    for (let index = 0; index < count; index++) {
+      let range: PageRangeLike
+      try {
+        range = selection.getRangeAt(index)
+      } catch {
+        return true
+      }
+      if (typeof range.intersectsNode !== "function") return true
+      for (const target of targets) {
+        try {
+          if (range.intersectsNode(target as never)) return true
+        } catch {
+          return true
+        }
+      }
+    }
+    return false
+  }
+
   function readSafeSelection(doc: PageDocumentLike, selection: PageSelectionLike | null): string {
     if (isSensitiveElement(doc.activeElement)) return ""
     if (!selection) return ""
     if (isSensitiveElement(elementOf(selection.anchorNode)) || isSensitiveElement(elementOf(selection.focusNode))) return ""
+    if (selectionIntersectsSensitive(doc, selection)) return ""
     return selection.toString().slice(0, 4096)
   }
 
@@ -108,10 +161,11 @@ export function createPagePrivacyPolicy(options: PagePrivacyPolicyOptions = {}) 
     const type = (element.type ?? element.getAttribute("type") ?? "").toLowerCase()
     if (tag === "button" && element.closest("form") !== null) return true
     if (tag === "input" && type === "submit") return true
-    if (element.hasAttribute("data-browser-client-high-impact")) return true
+    if (element.hasAttribute("data-browser-client-high-impact") || element.closest(HIGH_IMPACT_MARKER_SELECTOR) !== null)
+      return true
     const text = impactText(element)
     if (DEFAULT_HIGH_IMPACT.test(text)) return true
-    if (options.extraHighImpactPattern?.test(text)) return true
+    if (extraHighImpact?.test(text)) return true
     if (options.isHighImpactElement?.(element)) return true
     return false
   }

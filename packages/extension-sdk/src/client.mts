@@ -63,16 +63,60 @@ export interface ClientOptions {
   timeoutMs?: number
   reconnect?: boolean
   /** Optional local diagnostic sink. Events never include page content, screenshots, URLs or payloads. */
-  onDiagnostic?: (event: ClientDiagnosticEvent) => void
+  onDiagnostic?: (event: ClientDiagnosticEvent) => void | Promise<void>
 }
 type Pending = {
   method: Method
   editorRef?: string
+  sentSeq: number
   startedAt: number
   resolve: (value: unknown) => void
   reject: (error: Error) => void
   timer: ReturnType<typeof setTimeout>
   abort?: () => void
+}
+const DIAGNOSTIC_ERROR_CODES = new Set([
+  "ADAPTER_NOT_FOUND",
+  "BUSY",
+  "CANCELLED",
+  "CLOSED",
+  "CONFIGURATION",
+  "CONFIRMATION_REQUIRED",
+  "DISCONNECTED",
+  "DOCUMENT_CHANGED",
+  "EDITOR_NOT_READY",
+  "EDITOR_RESULT_UNKNOWN",
+  "EDITOR_WRITE_DECLINED",
+  "EXPIRED",
+  "FORBIDDEN",
+  "INVALID_INPUT",
+  "NOT_AUTHORIZED",
+  "NOT_EDITABLE",
+  "NOT_FOUND",
+  "NO_TEXT_TARGET",
+  "PAYLOAD_TOO_LARGE",
+  "PROTOCOL",
+  "RATE_LIMITED",
+  "REVISION_CONFLICT",
+  "SELECTION_CONFLICT",
+  "SENSITIVE_FIELD",
+  "TARGET_NOT_FOUND",
+  "TIMEOUT",
+  "UNAVAILABLE",
+  "UNSUPPORTED",
+])
+function sanitizeDiagnosticCode(code: string | undefined): string | undefined {
+  if (code === undefined) return undefined
+  return DIAGNOSTIC_ERROR_CODES.has(code) ? code : "UNKNOWN"
+}
+function snapshotParams(params: unknown): unknown {
+  if (!record(params)) return params
+  const normalized = Object.fromEntries(Object.entries(params).filter(([, value]) => value !== undefined))
+  try {
+    return structuredClone(normalized)
+  } catch {
+    throw new BridgeError("PROTOCOL", "Request parameters cannot be cloned")
+  }
 }
 function editorRefKey(value: unknown): string | undefined {
   if (!record(value)) return undefined
@@ -106,6 +150,7 @@ export function createClient(options: ClientOptions) {
   let reconnectTimer: ReturnType<typeof setTimeout> | undefined
   let attempts = 0
   let counter = 0
+  let logicalSeq = 0
   let requests = 0
   let observedConnection: Promise<void> | undefined
   const connectionWaiters = new Set<{ resolve(): void; reject(error: Error): void }>()
@@ -114,14 +159,19 @@ export function createClient(options: ClientOptions) {
   const subscriptions = new Map<Topic, Set<(value: Json) => void>>()
   const revisions = new Map<Topic, { epoch: string; revision: number }>()
   const states = new Set<(value: ConnectionState) => void>()
-  const unknownEditors = new Set<string>()
+  const unknownEditors = new Map<string, number>()
   function getState(): ConnectionState {
     return state
   }
   function emitDiagnostic(event: ClientDiagnosticEvent) {
     if (!options.onDiagnostic) return
     try {
-      options.onDiagnostic(event)
+      const result = options.onDiagnostic(event)
+      if (result && typeof (result as PromiseLike<void>).then === "function") {
+        void Promise.resolve(result).catch(() => {
+          /* Async diagnostic observer failures cannot break routing. */
+        })
+      }
     } catch {
       /* Diagnostic observers cannot break routing. */
     }
@@ -163,13 +213,13 @@ export function createClient(options: ClientOptions) {
       else if (code === "RATE_LIMITED" || code === "BUSY") rateLimitedRequests++
       if (code === "REVISION_CONFLICT" || code === "SELECTION_CONFLICT") editorConflictCount++
       if (unknown) editorUnknownOutcomeCount++
-      if (unknown && entry.editorRef) unknownEditors.add(entry.editorRef)
+      if (unknown && entry.editorRef) unknownEditors.set(entry.editorRef, ++logicalSeq)
       emitDiagnostic({
         type: "request",
         method: entry.method,
         status: "error",
         durationMs: Math.max(0, Date.now() - entry.startedAt),
-        code,
+        code: sanitizeDiagnosticCode(code),
       })
       entry.reject(
         hint && error instanceof BridgeError && ["TIMEOUT", "CANCELLED", "DISCONNECTED", "CLOSED"].includes(error.code)
@@ -185,9 +235,14 @@ export function createClient(options: ClientOptions) {
         durationMs: Math.max(0, Date.now() - entry.startedAt),
       })
       if (entry.method === "editor.state.read" || entry.method === "editor.content.read") {
-        if (entry.editorRef) unknownEditors.delete(entry.editorRef)
+        const clearIfFresh = (key: string | undefined) => {
+          if (!key) return
+          const unknownSince = unknownEditors.get(key)
+          if (unknownSince !== undefined && entry.sentSeq > unknownSince) unknownEditors.delete(key)
+        }
+        clearIfFresh(entry.editorRef)
         const refKey = record(value) ? editorRefKey(value.reference) : undefined
-        if (refKey) unknownEditors.delete(refKey)
+        clearIfFresh(refKey)
       }
       entry.resolve(value)
     }
@@ -304,10 +359,20 @@ export function createClient(options: ClientOptions) {
         settle(id, undefined, new BridgeError(code, code === "TIMEOUT" ? "Extension request timed out" : "Request cancelled"))
       }
       const onAbort = () => cancel("CANCELLED")
-      const editorRef = editorMethod(method) && record(params) ? editorRefKey(params.reference) : undefined
+      const editorRef = editorMethod(method) && record(normalizedParams) ? editorRefKey(normalizedParams.reference) : undefined
+      if (editorMethod(method) && editorWriteMethod(method) && editorRef && unknownEditors.has(editorRef)) {
+        reject(
+          new BridgeError(
+            "EDITOR_RESULT_UNKNOWN",
+            "Previous editor write outcome is unknown. Reread editor state before editing again.",
+          ),
+        )
+        return
+      }
       const entry: Pending = {
         method,
         editorRef,
+        sentSeq: ++logicalSeq,
         startedAt: Date.now(),
         resolve,
         reject,
@@ -442,21 +507,25 @@ export function createClient(options: ClientOptions) {
         states.delete(listener)
       }
     },
+    isEditorOutcomeUnknown(reference: unknown): boolean {
+      const key = editorRefKey(reference)
+      return key !== undefined && unknownEditors.has(key)
+    },
     async request<M extends Method>(
       method: M,
       params: Methods[M]["params"],
       options: { signal?: AbortSignal } = {},
     ): Promise<Methods[M]["result"]> {
       if (options.signal?.aborted) throw new BridgeError("CANCELLED", "Request cancelled")
+      const clonedParams = snapshotParams(params)
       if (
         editorMethod(method) &&
         editorWriteMethod(method) &&
-        !validEditorWriteInput(params, method === "editor.content.replace")
+        !validEditorWriteInput(clonedParams, method === "editor.content.replace")
       )
         throw new BridgeError("INVALID_INPUT", "Invalid editor write input")
       if (editorMethod(method) && editorWriteMethod(method)) {
-        const raw: unknown = params
-        const refKey = record(raw) ? editorRefKey(raw.reference) : undefined
+        const refKey = record(clonedParams) ? editorRefKey(clonedParams.reference) : undefined
         if (refKey && unknownEditors.has(refKey))
           throw new BridgeError(
             "EDITOR_RESULT_UNKNOWN",
@@ -469,7 +538,7 @@ export function createClient(options: ClientOptions) {
         if (state === "disconnected") attempts = 0
         await waitForConnection(options.signal)
         // Commands are never retried automatically: disconnect can leave their outcome unknown.
-        return (await send(method, params, options.signal)) as Methods[M]["result"]
+        return (await send(method, clonedParams, options.signal)) as Methods[M]["result"]
       } finally {
         requests--
       }

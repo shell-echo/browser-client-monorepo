@@ -68,9 +68,11 @@ test("SDK packages build standalone ESM + declaration outputs and run inside an 
 
   // Verify generated dist files and publishConfig.exports wiring.
   const agentPkg = JSON.parse(await readFile(join(repoRoot, "packages/browser-agent/package.json"), "utf8")) as {
+    version: string
     publishConfig: { exports: Record<string, { types: string; default: string }> }
   }
   const sdkPkg = JSON.parse(await readFile(join(repoRoot, "packages/extension-sdk/package.json"), "utf8")) as {
+    version: string
     publishConfig: { exports: Record<string, { types: string; default: string }> }
   }
   for (const [pkgDir, pkg] of [
@@ -96,14 +98,14 @@ test("SDK packages build standalone ESM + declaration outputs and run inside an 
   await mkdir(sdkInstallDir, { recursive: true })
   await runner.run("tar", [
     "-xzf",
-    join(packDir, "browser-client-browser-agent-0.1.0.tgz"),
+    join(packDir, `browser-client-browser-agent-${agentPkg.version}.tgz`),
     "--strip-components=1",
     "-C",
     agentInstallDir,
   ])
   await runner.run("tar", [
     "-xzf",
-    join(packDir, "browser-client-extension-sdk-0.1.0.tgz"),
+    join(packDir, `browser-client-extension-sdk-${sdkPkg.version}.tgz`),
     "--strip-components=1",
     "-C",
     sdkInstallDir,
@@ -113,7 +115,7 @@ test("SDK packages build standalone ESM + declaration outputs and run inside an 
     dependencies: Record<string, string>
     exports: Record<string, { types: string; default: string }>
   }
-  assert.equal(packedSdkManifest.dependencies["@browser-client/browser-agent"], "0.1.0")
+  assert.equal(packedSdkManifest.dependencies["@browser-client/browser-agent"], agentPkg.version)
   assert.equal(packedSdkManifest.exports["."].default, "./dist/client.mjs")
 
   // Execute plain Node.js ESM consumer against the unpacked dist packages (no TS, no workspace).
@@ -145,4 +147,57 @@ try {
   const consumerRunner = createCommandRunner({ cwd: consumerDir, timeoutMs: 20_000 })
   t.after(() => consumerRunner.close())
   await consumerRunner.run(process.execPath, ["smoke.mjs"])
+
+  // Also run strict TypeScript typechecking across all 12 public subpaths in the isolated consumer.
+  await writeFile(
+    join(consumerDir, "tsconfig.json"),
+    JSON.stringify({
+      compilerOptions: {
+        strict: true,
+        target: "ES2023",
+        lib: ["ES2023", "DOM", "DOM.Iterable"],
+        module: "NodeNext",
+        moduleResolution: "NodeNext",
+        skipLibCheck: true,
+        noEmit: true,
+      },
+      include: ["types-check.ts"],
+    }),
+  )
+  await writeFile(
+    join(consumerDir, "types-check.ts"),
+    `import * as agentRoot from "@browser-client/browser-agent"
+import * as agentCaps from "@browser-client/browser-agent/capabilities"
+import * as agentEditor from "@browser-client/browser-agent/editor"
+import * as agentTools from "@browser-client/browser-agent/tools"
+import * as sdkRoot from "@browser-client/extension-sdk"
+import * as sdkProtocol from "@browser-client/extension-sdk/protocol"
+import * as sdkBroker from "@browser-client/extension-sdk/broker"
+import * as sdkAgent from "@browser-client/extension-sdk/agent"
+import * as sdkEditor from "@browser-client/extension-sdk/editor"
+import * as sdkPolicy from "@browser-client/extension-sdk/page-policy"
+import * as sdkHighLevel from "@browser-client/extension-sdk/high-level"
+import * as sdkTesting from "@browser-client/extension-sdk/testing"
+
+export const verified = [
+  agentRoot.browserAgentDescriptor.apiVersion,
+  agentCaps.browserAgentCapabilities.length,
+  agentEditor.editorLimits.inputChars,
+  agentTools.createMcpBrowserAgentTools().length,
+  typeof sdkRoot.createClient,
+  sdkProtocol.VERSION,
+  typeof sdkBroker.createBroker,
+  typeof sdkAgent.createPageAgent,
+  typeof sdkEditor.createEditorRuntime,
+  typeof sdkPolicy.createPagePrivacyPolicy,
+  typeof sdkHighLevel.createBrowserAgentClient,
+  typeof sdkTesting.createMemoryBridgeHarness,
+]
+`,
+  )
+  await consumerRunner.run(process.execPath, [
+    join(repoRoot, "node_modules/typescript/bin/tsc"),
+    "-p",
+    join(consumerDir, "tsconfig.json"),
+  ])
 })

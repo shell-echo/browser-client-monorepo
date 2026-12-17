@@ -7,7 +7,8 @@ import type {
 } from "@browser-client/browser-agent"
 import { BridgeError, createClient } from "./client.mts"
 import type { BridgeClient, ClientOptions } from "./client.mts"
-import type { Capability, Json } from "./protocol.mts"
+import { editorMethod, editorWriteMethod } from "./protocol.mts"
+import type { Capability, Json, Method } from "./protocol.mts"
 
 export type BridgeErrorCategory =
   | "authorization"
@@ -20,6 +21,11 @@ export type BridgeErrorCategory =
   | "environment"
   | "unknown"
 
+export interface BridgeErrorContext {
+  method?: Method
+  operation?: "read" | "write" | "action"
+}
+
 export interface ClassifiedBridgeError {
   category: BridgeErrorCategory
   code: string
@@ -29,7 +35,10 @@ export interface ClassifiedBridgeError {
   requiresApproval: boolean
 }
 
-export function classifyBridgeError(error: unknown): ClassifiedBridgeError {
+const SIDE_EFFECT_PAGE_METHODS = new Set<Method>(["page.click", "page.scroll", "page.type", "page.keypress", "page.navigate"])
+const AMBIGUOUS_OUTCOME_CODES = new Set(["EDITOR_RESULT_UNKNOWN", "TIMEOUT", "CANCELLED", "DISCONNECTED", "CLOSED"])
+
+export function classifyBridgeError(error: unknown, context: BridgeErrorContext = {}): ClassifiedBridgeError {
   if (!(error instanceof BridgeError)) {
     return {
       category: "unknown",
@@ -41,6 +50,33 @@ export function classifyBridgeError(error: unknown): ClassifiedBridgeError {
     }
   }
   const { code, message } = error
+  const isWrite =
+    context.operation === "write" ||
+    (context.method !== undefined && editorMethod(context.method) && editorWriteMethod(context.method))
+  const isAction =
+    context.operation === "action" || (context.method !== undefined && SIDE_EFFECT_PAGE_METHODS.has(context.method))
+
+  if (isWrite && AMBIGUOUS_OUTCOME_CODES.has(code)) {
+    return {
+      category: "unknown_outcome",
+      code,
+      message,
+      retryable: false,
+      requiresReread: true,
+      requiresApproval: false,
+    }
+  }
+  if (isAction && AMBIGUOUS_OUTCOME_CODES.has(code)) {
+    return {
+      category: "connection",
+      code,
+      message,
+      retryable: false,
+      requiresReread: true,
+      requiresApproval: false,
+    }
+  }
+
   switch (code) {
     case "NOT_AUTHORIZED":
     case "FORBIDDEN":
@@ -169,7 +205,9 @@ export interface EditorReplaceProposal {
 export interface EditorHandle {
   readonly reference: EditorReference
   readonly capabilities: readonly Capability[]
+  /** Returns a cloned snapshot of the last known state. Call readState() for fresh state. */
   getState(): EditorState
+  /** Delegates to the underlying client's unknown-outcome guard for this editor reference. */
   needsReconcile(): boolean
   readState(options?: RequestCallOptions): Promise<EditorState>
   readSelection(options?: RequestCallOptions): Promise<EditorSelection>
@@ -190,14 +228,12 @@ function grantedCapabilitiesFromSnapshot(snapshot: Json): readonly Capability[] 
 }
 
 function createEditorHandle(raw: BridgeClient, initialState: EditorState): EditorHandle {
-  let latestState = initialState
-  let unknownOutcome = false
+  let latestState = structuredClone(initialState)
 
   async function refreshState(options?: RequestCallOptions): Promise<EditorState> {
-    const next = await raw.request("editor.state.read", { reference: latestState.reference }, options)
-    latestState = next
-    unknownOutcome = false
-    return next
+    const next = await raw.request("editor.state.read", { reference: structuredClone(latestState.reference) }, options)
+    latestState = structuredClone(next)
+    return structuredClone(next)
   }
 
   async function runWrite(
@@ -205,48 +241,37 @@ function createEditorHandle(raw: BridgeClient, initialState: EditorState): Edito
     proposal: EditorInsertProposal,
     options?: RequestCallOptions,
   ): Promise<EditorWriteResult> {
-    try {
-      const result = await raw.request(
-        method,
-        {
-          reference: latestState.reference,
-          content: { format: "text", value: proposal.text },
-          expectedRevision: proposal.expectedRevision,
-          expectedSelectionFingerprint: proposal.expectedSelectionFingerprint,
-          confirm: true,
-        },
-        options,
-      )
-      latestState = { ...latestState, revision: result.revision, updatedAt: Date.now() }
-      return result
-    } catch (error) {
-      if (
-        error instanceof BridgeError &&
-        ["EDITOR_RESULT_UNKNOWN", "TIMEOUT", "CANCELLED", "DISCONNECTED", "CLOSED"].includes(error.code)
-      ) {
-        unknownOutcome = true
-      }
-      throw error
-    }
+    const result = await raw.request(
+      method,
+      {
+        reference: structuredClone(latestState.reference),
+        content: { format: "text", value: proposal.text },
+        expectedRevision: proposal.expectedRevision,
+        expectedSelectionFingerprint: proposal.expectedSelectionFingerprint,
+        confirm: true,
+      },
+      options,
+    )
+    latestState = { ...latestState, revision: result.revision, updatedAt: Date.now() }
+    return result
   }
 
   return {
     get reference() {
-      return latestState.reference
+      return structuredClone(latestState.reference)
     },
     get capabilities() {
-      return latestState.adapter.capabilities
+      return [...latestState.adapter.capabilities]
     },
-    getState: () => latestState,
-    needsReconcile: () => unknownOutcome,
+    getState: () => structuredClone(latestState),
+    needsReconcile: () => raw.isEditorOutcomeUnknown(latestState.reference),
     readState: refreshState,
     readSelection(options) {
-      return raw.request("editor.selection.read", { reference: latestState.reference }, options)
+      return raw.request("editor.selection.read", { reference: structuredClone(latestState.reference) }, options)
     },
     async readContent(options) {
-      const content = await raw.request("editor.content.read", { reference: latestState.reference }, options)
+      const content = await raw.request("editor.content.read", { reference: structuredClone(latestState.reference) }, options)
       latestState = { ...latestState, revision: content.revision }
-      unknownOutcome = false
       return content
     },
     proposeInsert(proposal, options) {
@@ -264,10 +289,12 @@ export function createBrowserAgentClient(source: ClientOptions | BridgeClient) {
 
   function waitForAccess(required: readonly Capability[], options: WaitForAccessOptions = {}): Promise<readonly Capability[]> {
     if (options.signal?.aborted) return Promise.reject(new BridgeError("CANCELLED", "Access wait cancelled"))
+    if (raw.getState() === "closed") return Promise.reject(new BridgeError("CLOSED", "SDK client disposed"))
     return new Promise((resolve, reject) => {
       let settled = false
       let timer: ReturnType<typeof setTimeout> | undefined
       let stopSubscription: (() => void) | undefined
+      let stopState: (() => void) | undefined
 
       const finish = (value?: readonly Capability[], error?: Error) => {
         if (settled) return
@@ -275,6 +302,7 @@ export function createBrowserAgentClient(source: ClientOptions | BridgeClient) {
         if (timer) clearTimeout(timer)
         options.signal?.removeEventListener("abort", onAbort)
         stopSubscription?.()
+        stopState?.()
         if (error) reject(error)
         else resolve(value ?? [])
       }
@@ -290,6 +318,9 @@ export function createBrowserAgentClient(source: ClientOptions | BridgeClient) {
       }
 
       try {
+        stopState = raw.onState((nextState) => {
+          if (nextState === "closed") finish(undefined, new BridgeError("CLOSED", "SDK client disposed"))
+        })
         stopSubscription = raw.subscribe("access", (snapshot) => {
           const granted = grantedCapabilitiesFromSnapshot(snapshot)
           if (required.every((cap) => granted.includes(cap))) finish(granted)
@@ -314,24 +345,39 @@ export function createBrowserAgentClient(source: ClientOptions | BridgeClient) {
       },
       waitFor: waitForAccess,
       async ensure(capabilities: Capability[], options?: WaitForAccessOptions) {
-        const waitAbort = new AbortController()
-        const forwardAbort = () => waitAbort.abort()
         if (options?.signal?.aborted) throw new BridgeError("CANCELLED", "Access wait cancelled")
+        if (raw.getState() === "closed") throw new BridgeError("CLOSED", "SDK client disposed")
+        const controller = new AbortController()
+        let timedOut = false
+        let timer: ReturnType<typeof setTimeout> | undefined
+        const forwardAbort = () => controller.abort()
         options?.signal?.addEventListener("abort", forwardAbort, { once: true })
-        const waiting = waitForAccess(capabilities, { signal: waitAbort.signal, timeoutMs: options?.timeoutMs })
+        if (options?.timeoutMs !== undefined) {
+          timer = setTimeout(
+            () => {
+              timedOut = true
+              controller.abort()
+            },
+            Math.max(1, options.timeoutMs),
+          )
+        }
+        const waiting = waitForAccess(capabilities, { signal: controller.signal })
+        // Attach a passive rejection handler immediately so a timeout during access.request never becomes unhandled.
+        void waiting.catch(() => {})
         try {
-          const result = await raw.request("access.request", { capabilities }, { signal: options?.signal })
+          const result = await raw.request("access.request", { capabilities }, { signal: controller.signal })
+          if (timedOut) throw new BridgeError("TIMEOUT", "Timed out waiting for extension approval")
           if (result.status === "granted") {
-            waitAbort.abort()
-            void waiting.catch(() => {})
-            return capabilities
+            controller.abort()
+            return [...capabilities]
           }
           return await waiting
         } catch (error) {
-          waitAbort.abort()
-          void waiting.catch(() => {})
+          controller.abort()
+          if (timedOut) throw new BridgeError("TIMEOUT", "Timed out waiting for extension approval")
           throw error
         } finally {
+          if (timer) clearTimeout(timer)
           options?.signal?.removeEventListener("abort", forwardAbort)
         }
       },

@@ -126,6 +126,7 @@ export function createMemoryBridgeHarness(options: MemoryBridgeHarnessOptions = 
 
   async function approve(sdk: BridgeClient, requested: Capability[] = ["workspace.read", "page.read"]) {
     const request = await sdk.request("access.request", { capabilities: requested })
+    if (request.status === "granted") return request
     await admin.request("access.decide", { id: request.id, allow: true })
     return request
   }
@@ -163,8 +164,10 @@ export function verifyEditorAdapterCompliance(adapter: EditorAdapterRegistration
   const runtime = createEditorRuntime([adapter], async () => ({}))
   const identity = handlers.editorIdentity()
   if (identity !== null) decodeEditorIdentity(identity)
-  const targetCheck = handlers.isRegisteredEditorTarget(null)
-  if (typeof targetCheck !== "boolean") throw new Error("Editor adapter isTarget must return a boolean")
+  if (adapter.isTarget !== undefined) {
+    const rawTargetCheck: unknown = adapter.isTarget(null)
+    if (typeof rawTargetCheck !== "boolean") throw new Error("Editor adapter isTarget must return a boolean")
+  }
   return {
     descriptor: runtime.descriptors[0],
     writable: adapter.descriptor.capabilities.some(

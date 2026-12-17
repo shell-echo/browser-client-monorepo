@@ -17,6 +17,7 @@ export function ConnectionPanel() {
   const [requests, setRequests] = useState<AccessRequest[]>([])
   const [writes, setWrites] = useState<EditorWriteApproval[]>([])
   const [expandedWrites, setExpandedWrites] = useState<Record<string, boolean>>({})
+  const [writeDetails, setWriteDetails] = useState<Record<string, string>>({})
   const [grants, setGrants] = useState<AccessRequest[]>([])
   const [workspace, setWorkspace] = useState("")
   const [page, setPage] = useState<PageInfo | null>(null)
@@ -26,6 +27,7 @@ export function ConnectionPanel() {
   useEffect(() => {
     if (!isExtensionContext()) return
     let current = true
+    let connectionGeneration = 0
     let hasRequests = false
     let grantCount = 0
     let grantRevision = -1
@@ -38,6 +40,7 @@ export function ConnectionPanel() {
         pendingSnapshot = snapshot
         return
       }
+      const generation = connectionGeneration
       refreshing = true
       try {
         const needRequests = snapshot.pending > 0
@@ -53,7 +56,7 @@ export function ConnectionPanel() {
               : Promise.resolve(null),
           needWrites ? sdk.request("editor.write.pending", {}) : Promise.resolve({ writes: [] as EditorWriteApproval[] }),
         ])
-        if (current) {
+        if (current && generation === connectionGeneration) {
           hasRequests = pending.requests.length > 0
           setRequests(pending.requests)
           if (approved) {
@@ -66,10 +69,11 @@ export function ConnectionPanel() {
           setError("")
         }
       } catch (reason) {
-        if (current) setError(reason instanceof Error ? reason.message : "Unable to load connections")
+        if (current && generation === connectionGeneration)
+          setError(reason instanceof Error ? reason.message : "Unable to load connections")
       } finally {
         refreshing = false
-        if (current && pendingSnapshot) {
+        if (current && generation === connectionGeneration && pendingSnapshot) {
           const next = pendingSnapshot
           pendingSnapshot = null
           void refresh(next)
@@ -78,6 +82,8 @@ export function ConnectionPanel() {
     }
     const stopState = sdk.onState((state) => {
       if (state !== "connected") {
+        connectionGeneration++
+        pendingSnapshot = null
         hasRequests = false
         grantCount = 0
         grantRevision = -1
@@ -87,6 +93,9 @@ export function ConnectionPanel() {
           setGrants([])
           setWrites([])
           setExpandedWrites({})
+          setWriteDetails({})
+          setPage(null)
+          setWorkspace("")
         }
       }
       if (current) setStatus(state)
@@ -210,21 +219,35 @@ export function ConnectionPanel() {
                   {new Date(write.expiresAt).toLocaleTimeString()}.
                 </p>
                 <p className="max-h-40 overflow-auto break-words whitespace-pre-wrap">
-                  {(expandedWrites[write.id] ? (write.fullText ?? write.preview) : write.preview) || "Empty text"}
+                  {(expandedWrites[write.id] ? (writeDetails[write.id] ?? write.fullText ?? write.preview) : write.preview) ||
+                    "Empty text"}
                 </p>
                 {write.preview.length < write.length && (
                   <div className="flex flex-wrap items-center gap-2">
                     <span>{expandedWrites[write.id] ? "Showing full text." : "Preview truncated."}</span>
-                    {write.fullText !== undefined && (
-                      <Button
-                        size="sm"
-                        variant="ghost"
-                        type="button"
-                        onClick={() => setExpandedWrites((previous) => ({ ...previous, [write.id]: !previous[write.id] }))}
-                      >
-                        {expandedWrites[write.id] ? "Show preview" : `Show full text (${write.length} characters)`}
-                      </Button>
-                    )}
+                    <Button
+                      size="sm"
+                      variant="ghost"
+                      type="button"
+                      disabled={busy}
+                      onClick={() => {
+                        if (expandedWrites[write.id]) {
+                          setExpandedWrites((previous) => ({ ...previous, [write.id]: false }))
+                          return
+                        }
+                        if (writeDetails[write.id] !== undefined || write.fullText !== undefined) {
+                          setExpandedWrites((previous) => ({ ...previous, [write.id]: true }))
+                          return
+                        }
+                        void act(async (sdk) => {
+                          const detail = await sdk.request("editor.write.detail", { id: write.id })
+                          setWriteDetails((previous) => ({ ...previous, [write.id]: detail.fullText }))
+                          setExpandedWrites((previous) => ({ ...previous, [write.id]: true }))
+                        })
+                      }}
+                    >
+                      {expandedWrites[write.id] ? "Show preview" : `Show full text (${write.length} characters)`}
+                    </Button>
                   </div>
                 )}
                 <div className="flex flex-wrap gap-2">

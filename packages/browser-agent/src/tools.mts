@@ -154,7 +154,7 @@ const navigateSchema = Object.freeze({
       type: "string",
       format: "uri",
       maxLength: browserActionLimits.navigationUrlLength,
-      pattern: "^https?://[^\\s@/?#]+(?:[/?#].*)?$",
+      pattern: "^[Hh][Tt][Tt][Pp][Ss]?://[^\\s@/?#]+(?:[/?#].*)?$",
       description: "An HTTP or HTTPS URL without embedded credentials (up to 2048 UTF-16 code units).",
     },
     confirm: {
@@ -173,7 +173,7 @@ const referenceSchema = {
     adapterVersion: { type: "integer", minimum: 1, maximum: Number.MAX_SAFE_INTEGER },
     tabId: { type: "integer", minimum: 0, maximum: Number.MAX_SAFE_INTEGER },
     documentId: { type: "string", minLength: 1, maxLength: 128, pattern: "^[a-zA-Z0-9_-]{1,128}$" },
-    origin: { type: "string", format: "uri", maxLength: 256, pattern: "^https?://[^\\s@/?#]+$" },
+    origin: { type: "string", format: "uri", maxLength: 256, pattern: "^[Hh][Tt][Tt][Pp][Ss]?://[^\\s@/?#]+$" },
     instanceId: { type: "string", minLength: 1, maxLength: 128, pattern: "^[a-zA-Z0-9_-]{1,128}$" },
   },
   required: ["adapterId", "adapterVersion", "tabId", "documentId", "origin", "instanceId"],

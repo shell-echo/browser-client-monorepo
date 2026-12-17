@@ -50,6 +50,11 @@ export async function recoverMaintenance(
       owner,
       "Recovery owner changed before its claim was acquired",
     )
+    await writeAtomicJson(join(lock, "owner.json"), {
+      ...owner,
+      pid: process.pid,
+      recoveryGeneration: randomUUID(),
+    })
     await rm(lock, { recursive: true })
     console.log("Cleanup lock verified and released.")
     return
