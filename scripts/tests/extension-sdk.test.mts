@@ -1674,10 +1674,19 @@ test("tool JSON schemas encode runtime constraints for scroll, confirm, patterns
   assert.equal(refProps.adapterVersion.maximum, Number.MAX_SAFE_INTEGER)
   assert.equal(refProps.tabId.maximum, Number.MAX_SAFE_INTEGER)
   assert.equal(refProps.origin.maxLength, 256)
-  const originPattern = new RegExp(String(refProps.origin.pattern))
-  for (const [sample, expected] of [
+  const editorTools = [
+    "browser_editor_state_read",
+    "browser_editor_selection_read",
+    "browser_editor_content_read",
+    "browser_editor_content_insert",
+    "browser_editor_content_replace",
+  ] as const
+  const originSamples = [
     ["https://example.com", true],
     ["http://[::1]:8080", true],
+    ["http://[::]:8080", true],
+    ["http://[2001:db8::1]:8080", true],
+    ["http://[1:2:3:4:5:6:7:8]", true],
     ["http://127.0.0.1:3000", true],
     ["http://localhost:3000", true],
     ["https://example.com:8443", true],
@@ -1692,11 +1701,20 @@ test("tool JSON schemas encode runtime constraints for scroll, confirm, patterns
     ["https://example.com.", false],
     ["http://127.1", false],
     ["http://[0:0:0:0:0:0:0:1]", false],
+    ["http://[1:2:3:4:5:6:7::]", false],
+    ["http://[::01]", false],
+    ["http://[1]", false],
     ["https://example.com/", false],
-  ] as const) {
-    assert.equal(originPattern.test(sample), expected, `origin schema mismatch for ${sample}`)
-    assert.equal(editorOrigin(sample), expected, `editorOrigin mismatch for ${sample}`)
-    assert.equal(originPattern.test(sample), editorOrigin(sample), `schema vs runtime drift for ${sample}`)
+  ] as const
+  for (const toolName of editorTools) {
+    const toolRef = (tools.get(toolName)?.properties.reference as { properties: Record<string, Record<string, unknown>> })
+      .properties
+    const originPattern = new RegExp(String(toolRef.origin.pattern))
+    for (const [sample, expected] of originSamples) {
+      assert.equal(originPattern.test(sample), expected, `${toolName} origin schema mismatch for ${sample}`)
+      assert.equal(editorOrigin(sample), expected, `editorOrigin mismatch for ${sample}`)
+      assert.equal(originPattern.test(sample), editorOrigin(sample), `${toolName} schema vs runtime drift for ${sample}`)
+    }
   }
 })
 

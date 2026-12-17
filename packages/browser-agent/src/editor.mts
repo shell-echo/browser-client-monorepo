@@ -198,7 +198,23 @@ const IPV4_HOST = `${IPV4_OCTET}(?:\\.${IPV4_OCTET}){3}`
 const DOMAIN_LABEL = "[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?"
 const ALPHA_TLD = "(?:[a-z](?:[a-z0-9-]{0,61}[a-z0-9])?|xn--[a-z0-9-]{1,59})"
 const DOMAIN_HOST = `(?:${DOMAIN_LABEL}\\.)*${ALPHA_TLD}`
-const CANONICAL_IPV6_HOST = "\\[(?!.*(?:\\[|:)0[0-9a-f])(?!.*(?:\\[|:)0:0(?::|\\]))(?!.*::.*::)[0-9a-f:]+\\]"
+const HEXTET = "(?:0|[1-9a-f][0-9a-f]{0,3})"
+const NZ_HEXTET = "[1-9a-f][0-9a-f]{0,3}"
+// Exact canonical RFC 5952 subset with no competing 0:0 runs:
+// - 8 explicit hextets with no 0:0, OR
+// - "::" compressing >= 2 zeros (L + R <= 6), non-zero hextets adjacent to "::", and no 0:0 elsewhere.
+const IPV6_BODY = [
+  `${HEXTET}(?::${HEXTET}){7}`,
+  "::",
+  `::${NZ_HEXTET}(?::${HEXTET}){0,5}`,
+  `(?:${HEXTET}:){0,5}${NZ_HEXTET}::`,
+  `${NZ_HEXTET}::${NZ_HEXTET}(?::${HEXTET}){0,4}`,
+  `${HEXTET}:${NZ_HEXTET}::${NZ_HEXTET}(?::${HEXTET}){0,3}`,
+  `(?:${HEXTET}:){2}${NZ_HEXTET}::${NZ_HEXTET}(?::${HEXTET}){0,2}`,
+  `(?:${HEXTET}:){3}${NZ_HEXTET}::${NZ_HEXTET}(?::${HEXTET})?`,
+  `(?:${HEXTET}:){4}${NZ_HEXTET}::${NZ_HEXTET}`,
+].join("|")
+const CANONICAL_IPV6_HOST = `\\[(?!.*(?:\\[|:)0:0(?::|\\]))(?:${IPV6_BODY})\\]`
 const NORMALIZED_HOST = `(?:${IPV4_HOST}|${DOMAIN_HOST}|${CANONICAL_IPV6_HOST})`
 
 export const normalizedOriginPattern = `^(?:http://${NORMALIZED_HOST}(?::(?!80$)${VALID_PORT})?|https://${NORMALIZED_HOST}(?::(?!443$)${VALID_PORT})?)$`
