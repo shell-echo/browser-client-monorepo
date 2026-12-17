@@ -1,8 +1,15 @@
 {
   "name": "@browser-client/extension-sdk",
   "version": "0.1.0",
+  "description": "Chrome Manifest V3 native Port client, Service Worker broker, isolated page agent, and test fixtures",
   "private": true,
   "type": "module",
+  "files": [
+    "dist"
+  ],
+  "scripts": {
+    "build": "tsc -p tsconfig.build.json"
+  },
   "dependencies": {
     "@browser-client/browser-agent": "workspace:*"
   },
@@ -12,6 +19,39 @@
     "./broker": "./src/broker.mts",
     "./agent": "./src/agent.mts",
     "./editor": "./src/editor.mts",
-    "./page-policy": "./src/page-policy.mts"
+    "./page-policy": "./src/page-policy.mts",
+    "./testing": "./src/testing.mts"
+  },
+  "publishConfig": {
+    "exports": {
+      ".": {
+        "types": "./dist/client.d.mts",
+        "default": "./dist/client.mjs"
+      },
+      "./protocol": {
+        "types": "./dist/protocol.d.mts",
+        "default": "./dist/protocol.mjs"
+      },
+      "./broker": {
+        "types": "./dist/broker.d.mts",
+        "default": "./dist/broker.mjs"
+      },
+      "./agent": {
+        "types": "./dist/agent.d.mts",
+        "default": "./dist/agent.mjs"
+      },
+      "./editor": {
+        "types": "./dist/editor.d.mts",
+        "default": "./dist/editor.mjs"
+      },
+      "./page-policy": {
+        "types": "./dist/page-policy.d.mts",
+        "default": "./dist/page-policy.mjs"
+      },
+      "./testing": {
+        "types": "./dist/testing.d.mts",
+        "default": "./dist/testing.mjs"
+      }
+    }
   }
 }

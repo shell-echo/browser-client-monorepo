@@ -123,3 +123,7 @@ After approval, call `editor.state.read` to discover the editor reference and re
 An adapter registers its read methods and schemas in `mainWorldMethods` and must provide `identity()`. Adapters declaring write capabilities must also provide `commit()` and `isTarget()` so general page actions cannot bypass controlled editor writes. The SDK manages the write-check and preparation phases and validates their inputs and outputs. The pre-confirmation check receives only the action and any expected revision or selection fingerprint. An approved write is committed by the isolated page agent.
 
 MCP, OpenAI and LangChain tool definitions share the five editor methods. Editor state, selection and content are read on demand. Editor change subscriptions and rich-text operations are future work. The local textarea fixture in `pnpm test:extension extension` checks separate content authorization, confirmation, insertion, replacement, content and selection conflicts, readiness, and navigation.
+
+## Standalone SDK builds and test fixtures
+
+Both `@browser-client/browser-agent` and `@browser-client/extension-sdk` emit standalone ESM (`.mjs`) and TypeScript declaration (`.d.mts`) artifacts under `dist/` during `pnpm build`, and map `publishConfig.exports` to `dist/` when packed for external consumers. Downstream projects can import `@browser-client/extension-sdk/testing` (`createMemoryPortPair`, `createMemoryBridgeHarness`, `verifyEditorAdapterCompliance`) to validate custom adapters and authorization flows without copying repository scripts.

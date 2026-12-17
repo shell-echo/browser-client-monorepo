@@ -73,6 +73,8 @@ overrides:
   "css-what@^6.1.0": 8.1.0
   hono: 4.13.16
   "minimatch@^10.2.4": 11.0.10
+  "semver@^6.0.0": 6.3.2
+  "semver@^7.0.0": 7.8.6
 
 # Next 16.4.5 adapts legacy rule contexts for ESLint 10. Keep exceptions scoped
 # to tested plugin versions; apps/web/tests/eslint.test.mts exercises them.

@@ -123,3 +123,7 @@ browser.close()
 适配器通过 `mainWorldMethods` 注册读取方法及其 schema，且必须提供 `identity()`；声明写入能力的适配器还必须提供 `commit()` 和 `isTarget()`，以确保普通页面动作不会绕过受控编辑器写入保护。SDK 管理写入检查与准备阶段，并校验它们的输入和输出。确认前的检查只收到动作类型和调用方提供的预期版本或选区指纹。用户批准后，由隔离页 Agent 提交写入。
 
 MCP、OpenAI 和 LangChain 共用五个编辑器工具的定义。编辑器状态、选区和正文按需读取，编辑器变化订阅和富文本操作留待后续实现。`pnpm test:extension extension` 中的本地 textarea 夹具覆盖正文单独授权、人工确认、插入、替换、正文及选区冲突、未就绪和导航。
+
+## 独立 SDK 构建与通用测试夹具
+
+`@browser-client/browser-agent` 与 `@browser-client/extension-sdk` 在 `pnpm build` 时会在各自 `dist/` 目录产出独立的 ESM（`.mjs`）与 TypeScript 类型声明（`.d.mts`），并在外部打包时通过 `publishConfig.exports` 指向构建产物。下游项目可直接导入 `@browser-client/extension-sdk/testing`（`createMemoryPortPair`、`createMemoryBridgeHarness`、`verifyEditorAdapterCompliance`），无需复制仓库工程脚本即可验证自定义适配器与授权流程。

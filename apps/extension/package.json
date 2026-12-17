@@ -29,7 +29,7 @@
     "oxlint": "catalog:",
     "tailwindcss": "catalog:",
     "typescript": "catalog:vite",
-    "vite": "8.3.4",
+    "vite": "8.3.7",
     "@browser-client/typescript-config": "workspace:*",
     "@browser-client/oxlint-config": "workspace:*"
   }
