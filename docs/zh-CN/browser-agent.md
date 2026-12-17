@@ -124,6 +124,10 @@ browser.close()
 
 MCP、OpenAI 和 LangChain 共用五个编辑器工具的定义。编辑器状态、选区和正文按需读取，编辑器变化订阅和富文本操作留待后续实现。`pnpm test:extension extension` 中的本地 textarea 夹具覆盖正文单独授权、人工确认、插入、替换、正文及选区冲突、未就绪和导航。
 
-## 独立 SDK 构建与通用测试夹具
+## 独立 SDK 构建、高层客户端与通用测试夹具
 
-`@browser-client/browser-agent` 与 `@browser-client/extension-sdk` 在 `pnpm build` 时会在各自 `dist/` 目录产出独立的 ESM（`.mjs`）与 TypeScript 类型声明（`.d.mts`），并在外部打包时通过 `publishConfig.exports` 指向构建产物。下游项目可直接导入 `@browser-client/extension-sdk/testing`（`createMemoryPortPair`、`createMemoryBridgeHarness`、`verifyEditorAdapterCompliance`），无需复制仓库工程脚本即可验证自定义适配器与授权流程。
+`@browser-client/browser-agent` 与 `@browser-client/extension-sdk` 在 `pnpm build` 时会在各自 `dist/` 目录产出独立的 ESM（`.mjs`）与 TypeScript 类型声明（`.d.mts`），并在外部打包时通过 `publishConfig.exports` 指向构建产物。
+
+- `@browser-client/extension-sdk/high-level`：构建在底层 `request()` 传输层之上的可选通用高层封装（`createBrowserAgentClient`、`classifyBridgeError`），提供 `access.ensure()`、`page.*`、`workspace.*` 及带 `needsReconcile()` / `reconcile()` 的 `editor.discover()` 句柄。
+- 脱敏诊断与可观测性：`createClient({ onDiagnostic })` 与 `client.diagnostics()` 报告连接状态变更、Worker epoch 变更、请求耗时、超时/取消/限流与编辑器冲突/未知结果计数，默认不记录页面正文、截图、URL 或原始载荷。
+- `@browser-client/extension-sdk/testing`：通用内存测试夹具（`createMemoryPortPair`、`createMemoryBridgeHarness`、`verifyEditorAdapterCompliance`），下游项目无需复制仓库工程脚本即可验证自定义适配器与授权流程。

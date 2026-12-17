@@ -35,14 +35,40 @@ export type {
 } from "./protocol.mts"
 
 export type ConnectionState = "disconnected" | "connecting" | "connected" | "closed"
+export type ClientDiagnosticEvent =
+  | { type: "state"; from: ConnectionState; to: ConnectionState }
+  | { type: "epoch"; changes: number }
+  | { type: "request"; method: Method; status: "ok" | "error"; durationMs: number; code?: string }
+
+export interface ClientDiagnostics {
+  state: ConnectionState
+  requests: number
+  pending: number
+  connectionWaiters: number
+  subscriptions: number
+  reconnectAttempts: number
+  workerEpochChanges: number
+  completedRequests: number
+  failedRequests: number
+  timedOutRequests: number
+  cancelledRequests: number
+  rateLimitedRequests: number
+  editorConflictCount: number
+  editorUnknownOutcomeCount: number
+  unknownEditorCount: number
+}
+
 export interface ClientOptions {
   connect: () => Port
   timeoutMs?: number
   reconnect?: boolean
+  /** Optional local diagnostic sink. Events never include page content, screenshots, URLs or payloads. */
+  onDiagnostic?: (event: ClientDiagnosticEvent) => void
 }
 type Pending = {
   method: Method
   editorRef?: string
+  startedAt: number
   resolve: (value: unknown) => void
   reject: (error: Error) => void
   timer: ReturnType<typeof setTimeout>
@@ -66,6 +92,15 @@ export function createClient(options: ClientOptions) {
   let port: Port | undefined
   let binding: { receive(value: unknown): void; disconnected(): void } | undefined
   let workerEpoch: string | undefined
+  let lastEpoch: string | undefined
+  let workerEpochChanges = 0
+  let completedRequests = 0
+  let failedRequests = 0
+  let timedOutRequests = 0
+  let cancelledRequests = 0
+  let rateLimitedRequests = 0
+  let editorConflictCount = 0
+  let editorUnknownOutcomeCount = 0
   let connecting: Promise<void> | undefined
   let state: ConnectionState = "disconnected"
   let reconnectTimer: ReturnType<typeof setTimeout> | undefined
@@ -83,8 +118,18 @@ export function createClient(options: ClientOptions) {
   function getState(): ConnectionState {
     return state
   }
+  function emitDiagnostic(event: ClientDiagnosticEvent) {
+    if (!options.onDiagnostic) return
+    try {
+      options.onDiagnostic(event)
+    } catch {
+      /* Diagnostic observers cannot break routing. */
+    }
+  }
   function notifyState(next: ConnectionState) {
+    const previous = state
     state = next
+    if (previous !== next) emitDiagnostic({ type: "state", from: previous, to: next })
     for (const listener of states) {
       try {
         listener(next)
@@ -107,17 +152,38 @@ export function createClient(options: ClientOptions) {
     if (error) {
       const write = editorMethod(entry.method) && editorWriteMethod(entry.method)
       const hint = editorRetryHint(entry.method)
+      const code = error instanceof BridgeError ? error.code : undefined
       const unknown =
         write &&
         error instanceof BridgeError &&
         ["EDITOR_RESULT_UNKNOWN", "TIMEOUT", "CANCELLED", "DISCONNECTED", "CLOSED"].includes(error.code)
+      failedRequests++
+      if (code === "TIMEOUT") timedOutRequests++
+      else if (code === "CANCELLED") cancelledRequests++
+      else if (code === "RATE_LIMITED" || code === "BUSY") rateLimitedRequests++
+      if (code === "REVISION_CONFLICT" || code === "SELECTION_CONFLICT") editorConflictCount++
+      if (unknown) editorUnknownOutcomeCount++
       if (unknown && entry.editorRef) unknownEditors.add(entry.editorRef)
+      emitDiagnostic({
+        type: "request",
+        method: entry.method,
+        status: "error",
+        durationMs: Math.max(0, Date.now() - entry.startedAt),
+        code,
+      })
       entry.reject(
         hint && error instanceof BridgeError && ["TIMEOUT", "CANCELLED", "DISCONNECTED", "CLOSED"].includes(error.code)
           ? new BridgeError(error.code, error.message + hint)
           : error,
       )
     } else {
+      completedRequests++
+      emitDiagnostic({
+        type: "request",
+        method: entry.method,
+        status: "ok",
+        durationMs: Math.max(0, Date.now() - entry.startedAt),
+      })
       if (entry.method === "editor.state.read" || entry.method === "editor.content.read") {
         if (entry.editorRef) unknownEditors.delete(entry.editorRef)
         const refKey = record(value) ? editorRefKey(value.reference) : undefined
@@ -242,6 +308,7 @@ export function createClient(options: ClientOptions) {
       const entry: Pending = {
         method,
         editorRef,
+        startedAt: Date.now(),
         resolve,
         reject,
         timer: setTimeout(() => cancel("TIMEOUT"), timeout),
@@ -289,6 +356,11 @@ export function createClient(options: ClientOptions) {
           throw new BridgeError("PROTOCOL", "Extension protocol negotiation failed")
         if (!port || getState() === "closed") throw new BridgeError("DISCONNECTED", "Extension disconnected during negotiation")
         workerEpoch = info.epoch
+        if (lastEpoch !== info.epoch) {
+          lastEpoch = info.epoch
+          workerEpochChanges++
+          emitDiagnostic({ type: "epoch", changes: workerEpochChanges })
+        }
         attempts = 0
         notifyState("connected")
         for (const name of subscriptions.keys()) port.postMessage({ v: VERSION, kind: "subscribe", topic: name })
@@ -345,7 +417,23 @@ export function createClient(options: ClientOptions) {
       return connect()
     },
     getState,
-    diagnostics: () => ({ requests, pending: pending.size, connectionWaiters: connectionWaiters.size }),
+    diagnostics: (): ClientDiagnostics => ({
+      state,
+      requests,
+      pending: pending.size,
+      connectionWaiters: connectionWaiters.size,
+      subscriptions: subscriptions.size,
+      reconnectAttempts: attempts,
+      workerEpochChanges,
+      completedRequests,
+      failedRequests,
+      timedOutRequests,
+      cancelledRequests,
+      rateLimitedRequests,
+      editorConflictCount,
+      editorUnknownOutcomeCount,
+      unknownEditorCount: unknownEditors.size,
+    }),
     onState(listener: (value: ConnectionState) => void) {
       if (state === "closed") throw new BridgeError("CLOSED", "SDK client disposed")
       if (states.size >= 16) throw new BridgeError("BUSY", "Too many connection observers")

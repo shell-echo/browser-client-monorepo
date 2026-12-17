@@ -20,6 +20,7 @@
     "./agent": "./src/agent.mts",
     "./editor": "./src/editor.mts",
     "./page-policy": "./src/page-policy.mts",
+    "./high-level": "./src/high-level.mts",
     "./testing": "./src/testing.mts"
   },
   "publishConfig": {
@@ -47,6 +48,10 @@
       "./page-policy": {
         "types": "./dist/page-policy.d.mts",
         "default": "./dist/page-policy.mjs"
+      },
+      "./high-level": {
+        "types": "./dist/high-level.d.mts",
+        "default": "./dist/high-level.mjs"
       },
       "./testing": {
         "types": "./dist/testing.d.mts",

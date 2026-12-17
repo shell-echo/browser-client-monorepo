@@ -122,6 +122,7 @@ test("SDK packages build standalone ESM + declaration outputs and run inside an 
     join(consumerDir, "smoke.mjs"),
     `import assert from "node:assert/strict"
 import { browserAgentDescriptor, createMcpBrowserAgentTools } from "@browser-client/browser-agent"
+import { createBrowserAgentClient, classifyBridgeError } from "@browser-client/extension-sdk/high-level"
 import { createPagePrivacyPolicy } from "@browser-client/extension-sdk/page-policy"
 import { createMemoryBridgeHarness } from "@browser-client/extension-sdk/testing"
 
@@ -129,11 +130,13 @@ assert.equal(browserAgentDescriptor.apiVersion, 1)
 assert.equal(createMcpBrowserAgentTools().length, 14)
 const policy = createPagePrivacyPolicy()
 assert.equal(policy.requiresConfirmation(null), false)
+assert.equal(classifyBridgeError(new Error("x")).category, "unknown")
 const harness = createMemoryBridgeHarness({ workspaceName: "Packed SDK" })
 try {
-  const site = harness.client()
-  await harness.approve(site, ["workspace.read"])
-  assert.deepEqual(await site.request("workspace.get", {}), { name: "Packed SDK" })
+  const client = createBrowserAgentClient(harness.client())
+  await harness.approve(client.raw, ["workspace.read"])
+  assert.deepEqual(await client.workspace.get(), { name: "Packed SDK" })
+  assert(client.diagnostics().completedRequests >= 2)
 } finally {
   harness.close()
 }

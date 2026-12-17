@@ -124,6 +124,10 @@ An adapter registers its read methods and schemas in `mainWorldMethods` and must
 
 MCP, OpenAI and LangChain tool definitions share the five editor methods. Editor state, selection and content are read on demand. Editor change subscriptions and rich-text operations are future work. The local textarea fixture in `pnpm test:extension extension` checks separate content authorization, confirmation, insertion, replacement, content and selection conflicts, readiness, and navigation.
 
-## Standalone SDK builds and test fixtures
+## Standalone SDK builds, high-level client and test fixtures
 
-Both `@browser-client/browser-agent` and `@browser-client/extension-sdk` emit standalone ESM (`.mjs`) and TypeScript declaration (`.d.mts`) artifacts under `dist/` during `pnpm build`, and map `publishConfig.exports` to `dist/` when packed for external consumers. Downstream projects can import `@browser-client/extension-sdk/testing` (`createMemoryPortPair`, `createMemoryBridgeHarness`, `verifyEditorAdapterCompliance`) to validate custom adapters and authorization flows without copying repository scripts.
+Both `@browser-client/browser-agent` and `@browser-client/extension-sdk` emit standalone ESM (`.mjs`) and TypeScript declaration (`.d.mts`) artifacts under `dist/` during `pnpm build`, and map `publishConfig.exports` to `dist/` when packed for external consumers.
+
+- `@browser-client/extension-sdk/high-level`: optional domain-neutral wrapper (`createBrowserAgentClient`, `classifyBridgeError`) over the low-level `request()` transport, providing `access.ensure()`, `page.*`, `workspace.*`, and stateful `editor.discover()` handles with `needsReconcile()` / `reconcile()`.
+- Redacted diagnostics: `createClient({ onDiagnostic })` and `client.diagnostics()` report connection state transitions, worker epoch changes, request latency, cancellation/timeout/rate-limit counters, and editor conflict/unknown-outcome counts without recording page content, screenshots, URLs, or payloads.
+- `@browser-client/extension-sdk/testing`: reusable fixtures (`createMemoryPortPair`, `createMemoryBridgeHarness`, `verifyEditorAdapterCompliance`) to validate custom adapters and authorization flows without copying repository scripts.
