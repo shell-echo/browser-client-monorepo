@@ -174,6 +174,7 @@ template-versions.json    生成器版本与依赖收据
 | `pnpm verify:low --guard check`     | 等待 CPU / 内存余量，并监测本轮拥有的验证进程          |
 | `pnpm test:accessibility`           | 用正常与故意违规页面验证真实无障碍引擎                 |
 | `pnpm extension:package <id>`       | 校验已构建扩展，生成私有生产 ZIP 与收据                |
+| `pnpm sdk:pack`                     | 构建、打包、生成校验摘要并执行 SDK 离线消费者安装验证  |
 | `pnpm test:reinit`                  | 在隔离副本中执行较慢的真实在线、离线更新验收           |
 | `pnpm audit:security`               | 审计锁定依赖并验证本地安全补丁                         |
 
@@ -189,6 +190,7 @@ template-versions.json    生成器版本与依赖收据
 | [浏览器 Agent 能力层](docs/zh-CN/browser-agent.md) | 与模板无关的能力契约和接入边界                   |
 | [浏览器 Agent 演示](docs/zh-CN/demo.md)            | 真实扩展视频、SDK 接入和可复现录制               |
 | [框架更新](docs/zh-CN/reinit.md)                   | 保留契约、兼容依赖、离线模式、超时、恢复与清理   |
+| [下游项目升级](docs/zh-CN/upgrading.md)            | 版本化 SDK 发布包、校验、pnpm 覆盖与派生仓库升级 |
 | [测试与 CI](docs/zh-CN/testing.md)                 | 浏览器断言、回归测试、真实更新验收、报告和工作流 |
 | [部署与交付](docs/zh-CN/deployment.md)             | 网站托管、后台路由、环境输入和按实例扩展 ZIP     |
 | [依赖安全](docs/zh-CN/security.md)                 | 审计、安全补丁与定时检查                         |

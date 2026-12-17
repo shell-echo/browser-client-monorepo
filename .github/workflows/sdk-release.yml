@@ -1,0 +1,183 @@
+name: SDK Release
+
+on:
+  push:
+    tags:
+      - "sdk-v*"
+  workflow_dispatch:
+
+permissions: {}
+
+concurrency:
+  group: sdk-release-${{ github.ref }}
+  cancel-in-progress: false
+
+env:
+  NEXT_TELEMETRY_DISABLED: "1"
+  TURBO_TELEMETRY_DISABLED: "1"
+
+jobs:
+  verify-and-pack:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@v7
+        with:
+          node-version-file: .node-version
+          package-manager-cache: false
+      - uses: pnpm/action-setup@v6
+        with:
+          cache: true
+      - run: pnpm install --frozen-lockfile
+      - run: pnpm check
+      - run: pnpm audit:security
+      - name: Pack and verify SDK release bundle
+        env:
+          RELEASE_REF_TYPE: ${{ github.ref_type }}
+          RELEASE_REF_NAME: ${{ github.ref_name }}
+          RELEASE_GIT_SHA: ${{ github.sha }}
+        run: |
+          set -euo pipefail
+          if [ "$RELEASE_REF_TYPE" = "tag" ]; then
+            pnpm sdk:pack --out dist/sdk --tag "$RELEASE_REF_NAME" --git-sha "$RELEASE_GIT_SHA"
+          else
+            pnpm sdk:pack --out dist/sdk --git-sha "$RELEASE_GIT_SHA"
+          fi
+      - uses: actions/upload-artifact@v7
+        with:
+          name: sdk-release-bundle
+          path: |
+            dist/sdk/browser-client-browser-agent-*.tgz
+            dist/sdk/browser-client-extension-sdk-*.tgz
+            dist/sdk/release-manifest.json
+            dist/sdk/SHA256SUMS.txt
+          if-no-files-found: error
+          retention-days: 7
+
+  publish-release:
+    needs: verify-and-pack
+    if: github.event_name == 'push' && github.ref_type == 'tag' && startsWith(github.ref, 'refs/tags/sdk-v')
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v7
+        with:
+          name: sdk-release-bundle
+          path: sdk-release
+      - name: Verify checksums and publish immutable GitHub Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RELEASE_TAG: ${{ github.ref_name }}
+          RELEASE_GIT_SHA: ${{ github.sha }}
+        run: |
+          set -euo pipefail
+          if ! printf '%s\n' "$RELEASE_TAG" | grep -Eq '^sdk-v[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?$'; then
+            echo "Invalid SDK release tag: $RELEASE_TAG" >&2
+            exit 1
+          fi
+
+          VERSION="${RELEASE_TAG#sdk-v}"
+          AGENT_TGZ="browser-client-browser-agent-${VERSION}.tgz"
+          SDK_TGZ="browser-client-extension-sdk-${VERSION}.tgz"
+
+          cd sdk-release
+          for f in "$AGENT_TGZ" "$SDK_TGZ" "release-manifest.json" "SHA256SUMS.txt"; do
+            if [ ! -f "$f" ] || [ -L "$f" ]; then
+              echo "Expected regular release file missing or symlinked: $f" >&2
+              exit 1
+            fi
+          done
+
+          # Validate SHA256SUMS.txt has exact 3 allowlisted filenames (no missing, duplicate, extra, or path-traversal entries).
+          EXPECTED_FILES="$(printf '%s\n%s\n%s\n' "$AGENT_TGZ" "$SDK_TGZ" "release-manifest.json" | sort)"
+          ACTUAL_FILES="$(
+            awk '
+              /^[0-9a-f]{64}  [^[:space:]\/\\]+$/ {
+                if ($2 == "." || $2 == ".." || index($2, "..") > 0) exit 2
+                print $2
+                next
+              }
+              { exit 3 }
+            ' SHA256SUMS.txt
+          )"
+          ACTUAL_COUNT="$(printf '%s\n' "$ACTUAL_FILES" | grep -c .)"
+          SORTED_UNIQUE="$(printf '%s\n' "$ACTUAL_FILES" | sort -u)"
+          if [ "$ACTUAL_COUNT" -ne 3 ] || [ "$SORTED_UNIQUE" != "$EXPECTED_FILES" ]; then
+            echo "SHA256SUMS.txt does not match the exact expected release file set." >&2
+            exit 1
+          fi
+
+          sha256sum -c SHA256SUMS.txt
+
+          # Cross-check release-manifest.json metadata and per-package name, version, file, sha256, and byte size.
+          MANIFEST_TAG="$(jq -er '.tag' release-manifest.json)"
+          MANIFEST_SHA="$(jq -er '.gitSha' release-manifest.json)"
+          MANIFEST_VERSION="$(jq -er '.version' release-manifest.json)"
+          MANIFEST_PKG_COUNT="$(jq -er '.packages | length' release-manifest.json)"
+          if [ "$MANIFEST_TAG" != "$RELEASE_TAG" ] || [ "$MANIFEST_SHA" != "$RELEASE_GIT_SHA" ] || [ "$MANIFEST_VERSION" != "$VERSION" ] || [ "$MANIFEST_PKG_COUNT" -ne 2 ]; then
+            echo "release-manifest.json metadata mismatch" >&2
+            exit 1
+          fi
+
+          for idx in 0 1; do
+            if [ "$idx" -eq 0 ]; then
+              EXP_NAME="@browser-client/browser-agent"
+              EXP_FILE="$AGENT_TGZ"
+            else
+              EXP_NAME="@browser-client/extension-sdk"
+              EXP_FILE="$SDK_TGZ"
+            fi
+            PKG_NAME="$(jq -er ".packages[$idx].name" release-manifest.json)"
+            PKG_VER="$(jq -er ".packages[$idx].version" release-manifest.json)"
+            PKG_FILE="$(jq -er ".packages[$idx].file" release-manifest.json)"
+            PKG_SHA="$(jq -er ".packages[$idx].sha256" release-manifest.json)"
+            PKG_BYTES="$(jq -er ".packages[$idx].bytes" release-manifest.json)"
+            ACTUAL_SHA="$(sha256sum "$EXP_FILE" | awk '{print $1}')"
+            ACTUAL_BYTES="$(wc -c < "$EXP_FILE" | tr -d ' ')"
+            if [ "$PKG_NAME" != "$EXP_NAME" ] || [ "$PKG_VER" != "$VERSION" ] || [ "$PKG_FILE" != "$EXP_FILE" ] || [ "$PKG_SHA" != "$ACTUAL_SHA" ] || [ "$PKG_BYTES" != "$ACTUAL_BYTES" ]; then
+              echo "release-manifest.json package entry mismatch for $EXP_FILE" >&2
+              exit 1
+            fi
+          done
+
+          # Verify the remote tag still resolves to the exact commit SHA built in verify-and-pack (handles annotated tags).
+          REF_JSON="$(gh api "repos/${GITHUB_REPOSITORY}/git/ref/tags/${RELEASE_TAG}")"
+          OBJ_TYPE="$(printf '%s' "$REF_JSON" | jq -er '.object.type')"
+          OBJ_SHA="$(printf '%s' "$REF_JSON" | jq -er '.object.sha')"
+          while [ "$OBJ_TYPE" = "tag" ]; do
+            TAG_JSON="$(gh api "repos/${GITHUB_REPOSITORY}/git/tags/${OBJ_SHA}")"
+            OBJ_TYPE="$(printf '%s' "$TAG_JSON" | jq -er '.object.type')"
+            OBJ_SHA="$(printf '%s' "$TAG_JSON" | jq -er '.object.sha')"
+          done
+          if [ "$OBJ_TYPE" != "commit" ] || [ "$OBJ_SHA" != "$RELEASE_GIT_SHA" ]; then
+            echo "Remote tag $RELEASE_TAG points to $OBJ_TYPE $OBJ_SHA instead of built commit $RELEASE_GIT_SHA" >&2
+            exit 1
+          fi
+
+          if gh release view "$RELEASE_TAG" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+            echo "Release $RELEASE_TAG already exists; refusing to overwrite published assets." >&2
+            exit 1
+          fi
+
+          EXTRA_ARGS=()
+          if printf '%s\n' "$VERSION" | grep -q '-'; then
+            EXTRA_ARGS+=(--prerelease)
+          fi
+
+          gh release create "$RELEASE_TAG" \
+            --repo "$GITHUB_REPOSITORY" \
+            --verify-tag \
+            --title "SDK $RELEASE_TAG" \
+            --generate-notes \
+            "${EXTRA_ARGS[@]}" \
+            "$AGENT_TGZ" \
+            "$SDK_TGZ" \
+            "release-manifest.json" \
+            "SHA256SUMS.txt"

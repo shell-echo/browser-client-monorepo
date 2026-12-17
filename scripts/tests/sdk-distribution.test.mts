@@ -1,12 +1,12 @@
 import assert from "node:assert/strict"
 import { test } from "node:test"
-import { mkdtemp, mkdir, readFile, rm, writeFile } from "node:fs/promises"
+import { mkdtemp, readFile, rm, symlink, writeFile } from "node:fs/promises"
 import { tmpdir } from "node:os"
 import { join } from "node:path"
 import { fileURLToPath } from "node:url"
 import { editorLimits } from "../../packages/browser-agent/src/index.mts"
 import { createMemoryBridgeHarness, verifyEditorAdapterCompliance } from "../../packages/extension-sdk/src/testing.mts"
-import { createCommandRunner } from "../lib/commands.mts"
+import { packSdkRelease, readSdkManifests, verifySha256Sums } from "../lib/sdk-distribution.mts"
 
 const repoRoot = fileURLToPath(new URL("../../", import.meta.url))
 
@@ -48,156 +48,102 @@ test("reusable memory bridge harness and editor adapter compliance helper work w
   assert.equal(compliance.descriptor.id, "downstream-readonly")
 })
 
-test("SDK packages build standalone ESM + declaration outputs and run inside an isolated consumer", async (t) => {
-  const workDir = await mkdtemp(join(tmpdir(), "browser-client-sdk-consumer-"))
+test("packSdkRelease builds clean tarballs, manifest, SHA256SUMS, and verifies an offline pnpm consumer", async (t) => {
+  const workDir = await mkdtemp(join(tmpdir(), "browser-client-sdk-release-test-"))
   t.after(() => rm(workDir, { recursive: true, force: true }))
-  const runner = createCommandRunner({ cwd: repoRoot, timeoutMs: 60_000 })
-  t.after(() => runner.close())
+  const outDir = join(workDir, "release")
 
-  // Build both packages into dist/*.mjs + dist/*.d.mts.
-  await runner.run(process.execPath, [
-    join(repoRoot, "node_modules/typescript/bin/tsc"),
-    "-p",
-    join(repoRoot, "packages/browser-agent/tsconfig.build.json"),
-  ])
-  await runner.run(process.execPath, [
-    join(repoRoot, "node_modules/typescript/bin/tsc"),
-    "-p",
-    join(repoRoot, "packages/extension-sdk/tsconfig.build.json"),
-  ])
+  const { version: expectedVersion, all } = await readSdkManifests(repoRoot)
+  assert.equal(all.length, 2)
 
-  // Verify generated dist files and publishConfig.exports wiring.
-  const agentPkg = JSON.parse(await readFile(join(repoRoot, "packages/browser-agent/package.json"), "utf8")) as {
-    version: string
-    publishConfig: { exports: Record<string, { types: string; default: string }> }
-  }
-  const sdkPkg = JSON.parse(await readFile(join(repoRoot, "packages/extension-sdk/package.json"), "utf8")) as {
-    version: string
-    publishConfig: { exports: Record<string, { types: string; default: string }> }
-  }
-  for (const [pkgDir, pkg] of [
-    ["packages/browser-agent", agentPkg],
-    ["packages/extension-sdk", sdkPkg],
-  ] as const) {
-    for (const target of Object.values(pkg.publishConfig.exports)) {
-      assert((await readFile(join(repoRoot, pkgDir, target.default), "utf8")).length > 0)
-      assert((await readFile(join(repoRoot, pkgDir, target.types), "utf8")).length > 0)
-    }
-  }
+  const expectedTag = `sdk-v${expectedVersion}`
+  const expectedSha = "a".repeat(40)
+  const result = await packSdkRelease(repoRoot, {
+    outDir,
+    tag: expectedTag,
+    gitSha: expectedSha,
+    verifyConsumer: true,
+  })
 
-  // Pack both tarballs with pnpm pack and unpack into an isolated consumer node_modules.
-  const packDir = join(workDir, "packs")
-  await mkdir(packDir, { recursive: true })
-  await runner.run("pnpm", ["--dir", join(repoRoot, "packages/browser-agent"), "pack", "--pack-destination", packDir])
-  await runner.run("pnpm", ["--dir", join(repoRoot, "packages/extension-sdk"), "pack", "--pack-destination", packDir])
-
-  const consumerDir = join(workDir, "consumer")
-  const agentInstallDir = join(consumerDir, "node_modules/@browser-client/browser-agent")
-  const sdkInstallDir = join(consumerDir, "node_modules/@browser-client/extension-sdk")
-  await mkdir(agentInstallDir, { recursive: true })
-  await mkdir(sdkInstallDir, { recursive: true })
-  await runner.run("tar", [
-    "-xzf",
-    join(packDir, `browser-client-browser-agent-${agentPkg.version}.tgz`),
-    "--strip-components=1",
-    "-C",
-    agentInstallDir,
-  ])
-  await runner.run("tar", [
-    "-xzf",
-    join(packDir, `browser-client-extension-sdk-${sdkPkg.version}.tgz`),
-    "--strip-components=1",
-    "-C",
-    sdkInstallDir,
-  ])
-
-  const packedSdkManifest = JSON.parse(await readFile(join(sdkInstallDir, "package.json"), "utf8")) as {
-    dependencies: Record<string, string>
-    exports: Record<string, { types: string; default: string }>
-  }
-  assert.equal(packedSdkManifest.dependencies["@browser-client/browser-agent"], agentPkg.version)
-  assert.equal(packedSdkManifest.exports["."].default, "./dist/client.mjs")
-
-  // Execute plain Node.js ESM consumer against the unpacked dist packages (no TS, no workspace).
-  await writeFile(join(consumerDir, "package.json"), JSON.stringify({ name: "isolated-consumer", type: "module" }))
-  await writeFile(
-    join(consumerDir, "smoke.mjs"),
-    `import assert from "node:assert/strict"
-import { browserAgentDescriptor, createMcpBrowserAgentTools } from "@browser-client/browser-agent"
-import { createBrowserAgentClient, classifyBridgeError } from "@browser-client/extension-sdk/high-level"
-import { createPagePrivacyPolicy } from "@browser-client/extension-sdk/page-policy"
-import { createMemoryBridgeHarness } from "@browser-client/extension-sdk/testing"
-
-assert.equal(browserAgentDescriptor.apiVersion, 1)
-assert.equal(createMcpBrowserAgentTools().length, 14)
-const policy = createPagePrivacyPolicy()
-assert.equal(policy.requiresConfirmation(null), false)
-assert.equal(classifyBridgeError(new Error("x")).category, "unknown")
-const harness = createMemoryBridgeHarness({ workspaceName: "Packed SDK" })
-try {
-  const client = createBrowserAgentClient(harness.client())
-  await harness.approve(client.raw, ["workspace.read"])
-  assert.deepEqual(await client.workspace.get(), { name: "Packed SDK" })
-  assert(client.diagnostics().completedRequests >= 2)
-} finally {
-  harness.close()
-}
-`,
+  assert.equal(result.manifest.schemaVersion, 1)
+  assert.equal(result.manifest.version, expectedVersion)
+  assert.equal(result.manifest.tag, expectedTag)
+  assert.equal(result.manifest.gitSha, expectedSha)
+  assert.equal(result.manifest.protocolVersion, 1)
+  assert.equal(result.manifest.apiVersion, 1)
+  assert.equal(result.manifest.packages.length, 2)
+  assert.deepEqual(
+    result.manifest.packages.map((entry) => entry.name),
+    ["@browser-client/browser-agent", "@browser-client/extension-sdk"],
   )
-  const consumerRunner = createCommandRunner({ cwd: consumerDir, timeoutMs: 20_000 })
-  t.after(() => consumerRunner.close())
-  await consumerRunner.run(process.execPath, ["smoke.mjs"])
 
-  // Also run strict TypeScript typechecking across all 12 public subpaths in the isolated consumer.
-  await writeFile(
-    join(consumerDir, "tsconfig.json"),
-    JSON.stringify({
-      compilerOptions: {
-        strict: true,
-        target: "ES2023",
-        lib: ["ES2023", "DOM", "DOM.Iterable"],
-        module: "NodeNext",
-        moduleResolution: "NodeNext",
-        skipLibCheck: false,
-        noEmit: true,
-      },
-      include: ["types-check.ts"],
-    }),
-  )
-  await writeFile(
-    join(consumerDir, "types-check.ts"),
-    `import * as agentRoot from "@browser-client/browser-agent"
-import * as agentCaps from "@browser-client/browser-agent/capabilities"
-import * as agentEditor from "@browser-client/browser-agent/editor"
-import * as agentTools from "@browser-client/browser-agent/tools"
-import * as sdkRoot from "@browser-client/extension-sdk"
-import * as sdkProtocol from "@browser-client/extension-sdk/protocol"
-import * as sdkBroker from "@browser-client/extension-sdk/broker"
-import * as sdkAgent from "@browser-client/extension-sdk/agent"
-import * as sdkEditor from "@browser-client/extension-sdk/editor"
-import * as sdkPolicy from "@browser-client/extension-sdk/page-policy"
-import * as sdkHighLevel from "@browser-client/extension-sdk/high-level"
-import * as sdkTesting from "@browser-client/extension-sdk/testing"
+  const expectedFiles = [result.artifacts.agent.file, result.artifacts.sdk.file, "release-manifest.json"] as const
+  await verifySha256Sums(outDir, expectedFiles)
 
-export const verified = [
-  agentRoot.browserAgentDescriptor.apiVersion,
-  agentCaps.browserAgentCapabilities.length,
-  agentEditor.editorLimits.inputChars,
-  agentTools.createMcpBrowserAgentTools().length,
-  typeof sdkRoot.createClient,
-  sdkProtocol.VERSION,
-  typeof sdkBroker.createBroker,
-  typeof sdkAgent.createPageAgent,
-  typeof sdkEditor.createEditorRuntime,
-  typeof sdkPolicy.createPagePrivacyPolicy,
-  typeof sdkHighLevel.createBrowserAgentClient,
-  typeof sdkTesting.createMemoryBridgeHarness,
-]
-`,
+  // Tampering with SHA256SUMS.txt must fail checksum verification.
+  const sumsPath = join(outDir, "SHA256SUMS.txt")
+  const originalSums = await readFile(sumsPath, "utf8")
+  const tamperedSums = originalSums.replace(/^[0-9a-f]{64}/, "0".repeat(64))
+  await writeFile(sumsPath, tamperedSums)
+  await assert.rejects(() => verifySha256Sums(outDir, expectedFiles), /SHA-256 mismatch/)
+
+  // Incomplete SHA256SUMS.txt (missing a tarball) must fail when expectedFiles is enforced.
+  const manifestOnlyLine = originalSums
+    .trim()
+    .split("\n")
+    .find((line) => line.endsWith("  release-manifest.json"))!
+  await writeFile(sumsPath, `${manifestOnlyLine}\n`)
+  await assert.rejects(() => verifySha256Sums(outDir, expectedFiles), /entry count mismatch/)
+
+  // Duplicate entries in SHA256SUMS.txt must be rejected.
+  await writeFile(sumsPath, `${manifestOnlyLine}\n${manifestOnlyLine}\n`)
+  await assert.rejects(() => verifySha256Sums(outDir), /Duplicate filename/)
+
+  // Path traversal in SHA256SUMS.txt must be rejected.
+  await writeFile(sumsPath, `${"a".repeat(64)}  ../release-manifest.json\n`)
+  await assert.rejects(() => verifySha256Sums(outDir), /Invalid SHA256SUMS\.txt entry/)
+
+  // Symlinked output directory and symlinked ancestor paths must be rejected.
+  const linkDir = join(workDir, "symlink-out")
+  await symlink(outDir, linkDir)
+  await assert.rejects(() => packSdkRelease(repoRoot, { outDir: linkDir, verifyConsumer: false }), /cannot be a symbolic link/)
+  await assert.rejects(
+    () => packSdkRelease(repoRoot, { outDir: join(linkDir, "nested", "release"), verifyConsumer: false }),
+    /cannot be a symbolic link/,
   )
-  await consumerRunner.run(process.execPath, [
-    join(repoRoot, "node_modules/typescript/bin/tsc"),
-    "-p",
-    join(consumerDir, "tsconfig.json"),
-  ])
+})
+
+test("packSdkRelease rejects invalid tag format, version mismatch, and malformed gitSha", async (t) => {
+  const workDir = await mkdtemp(join(tmpdir(), "browser-client-sdk-invalid-"))
+  t.after(() => rm(workDir, { recursive: true, force: true }))
+
+  await assert.rejects(
+    () =>
+      packSdkRelease(repoRoot, {
+        outDir: join(workDir, "bad-tag-format"),
+        tag: "v0.1.0",
+        verifyConsumer: false,
+      }),
+    /Invalid SDK release tag format/,
+  )
+
+  await assert.rejects(
+    () =>
+      packSdkRelease(repoRoot, {
+        outDir: join(workDir, "bad-tag-version"),
+        tag: "sdk-v99.99.99",
+        verifyConsumer: false,
+      }),
+    /does not match lockstep SDK package version/,
+  )
+
+  await assert.rejects(
+    () =>
+      packSdkRelease(repoRoot, {
+        outDir: join(workDir, "bad-sha"),
+        gitSha: "not-a-valid-sha",
+        verifyConsumer: false,
+      }),
+    /Invalid 40-character commit SHA/,
+  )
 })

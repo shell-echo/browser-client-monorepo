@@ -14,6 +14,7 @@
     "dev:extension": "node scripts/app.mts dev extension",
     "preview:extension": "node scripts/app.mts preview-ui extension",
     "extension:package": "node scripts/package-extension.mts",
+    "sdk:pack": "node scripts/pack-sdk.mts",
     "build": "node scripts/app.mts run build",
     "format": "prettier --ignore-path .prettierignore --write .",
     "format:check": "prettier --ignore-path .prettierignore --check .",

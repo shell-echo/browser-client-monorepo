@@ -182,6 +182,7 @@ Run commands from the repository root. The single `pnpm-lock.yaml` and workspace
 | `pnpm verify:low --guard check`     | Wait for CPU/memory headroom and monitor owned verification processes                   |
 | `pnpm test:accessibility`           | Check the real accessibility engine using valid and deliberately invalid pages          |
 | `pnpm extension:package <id>`       | Validate a built Extension and create a private production ZIP and receipt              |
+| `pnpm sdk:pack`                     | Build, pack, checksum, and verify offline pnpm installation of the SDK tarballs         |
 | `pnpm test:reinit`                  | Slower real online / offline rebuild acceptance in an isolated copy                     |
 | `pnpm audit:security`               | Audit locked dependencies and verify the local security patch                           |
 
@@ -197,6 +198,7 @@ Before the first browser test, run `pnpm exec playwright install chromium`; Linu
 | [Browser Agent capability](docs/browser-agent.md)          | Template-independent capability contract and integration boundary                             |
 | [Browser Agent demo](docs/demo.md)                         | Real extension video, SDK integration, and reproducible recording                             |
 | [Reinit and upgrades](docs/reinit.md)                      | Preservation contract, compatible dependencies, offline mode, timeouts, recovery, and cleanup |
+| [Downstream upgrades](docs/upgrading.md)                   | Versioned SDK tarballs, SHA-256 verification, pnpm overrides, and derivative upgrades         |
 | [Testing and CI](docs/testing.md)                          | Browser assertions, regression suites, real reinit acceptance, reports, and workflows         |
 | [Deployment and delivery](docs/deployment.md)              | Web hosting, Admin routing, environment inputs and per-instance Extension ZIPs                |
 | [Dependency security](docs/security.md)                    | Audits, the current patch, and scheduled checks                                               |

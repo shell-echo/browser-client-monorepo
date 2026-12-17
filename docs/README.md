@@ -12,6 +12,7 @@ Choose a guide for the task you are working on. All commands run from the reposi
 | [Browser Agent capability](browser-agent.md)          | Template-independent capability contract and integration boundary                  |
 | [Browser Agent demo](demo.md)                         | Live extension connection flow and recording checklist                             |
 | [Reinit](reinit.md)                                   | Official template refresh, dependency policy, preservation, recovery, and cleanup  |
+| [Downstream upgrades](upgrading.md)                   | Versioned SDK tarballs, checksums, pnpm overrides, and template derivative sync    |
 | [Testing and CI](testing.md)                          | Unit tests, browser assertions, accessibility, resource guards, and workflows      |
 | [Deployment and delivery](deployment.md)              | Next.js hosting, Admin SPA routing, environment inputs, and Extension ZIPs         |
 | [Dependency security](security.md)                    | Audits, local patches, upstream fixes, and scheduled checks                        |
