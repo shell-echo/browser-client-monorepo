@@ -1673,6 +1673,22 @@ test("tool JSON schemas encode runtime constraints for scroll, confirm, patterns
   assert.equal(refProps.adapterVersion.maximum, Number.MAX_SAFE_INTEGER)
   assert.equal(refProps.tabId.maximum, Number.MAX_SAFE_INTEGER)
   assert.equal(refProps.origin.maxLength, 256)
+  const originPattern = new RegExp(String(refProps.origin.pattern))
+  for (const [sample, expected] of [
+    ["https://example.com", true],
+    ["http://[::1]:8080", true],
+    ["http://127.0.0.1:3000", true],
+    ["https://example.com:8443", true],
+    ["HTTPS://example.com", false],
+    ["https://EXAMPLE.com", false],
+    ["https://example.com:443", false],
+    ["http://example.com:80", false],
+    ["https://example.com:08443", false],
+    ["https://example.com:65536", false],
+    ["https://example.com/", false],
+  ] as const) {
+    assert.equal(originPattern.test(sample), expected, `origin schema mismatch for ${sample}`)
+  }
 })
 
 test("page privacy policy unifies sensitive selection suppression, screenshot suppression and extensible high-impact classification", () => {

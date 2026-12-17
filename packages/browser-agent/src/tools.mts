@@ -166,6 +166,10 @@ const navigateSchema = Object.freeze({
   required: ["url", "confirm"],
   additionalProperties: false,
 } satisfies BrowserAgentJsonSchema)
+const VALID_PORT = "(?:[1-9][0-9]{0,3}|[1-5][0-9]{4}|6[0-4][0-9]{3}|65[0-4][0-9]{2}|655[0-2][0-9]|6553[0-5])"
+const NORMALIZED_HOST = "(?:[a-z0-9](?:[a-z0-9.-]*[a-z0-9])?|\\[[0-9a-f:]+\\])"
+const NORMALIZED_ORIGIN_PATTERN = `^(?:http://${NORMALIZED_HOST}(?::(?!80$)${VALID_PORT})?|https://${NORMALIZED_HOST}(?::(?!443$)${VALID_PORT})?)$`
+
 const referenceSchema = {
   type: "object",
   properties: {
@@ -177,8 +181,8 @@ const referenceSchema = {
       type: "string",
       format: "uri",
       maxLength: 256,
-      pattern: "^https?://[^\\s@/?#]+$",
-      description: "Normalized lowercase HTTP or HTTPS origin matching URL.origin.",
+      pattern: NORMALIZED_ORIGIN_PATTERN,
+      description: "Normalized lowercase HTTP or HTTPS origin matching URL.origin (no default or leading-zero ports).",
     },
     instanceId: { type: "string", minLength: 1, maxLength: 128, pattern: "^[a-zA-Z0-9_-]{1,128}$" },
   },
