@@ -2,7 +2,7 @@ import assert from "node:assert/strict"
 import { createHash } from "node:crypto"
 import { copyFile, lstat, mkdir, mkdtemp, readFile, readlink, realpath, rename, rm, writeFile } from "node:fs/promises"
 import { tmpdir } from "node:os"
-import { basename, dirname, join, resolve } from "node:path"
+import path, { basename, dirname, join, resolve } from "node:path"
 import semver from "semver"
 import { parse as parseYaml } from "yaml"
 import { browserAgentDescriptor } from "../../packages/browser-agent/src/capabilities.mts"
@@ -111,20 +111,43 @@ export async function verifySha256Sums(dir: string, expectedFiles?: readonly str
   }
 }
 
-async function isMacOsSystemRootSymlink(path: string) {
+function isEnoent(error: unknown) {
+  return Boolean(error && typeof error === "object" && "code" in error && (error as { code?: unknown }).code === "ENOENT")
+}
+
+export async function lstatOrNull(target: string, lstatFn: typeof lstat = lstat) {
+  try {
+    return await lstatFn(target)
+  } catch (error) {
+    if (isEnoent(error)) return null
+    throw error
+  }
+}
+
+export function listAncestorPaths(resolvedPath: string, pathApi: Pick<typeof path, "parse" | "join" | "sep"> = path): string[] {
+  const { root } = pathApi.parse(resolvedPath)
+  const rest = resolvedPath.slice(root.length)
+  const segments = rest.split(pathApi.sep).filter(Boolean)
+  const ancestors: string[] = []
+  let current = root
+  for (const segment of segments) {
+    current = pathApi.join(current, segment)
+    ancestors.push(current)
+  }
+  return ancestors
+}
+
+async function isMacOsSystemRootSymlink(target: string) {
   if (process.platform !== "darwin") return false
-  if (path !== "/var" && path !== "/tmp") return false
-  const target = await readlink(path).catch(() => "")
-  return target === `private${path}`
+  if (target !== "/var" && target !== "/tmp") return false
+  const linkTarget = await readlink(target).catch(() => "")
+  return linkTarget === `private${target}`
 }
 
 async function assertSafeOutputDirectory(outDir: string, repoRoot: string) {
   const resolvedOut = resolve(repoRoot, outDir)
-  const segments = resolvedOut.split("/").filter(Boolean)
-  let current = "/"
-  for (const segment of segments) {
-    current = join(current, segment)
-    const stats = await lstat(current).catch(() => null)
+  for (const current of listAncestorPaths(resolvedOut)) {
+    const stats = await lstatOrNull(current)
     if (!stats) break
     if (stats.isSymbolicLink()) {
       if (await isMacOsSystemRootSymlink(current)) continue
@@ -134,32 +157,114 @@ async function assertSafeOutputDirectory(outDir: string, repoRoot: string) {
   }
 }
 
-async function commitStagedFiles(stagingDir: string, outDir: string, files: readonly string[]) {
+export interface CommitFsOps {
+  lstat: typeof lstat
+  mkdir: typeof mkdir
+  mkdtemp: typeof mkdtemp
+  copyFile: typeof copyFile
+  rename: typeof rename
+  rm: typeof rm
+}
+
+const DEFAULT_COMMIT_OPS: CommitFsOps = { lstat, mkdir, mkdtemp, copyFile, rename, rm }
+
+export async function commitStagedFiles(
+  stagingDir: string,
+  outDir: string,
+  files: readonly string[],
+  ops: CommitFsOps = DEFAULT_COMMIT_OPS,
+) {
   const parentDir = dirname(outDir)
-  await mkdir(parentDir, { recursive: true })
-  const outStats = await lstat(outDir).catch(() => null)
-  const sameFsStage = await mkdtemp(join(parentDir, ".browser-client-sdk-commit-"))
+  await ops.mkdir(parentDir, { recursive: true })
+  const outStats = await lstatOrNull(outDir, ops.lstat)
+  if (!outStats) {
+    const sameFsStage = await ops.mkdtemp(join(parentDir, ".browser-client-sdk-commit-"))
+    try {
+      for (const file of files) {
+        await ops.copyFile(join(stagingDir, file), join(sameFsStage, file))
+      }
+      // Atomic single-directory commit when outDir does not yet exist.
+      await ops.rename(sameFsStage, outDir)
+      return
+    } catch (error) {
+      await ops.rm(sameFsStage, { recursive: true, force: true })
+      throw error
+    }
+  }
+
+  assert(!outStats.isSymbolicLink() && outStats.isDirectory(), `Output directory must be a real directory: ${outDir}`)
+
+  // Pre-validate every destination file before touching anything in outDir.
+  const preExisting = new Set<string>()
+  for (const file of files) {
+    const dest = join(outDir, file)
+    const existing = await lstatOrNull(dest, ops.lstat)
+    if (existing) {
+      assert(!existing.isSymbolicLink(), `Output file cannot be a symbolic link: ${dest}`)
+      assert(existing.isFile(), `Output destination must be a regular file: ${dest}`)
+      preExisting.add(file)
+    }
+  }
+
+  // Stage and back up inside outDir so renames stay on the exact same filesystem even for mount points.
+  const workDir = await ops.mkdtemp(join(outDir, ".browser-client-sdk-commit-"))
+  const sameFsStage = join(workDir, "stage")
+  const backupDir = join(workDir, "backup")
+  await ops.mkdir(sameFsStage)
+  await ops.mkdir(backupDir)
+
+  const backedUp: string[] = []
+  const placed: string[] = []
+  let keepBackup = false
+  let failed = false
   try {
     for (const file of files) {
-      await copyFile(join(stagingDir, file), join(sameFsStage, file))
+      await ops.copyFile(join(stagingDir, file), join(sameFsStage, file))
     }
-    if (!outStats) {
-      // Atomic single-directory commit when outDir does not yet exist.
-      await rename(sameFsStage, outDir)
-      return
-    }
-    assert(!outStats.isSymbolicLink() && outStats.isDirectory(), `Output directory must be a real directory: ${outDir}`)
     for (const file of files) {
-      const dest = join(outDir, file)
-      const existing = await lstat(dest).catch(() => null)
-      if (existing) {
-        assert(!existing.isSymbolicLink(), `Output file cannot be a symbolic link: ${dest}`)
-        assert(existing.isFile(), `Output destination must be a regular file: ${dest}`)
+      if (preExisting.has(file)) {
+        await ops.rename(join(outDir, file), join(backupDir, file))
+        backedUp.push(file)
       }
-      await rename(join(sameFsStage, file), dest)
     }
+    for (const file of files) {
+      await ops.rename(join(sameFsStage, file), join(outDir, file))
+      placed.push(file)
+    }
+  } catch (error) {
+    failed = true
+    const rollbackErrors: string[] = []
+    for (const file of placed.reverse()) {
+      try {
+        await ops.rm(join(outDir, file), { force: true })
+      } catch (rmError) {
+        keepBackup = true
+        rollbackErrors.push(`remove ${file}: ${rmError instanceof Error ? rmError.message : String(rmError)}`)
+      }
+    }
+    for (const file of backedUp.reverse()) {
+      try {
+        await ops.rename(join(backupDir, file), join(outDir, file))
+      } catch (restoreError) {
+        keepBackup = true
+        rollbackErrors.push(`restore ${file}: ${restoreError instanceof Error ? restoreError.message : String(restoreError)}`)
+      }
+    }
+    if (rollbackErrors.length > 0) {
+      const causeMessage = error instanceof Error ? error.message : String(error)
+      throw new Error(
+        `SDK commit failed (${causeMessage}) and rollback was incomplete (${rollbackErrors.join("; ")}); preserved backup at ${backupDir}`,
+        { cause: error },
+      )
+    }
+    throw error
   } finally {
-    await rm(sameFsStage, { recursive: true, force: true })
+    const cleanupTarget = keepBackup ? sameFsStage : workDir
+    if (failed) {
+      await ops.rm(cleanupTarget, { recursive: true, force: true }).catch(() => undefined)
+    } else {
+      await ops.rm(cleanupTarget, { recursive: true, force: true })
+    }
   }
 }
 

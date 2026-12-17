@@ -1,12 +1,19 @@
 import assert from "node:assert/strict"
 import { test } from "node:test"
-import { mkdtemp, readFile, rm, symlink, writeFile } from "node:fs/promises"
+import { copyFile, lstat, mkdir, mkdtemp, readFile, rename, rm, symlink, writeFile } from "node:fs/promises"
 import { tmpdir } from "node:os"
-import { join } from "node:path"
+import path, { join } from "node:path"
 import { fileURLToPath } from "node:url"
 import { editorLimits } from "../../packages/browser-agent/src/index.mts"
 import { createMemoryBridgeHarness, verifyEditorAdapterCompliance } from "../../packages/extension-sdk/src/testing.mts"
-import { packSdkRelease, readSdkManifests, verifySha256Sums } from "../lib/sdk-distribution.mts"
+import {
+  commitStagedFiles,
+  listAncestorPaths,
+  lstatOrNull,
+  packSdkRelease,
+  readSdkManifests,
+  verifySha256Sums,
+} from "../lib/sdk-distribution.mts"
 
 const repoRoot = fileURLToPath(new URL("../../", import.meta.url))
 
@@ -145,5 +152,160 @@ test("packSdkRelease rejects invalid tag format, version mismatch, and malformed
         verifyConsumer: false,
       }),
     /Invalid 40-character commit SHA/,
+  )
+})
+
+test("commitStagedFiles preserves existing outputs on pre-check failure and rolls back on mid-commit rename failure", async (t) => {
+  const workDir = await mkdtemp(join(tmpdir(), "browser-client-sdk-commit-test-"))
+  t.after(() => rm(workDir, { recursive: true, force: true }))
+
+  const stageDir = join(workDir, "stage")
+  const outDir = join(workDir, "out")
+  const decoyPath = join(workDir, "decoy.txt")
+  await mkdir(stageDir, { recursive: true })
+  await mkdir(outDir, { recursive: true })
+  await writeFile(decoyPath, "outside")
+
+  const files = ["a.tgz", "b.tgz", "release-manifest.json", "SHA256SUMS.txt"] as const
+  for (const file of files) {
+    await writeFile(join(stageDir, file), `new:${file}`)
+    if (file !== "SHA256SUMS.txt") {
+      await writeFile(join(outDir, file), `old:${file}`)
+    }
+  }
+  await symlink(decoyPath, join(outDir, "SHA256SUMS.txt"))
+
+  // 1. Pre-check failure on the last file must leave all earlier files completely untouched.
+  await assert.rejects(() => commitStagedFiles(stageDir, outDir, files), /cannot be a symbolic link/)
+  for (const file of files.slice(0, 3)) {
+    assert.equal(await readFile(join(outDir, file), "utf8"), `old:${file}`)
+  }
+
+  // 2. Replace symlink with a real file and inject a rename failure on the 3rd placed file;
+  // all existing files must roll back cleanly to their original contents.
+  await rm(join(outDir, "SHA256SUMS.txt"))
+  await writeFile(join(outDir, "SHA256SUMS.txt"), "old:SHA256SUMS.txt")
+
+  let placementRenames = 0
+  await assert.rejects(
+    () =>
+      commitStagedFiles(stageDir, outDir, files, {
+        lstat,
+        mkdir,
+        mkdtemp,
+        copyFile,
+        rm,
+        rename: async (src, dest) => {
+          if (String(src).includes(`${path.sep}stage${path.sep}`)) {
+            placementRenames += 1
+            if (placementRenames === 3) {
+              throw Object.assign(new Error("Simulated rename failure"), { code: "EIO" })
+            }
+          }
+          return rename(src, dest)
+        },
+      }),
+    /Simulated rename failure/,
+  )
+  for (const file of files) {
+    assert.equal(await readFile(join(outDir, file), "utf8"), `old:${file}`)
+  }
+
+  // 3. If rollback itself fails to restore a backed-up file, preserve the backup directory
+  // and report the incomplete rollback explicitly so original files are never lost.
+  let stageRenames = 0
+  let preservedBackupDir = ""
+  await assert.rejects(
+    () =>
+      commitStagedFiles(stageDir, outDir, files, {
+        lstat,
+        mkdir,
+        mkdtemp,
+        copyFile,
+        rm,
+        rename: async (src, dest) => {
+          const srcStr = String(src)
+          if (srcStr.includes(`${path.sep}stage${path.sep}`)) {
+            stageRenames += 1
+            if (stageRenames === 2) {
+              throw Object.assign(new Error("Simulated commit failure"), { code: "EIO" })
+            }
+          }
+          if (srcStr.includes(`${path.sep}backup${path.sep}`) && srcStr.endsWith(`${path.sep}a.tgz`)) {
+            preservedBackupDir = path.dirname(srcStr)
+            throw Object.assign(new Error("Simulated restore failure"), { code: "EACCES" })
+          }
+          return rename(src, dest)
+        },
+      }),
+    /rollback was incomplete.*preserved backup at/,
+  )
+  assert(preservedBackupDir.length > 0)
+  assert.equal(await readFile(join(preservedBackupDir, "a.tgz"), "utf8"), "old:a.tgz")
+  await rm(path.dirname(preservedBackupDir), { recursive: true, force: true })
+
+  // 4. If rollback rm fails AND finally cleanup also fails, backupDir is still preserved
+  // and the original rollback error (with backup path) is not masked by finally.
+  for (const file of files) {
+    await writeFile(join(outDir, file), `old:${file}`)
+  }
+  let stageRenamesForRm = 0
+  let preservedAfterRmError = ""
+  await assert.rejects(
+    () =>
+      commitStagedFiles(stageDir, outDir, files, {
+        lstat,
+        mkdir,
+        mkdtemp,
+        copyFile,
+        rename: async (src, dest) => {
+          const srcStr = String(src)
+          if (srcStr.includes(`${path.sep}stage${path.sep}`)) {
+            stageRenamesForRm += 1
+            if (stageRenamesForRm === 2) {
+              throw Object.assign(new Error("Simulated commit failure"), { code: "EIO" })
+            }
+          }
+          if (srcStr.includes(`${path.sep}backup${path.sep}`)) {
+            preservedAfterRmError = path.dirname(srcStr)
+          }
+          return rename(src, dest)
+        },
+        rm: async (target, options) => {
+          const targetStr = String(target)
+          if (targetStr === join(outDir, "a.tgz")) {
+            throw Object.assign(new Error("Simulated rm rollback failure"), { code: "EPERM" })
+          }
+          if (targetStr.endsWith(`${path.sep}stage`)) {
+            throw Object.assign(new Error("Simulated finally cleanup failure"), { code: "EBUSY" })
+          }
+          return rm(target, options)
+        },
+      }),
+    /remove a\.tgz: Simulated rm rollback failure.*preserved backup at/,
+  )
+  assert(preservedAfterRmError.length > 0)
+  assert((await lstat(preservedAfterRmError)).isDirectory())
+})
+
+test("listAncestorPaths handles POSIX, Windows drive, and Windows UNC paths, and lstatOrNull rethrows non-ENOENT errors", async () => {
+  assert.deepEqual(listAncestorPaths("/out/link/sdk", path.posix), ["/out", "/out/link", "/out/link/sdk"])
+  assert.deepEqual(listAncestorPaths("C:\\out\\link\\sdk", path.win32), ["C:\\out", "C:\\out\\link", "C:\\out\\link\\sdk"])
+  assert.deepEqual(listAncestorPaths("\\\\server\\share\\link\\sdk", path.win32), [
+    "\\\\server\\share\\link",
+    "\\\\server\\share\\link\\sdk",
+  ])
+
+  const enoentResult = await lstatOrNull("/nonexistent", (async () => {
+    throw Object.assign(new Error("missing"), { code: "ENOENT" })
+  }) as unknown as typeof lstat)
+  assert.equal(enoentResult, null)
+
+  await assert.rejects(
+    () =>
+      lstatOrNull("/forbidden", (async () => {
+        throw Object.assign(new Error("permission denied"), { code: "EACCES" })
+      }) as unknown as typeof lstat),
+    /permission denied/,
   )
 })
