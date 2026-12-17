@@ -466,7 +466,7 @@
         "id": ".:devDependencies:semver",
         "name": "semver",
         "previous": "7.8.5",
-        "current": "7.8.5",
+        "current": "7.8.6",
         "location": {
           "path": ".",
           "field": "devDependencies",
@@ -474,8 +474,8 @@
         },
         "required": [],
         "strictLatest": false,
-        "latest": "7.8.5",
-        "version": "7.8.5",
+        "latest": "7.8.6",
+        "version": "7.8.6",
         "reasons": []
       },
       {
@@ -535,7 +535,7 @@
         "id": "apps/admin:devDependencies:vite",
         "name": "vite",
         "previous": "^8.3.0",
-        "current": "8.3.4",
+        "current": "8.3.7",
         "location": {
           "path": "apps/admin",
           "field": "devDependencies",
@@ -543,8 +543,8 @@
         },
         "required": [],
         "strictLatest": true,
-        "latest": "8.3.4",
-        "version": "8.3.4",
+        "latest": "8.3.7",
+        "version": "8.3.7",
         "reasons": []
       },
       {
@@ -604,7 +604,7 @@
         "id": "apps/extension:devDependencies:vite",
         "name": "vite",
         "previous": "^8.3.0",
-        "current": "8.3.4",
+        "current": "8.3.7",
         "location": {
           "path": "apps/extension",
           "field": "devDependencies",
@@ -612,8 +612,8 @@
         },
         "required": [],
         "strictLatest": true,
-        "latest": "8.3.4",
-        "version": "8.3.4",
+        "latest": "8.3.7",
+        "version": "8.3.7",
         "reasons": []
       },
       {
