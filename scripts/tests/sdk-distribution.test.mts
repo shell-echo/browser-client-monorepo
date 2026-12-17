@@ -158,7 +158,7 @@ try {
         lib: ["ES2023", "DOM", "DOM.Iterable"],
         module: "NodeNext",
         moduleResolution: "NodeNext",
-        skipLibCheck: true,
+        skipLibCheck: false,
         noEmit: true,
       },
       include: ["types-check.ts"],

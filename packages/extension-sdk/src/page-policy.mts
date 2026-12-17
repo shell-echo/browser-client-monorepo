@@ -70,6 +70,16 @@ function fieldMetadata(element: PageElementLike) {
   return { name, id, autocomplete, ariaLabel }
 }
 
+function hasSensitiveFieldMetadata(element: PageElementLike): boolean {
+  const tag = element.tagName.toLowerCase()
+  const type = (element.type ?? element.getAttribute("type") ?? "").toLowerCase()
+  if (tag === "input" && type === "password") return true
+  const { name, id, autocomplete, ariaLabel } = fieldMetadata(element)
+  if (SENSITIVE_AUTOCOMPLETE.test(autocomplete)) return true
+  if (SENSITIVE_METADATA.test(`${name} ${id} ${autocomplete} ${ariaLabel}`)) return true
+  return false
+}
+
 function statelessPattern(pattern: RegExp | undefined): RegExp | undefined {
   if (!pattern) return undefined
   const flags = pattern.flags.replace(/[gy]/g, "")
@@ -83,23 +93,28 @@ export function createPagePrivacyPolicy(options: PagePrivacyPolicyOptions = {}) 
     if (!element) return false
     if (element.closest(SENSITIVE_MARKER_SELECTOR) !== null) return true
     if (options.isSensitiveElement?.(element)) return true
-    const field = element.isContentEditable ? element : element.closest(SENSITIVE_FIELD_SELECTOR)
-    if (!field) return false
-    if (field !== element && options.isSensitiveElement?.(field)) return true
-    const tag = field.tagName.toLowerCase()
-    const type = (field.type ?? field.getAttribute("type") ?? "").toLowerCase()
-    if (tag === "input" && type === "password") return true
-    const { name, id, autocomplete, ariaLabel } = fieldMetadata(field)
-    if (SENSITIVE_AUTOCOMPLETE.test(autocomplete)) return true
-    if (SENSITIVE_METADATA.test(`${name} ${id} ${autocomplete} ${ariaLabel}`)) return true
+    const hostField = element.closest(SENSITIVE_FIELD_SELECTOR)
+    if (hostField) {
+      if (hostField !== element && options.isSensitiveElement?.(hostField)) return true
+      if (hasSensitiveFieldMetadata(hostField)) return true
+    }
+    if (element.isContentEditable && element !== hostField && hasSensitiveFieldMetadata(element)) return true
     return false
   }
 
   function sensitiveElementsIn(doc: PageDocumentLike): PageElementLike[] {
     const found: PageElementLike[] = []
-    for (const element of doc.querySelectorAll(SENSITIVE_MARKER_SELECTOR)) found.push(element)
+    const add = (element: PageElementLike) => {
+      if (!found.includes(element)) found.push(element)
+    }
+    for (const element of doc.querySelectorAll(SENSITIVE_MARKER_SELECTOR)) add(element)
     for (const element of doc.querySelectorAll(SENSITIVE_FIELD_SELECTOR)) {
-      if (isSensitiveElement(element) && !found.includes(element)) found.push(element)
+      if (isSensitiveElement(element)) add(element)
+    }
+    if (options.isSensitiveElement) {
+      for (const element of doc.querySelectorAll("*")) {
+        if (options.isSensitiveElement(element)) add(element)
+      }
     }
     return found
   }
@@ -110,6 +125,11 @@ export function createPagePrivacyPolicy(options: PagePrivacyPolicyOptions = {}) 
     if (options.isSensitiveDocument?.(doc)) return true
     for (const element of doc.querySelectorAll(SENSITIVE_FIELD_SELECTOR)) {
       if (isSensitiveElement(element)) return true
+    }
+    if (options.isSensitiveElement) {
+      for (const element of doc.querySelectorAll("*")) {
+        if (options.isSensitiveElement(element)) return true
+      }
     }
     return false
   }

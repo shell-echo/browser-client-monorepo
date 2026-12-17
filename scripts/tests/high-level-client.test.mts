@@ -408,7 +408,81 @@ test("late-arriving editor read and mutable params cannot bypass unknown-outcome
   assert.equal(sdk.isEditorOutcomeUnknown(reference), true)
   await assert.rejects(sdk.request("editor.content.replace", writeInput), { code: "EDITOR_RESULT_UNKNOWN" })
 
-  // 4. A fresh read started AFTER the unknown outcome clears the guard.
+  // 4. Mutating params.reference while disconnected/connecting cannot swap an unlocked ref to a locked ref.
+  let holdHandshake = false
+  let releaseHandshake: (() => void) | undefined
+  const sentInstances: string[] = []
+  const mutPair = createMemoryPortPair()
+  mutPair.server.onMessage.addListener((raw) => {
+    const msg = raw as { kind?: string; id?: string; method?: string; params?: { reference?: { instanceId?: string } } }
+    if (msg.kind !== "request" || !msg.id) return
+    if (msg.method === "bridge.info") {
+      const reply = () =>
+        mutPair.server.postMessage({
+          v: 1,
+          kind: "result",
+          id: msg.id,
+          value: { version: 1, epoch: "epoch-2", instance: "a".repeat(32), context: "web" },
+        })
+      if (holdHandshake) releaseHandshake = reply
+      else reply()
+    } else if (msg.method === "editor.content.replace") {
+      sentInstances.push(String(msg.params?.reference?.instanceId ?? ""))
+      mutPair.server.postMessage({
+        v: 1,
+        kind: "error",
+        id: msg.id,
+        code: "EDITOR_RESULT_UNKNOWN",
+        message: "Uncertain",
+      })
+    }
+  })
+  const mutSdk = createClient({ connect: () => mutPair.client })
+  t.after(() => mutSdk.close())
+  await assert.rejects(mutSdk.request("editor.content.replace", writeInput), { code: "EDITOR_RESULT_UNKNOWN" })
+  // Now disconnect and start a new write targeting "other", mutating it to "inst-1" mid-handshake.
+  mutPair.server.disconnect()
+  await delay(5)
+  holdHandshake = true
+  const mutPair2 = createMemoryPortPair()
+  mutPair2.server.onMessage.addListener((raw) => {
+    const msg = raw as { kind?: string; id?: string; method?: string; params?: { reference?: { instanceId?: string } } }
+    if (msg.kind !== "request" || !msg.id) return
+    if (msg.method === "bridge.info") {
+      releaseHandshake = () =>
+        mutPair2.server.postMessage({
+          v: 1,
+          kind: "result",
+          id: msg.id,
+          value: { version: 1, epoch: "epoch-3", instance: "a".repeat(32), context: "web" },
+        })
+    } else if (msg.method === "editor.content.replace") {
+      sentInstances.push(String(msg.params?.reference?.instanceId ?? ""))
+      mutPair2.server.postMessage({
+        v: 1,
+        kind: "error",
+        id: msg.id,
+        code: "EDITOR_RESULT_UNKNOWN",
+        message: "Uncertain",
+      })
+    }
+  })
+  const mutSdk2 = createClient({ connect: () => mutPair2.client })
+  t.after(() => mutSdk2.close())
+  const mutableWrite = {
+    reference: { ...reference, instanceId: "other" },
+    content: { format: "text" as const, value: "x" },
+    expectedRevision: rev,
+    confirm: true as const,
+  }
+  const secondWrite = mutSdk2.request("editor.content.replace", mutableWrite)
+  for (let attempt = 0; !releaseHandshake && attempt < 30; attempt++) await delay(5)
+  mutableWrite.reference.instanceId = "inst-1"
+  releaseHandshake!()
+  await assert.rejects(secondWrite, { code: "EDITOR_RESULT_UNKNOWN" })
+  assert.deepEqual(sentInstances, ["inst-1", "other"])
+
+  // 5. A fresh read started AFTER the unknown outcome clears the guard.
   await sdk.request("editor.state.read", { reference })
   assert.equal(sdk.isEditorOutcomeUnknown(reference), false)
 })
@@ -460,6 +534,58 @@ test("selection spanning an intermediate sensitive node is suppressed and high-i
   const publishBtn = makeEl("button", { textContent: "立即发布" })
   assert.equal(policy.requiresConfirmation(publishBtn), true)
   assert.equal(policy.requiresConfirmation(publishBtn), true)
+
+  // Custom isSensitiveElement hook covers non-form elements for both screenshot suppression and selection.
+  const customPolicy = createPagePrivacyPolicy({
+    isSensitiveElement: (el) => el.getAttribute("class") === "private",
+  })
+  const customSecretSpan = makeEl("span", { attrs: { class: "private" }, textContent: "SECRET" })
+  const customDoc: PageDocumentLike = {
+    activeElement: null,
+    querySelector: () => null,
+    querySelectorAll: (sel) => (sel === "*" ? [before, customSecretSpan, after] : []),
+  }
+  assert.equal(customPolicy.isSensitiveElement(customSecretSpan), true)
+  assert.equal(customPolicy.hasSensitiveContent(customDoc), true)
+  assert.equal(
+    customPolicy.readSafeSelection(customDoc, {
+      anchorNode: { nodeType: 3, parentElement: before },
+      focusNode: { nodeType: 3, parentElement: after },
+      rangeCount: 1,
+      getRangeAt: () => ({ intersectsNode: (node) => node === customSecretSpan }),
+      toString: () => "start SECRET end",
+    }),
+    "",
+  )
+  // Missing Range API fails closed when a custom sensitive node is present.
+  assert.equal(
+    customPolicy.readSafeSelection(customDoc, {
+      anchorNode: { nodeType: 3, parentElement: before },
+      focusNode: { nodeType: 3, parentElement: after },
+      toString: () => "start SECRET end",
+    }),
+    "",
+  )
+  // Inherited contenteditable child inherits sensitive metadata from its editing host (P2-F).
+  const editableHost: PageElementLike = {
+    tagName: "div",
+    id: "password",
+    textContent: "SECRET",
+    isContentEditable: true,
+    hasAttribute: (n) => n === "contenteditable" || n === "id",
+    getAttribute: (n) => (n === "contenteditable" ? "plaintext-only" : n === "id" ? "password" : null),
+    closest: (sel) => (sel.includes("contenteditable") ? editableHost : null),
+  }
+  const editableChild: PageElementLike = {
+    tagName: "span",
+    textContent: "SECRET",
+    isContentEditable: true,
+    hasAttribute: () => false,
+    getAttribute: () => null,
+    closest: (sel) => (sel.includes("contenteditable") ? editableHost : null),
+  }
+  assert.equal(policy.isSensitiveElement(editableHost), true)
+  assert.equal(policy.isSensitiveElement(editableChild), true)
 })
 
 test("access.ensure handles timeout and client close without unhandledRejection or hang (P2-A)", async (t) => {
@@ -565,6 +691,8 @@ test("multiple large escaped editor approvals stay within bridge limits and expo
   assert.equal(list.writes[0].fullText, undefined)
   const detail = await harness.admin.request("editor.write.detail", { id: list.writes[0].id })
   assert.equal(detail.fullText, heavyText)
+  // Non-UI Web clients cannot read editor.write.detail.
+  await assert.rejects(site.request("editor.write.detail", { id: list.writes[0].id }), { code: "FORBIDDEN" })
   for (const w of list.writes) await harness.admin.request("editor.write.decide", { id: w.id, allow: false })
   for (const p of pendingWrites) await assert.rejects(p, { code: "CONFIRMATION_REQUIRED" })
 })

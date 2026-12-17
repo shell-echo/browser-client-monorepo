@@ -14,6 +14,7 @@ import { isExtensionContext } from "../lib/settings"
 
 export function ConnectionPanel() {
   const client = useRef<BridgeClient | null>(null)
+  const generationRef = useRef(0)
   const [requests, setRequests] = useState<AccessRequest[]>([])
   const [writes, setWrites] = useState<EditorWriteApproval[]>([])
   const [expandedWrites, setExpandedWrites] = useState<Record<string, boolean>>({})
@@ -27,7 +28,6 @@ export function ConnectionPanel() {
   useEffect(() => {
     if (!isExtensionContext()) return
     let current = true
-    let connectionGeneration = 0
     let hasRequests = false
     let grantCount = 0
     let grantRevision = -1
@@ -40,7 +40,7 @@ export function ConnectionPanel() {
         pendingSnapshot = snapshot
         return
       }
-      const generation = connectionGeneration
+      const generation = generationRef.current
       refreshing = true
       try {
         const needRequests = snapshot.pending > 0
@@ -56,7 +56,7 @@ export function ConnectionPanel() {
               : Promise.resolve(null),
           needWrites ? sdk.request("editor.write.pending", {}) : Promise.resolve({ writes: [] as EditorWriteApproval[] }),
         ])
-        if (current && generation === connectionGeneration) {
+        if (current && generation === generationRef.current) {
           hasRequests = pending.requests.length > 0
           setRequests(pending.requests)
           if (approved) {
@@ -69,11 +69,12 @@ export function ConnectionPanel() {
           setError("")
         }
       } catch (reason) {
-        if (current && generation === connectionGeneration)
+        if (current && generation === generationRef.current)
           setError(reason instanceof Error ? reason.message : "Unable to load connections")
       } finally {
         refreshing = false
-        if (current && generation === connectionGeneration && pendingSnapshot) {
+        // Any pendingSnapshot remaining here arrived after the latest disconnect reset.
+        if (current && pendingSnapshot) {
           const next = pendingSnapshot
           pendingSnapshot = null
           void refresh(next)
@@ -82,7 +83,7 @@ export function ConnectionPanel() {
     }
     const stopState = sdk.onState((state) => {
       if (state !== "connected") {
-        connectionGeneration++
+        generationRef.current++
         pendingSnapshot = null
         hasRequests = false
         grantCount = 0
@@ -128,15 +129,17 @@ export function ConnectionPanel() {
       sdk.close()
     }
   }, [])
-  async function act(action: (sdk: BridgeClient) => Promise<unknown>) {
+  async function act(action: (sdk: BridgeClient, isCurrent: () => boolean) => Promise<unknown>) {
     const sdk = client.current
     if (!sdk) return
+    const generation = generationRef.current
+    const isCurrent = () => client.current === sdk && generationRef.current === generation
     setBusy(true)
     setError("")
     try {
-      await action(sdk)
+      await action(sdk, isCurrent)
     } catch (reason) {
-      if (client.current === sdk) setError(reason instanceof Error ? reason.message : "Extension request failed")
+      if (isCurrent()) setError(reason instanceof Error ? reason.message : "Extension request failed")
     } finally {
       if (client.current === sdk) setBusy(false)
     }
@@ -239,8 +242,9 @@ export function ConnectionPanel() {
                           setExpandedWrites((previous) => ({ ...previous, [write.id]: true }))
                           return
                         }
-                        void act(async (sdk) => {
+                        void act(async (sdk, isCurrent) => {
                           const detail = await sdk.request("editor.write.detail", { id: write.id })
+                          if (!isCurrent()) return
                           setWriteDetails((previous) => ({ ...previous, [write.id]: detail.fullText }))
                           setExpandedWrites((previous) => ({ ...previous, [write.id]: true }))
                         })
@@ -295,9 +299,9 @@ export function ConnectionPanel() {
               variant="outline"
               disabled={busy}
               onClick={() =>
-                void act(async (sdk) => {
+                void act(async (sdk, isCurrent) => {
                   const value = await sdk.request("page.read", {})
-                  if (client.current === sdk) setPage(value)
+                  if (isCurrent()) setPage(value)
                 })
               }
             >
