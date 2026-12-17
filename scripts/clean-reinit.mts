@@ -239,7 +239,7 @@ export async function cleanReinit(root: string, options: CleanupOptions): Promis
     throw error
   }
   try {
-    await writeFile(join(lock, "owner.json"), JSON.stringify({ id, pid: process.pid, operation: "cleanup" }))
+    await writeFile(join(lock, "owner.json"), JSON.stringify({ id, pid: process.pid, operation: "cleanup", version: 1 }))
     checkInterrupted()
     const plan = await planCleanup(root, { ...options, lockOwner: id })
     // Verify every marker before deleting any part of a backup or candidate.

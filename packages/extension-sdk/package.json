@@ -11,6 +11,7 @@
     "./protocol": "./src/protocol.mts",
     "./broker": "./src/broker.mts",
     "./agent": "./src/agent.mts",
-    "./editor": "./src/editor.mts"
+    "./editor": "./src/editor.mts",
+    "./page-policy": "./src/page-policy.mts"
   }
 }

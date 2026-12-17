@@ -77,7 +77,7 @@ pnpm dev
 | [扩展](apps/extension) | `pnpm dev:extension`     | 加载 `apps/extension/dist-dev`；开发端口 `5174` | 工作区弹出页、设置页、侧边栏、后台 Service Worker |
 | 扩展网页预览           | `pnpm preview:extension` | `http://127.0.0.1:5174`                         | 普通浏览器中的弹出页与设置页                      |
 
-`pnpm dev` 启动当前注册的全部应用。扩展开发与网页预览共用 `5174`，同一时间只运行一个。开发服务均绑定本机回环地址。
+`pnpm dev` 启动当前注册的全部应用（上表展示默认三端组合；移除默认实例后请改用 `pnpm app <command> <id>`，独立模板种子位于 [templates](templates)）。扩展开发与网页预览共用 `5174`，同一时间只运行一个。开发服务均绑定本机回环地址。
 
 管理后台基于 shadcn 官方 [login-05](https://ui.shadcn.com/blocks/login#login-05) 和 [sidebar-08](https://ui.shadcn.com/blocks/sidebar#sidebar-08) 区块。登录操作是界面示例，尚未接入认证、受保护路由、后端或真实数据。生产托管需为 `/dashboard` 等地址配置单页应用回退。
 

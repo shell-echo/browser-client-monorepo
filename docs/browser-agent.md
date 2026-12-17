@@ -31,7 +31,7 @@ The capability package is intentionally small. It does not import React, Chrome 
 - `chrome-port`: the default control transport;
 - `document-scoped`: grants are bound to exact origin, tab and document identity.
 
-The catalog is deliberately conservative. The template does not advertise arbitrary script execution, debugger access, cookies, network proxying, downloads or durable write jobs. Screenshots are viewport-only, compressed and never persisted by the SDK; pages with password/payment-like fields or any iframe suppress the image because the top-frame agent cannot inspect another origin. Screenshot dimensions are encoded image pixels; the Chrome adapter limits the long edge to 1280 pixels. `pixelRatio` is encoded width divided by CSS viewport width; `viewport.devicePixelRatio` remains the display DPR. Convert image coordinates using `x * viewport.width / screenshot.width` and `y * viewport.height / screenshot.height`; actions use CSS viewport pixels. Submit, send, purchase, delete and similar controls require `confirm: true`, and Web navigation stays on the approved origin. A future capability must be added to the catalog and implemented in the template runtime only after its permission, identity binding, limits, audit and browser coverage are defined.
+The catalog is deliberately conservative. The template does not advertise arbitrary script execution, debugger access, cookies, network proxying, downloads or durable write jobs. `@browser-client/extension-sdk/page-policy` applies one shared privacy and high-impact policy across selection reading (`page.read`), viewport observation (`page.observe`), and page actions (`page.click`, `page.type`, `page.keypress`). Screenshots are viewport-only, compressed and never persisted by the SDK; recognized sensitive controls (password/payment/OTP/secret metadata, `[data-browser-client-sensitive]`, or extension-configured hooks) suppress selection reads, block control actions, and suppress screenshots alongside any top-frame `iframe` because the top-frame agent cannot inspect another origin. This protection covers recognized or extension-configured controls rather than arbitrary undocumented custom DOM widgets. Screenshot dimensions are encoded image pixels; the Chrome adapter limits the long edge to 1280 pixels. `pixelRatio` is encoded width divided by CSS viewport width; `viewport.devicePixelRatio` remains the display DPR. Convert image coordinates using `x * viewport.width / screenshot.width` and `y * viewport.height / screenshot.height`; actions use CSS viewport pixels. High-impact page actions (`page.click`, `page.keypress`, `page.navigate`) require **caller-supplied** `confirm: true` (a request-level safety check, extensible via `createPagePrivacyPolicy` hooks for custom or localized labels), whereas controlled editor writes require **separate in-extension user approval** in the packaged extension UI. Web navigation stays on the approved origin. A future capability must be added to the catalog and implemented in the template runtime only after its permission, identity binding, limits, audit and browser coverage are defined.
 
 ## Agent integration boundary
 
@@ -73,9 +73,23 @@ const browser = createClient({
   reconnect: true,
 })
 
-await browser.request("access.request", {
-  capabilities: ["page.observe", "page.click", "page.scroll", "page.type", "page.keypress"],
+const requested = ["page.observe", "page.click", "page.scroll", "page.type", "page.keypress"] as const
+const ready = new Promise<void>((resolve) => {
+  const stop = browser.subscribe("access", (snapshot) => {
+    const granted =
+      snapshot && typeof snapshot === "object" && !Array.isArray(snapshot) && Array.isArray(snapshot.capabilities)
+        ? snapshot.capabilities
+        : []
+    if (requested.every((cap) => granted.includes(cap))) {
+      stop()
+      resolve()
+    }
+  })
 })
+
+const approval = await browser.request("access.request", { capabilities: [...requested] })
+if (approval.status === "pending") await ready
+
 const observation = await browser.request("page.observe", { includeScreenshot: true })
 // Feed observation.screenshot?.dataUrl to the multimodal model, then execute
 // one bounded action and observe again. Never infer a coordinate from stale UI.
@@ -103,9 +117,9 @@ After approval, call `editor.state.read` to discover the editor reference and re
 
 1. Read state and selection. Use the returned document revision and selection fingerprint when preparing the candidate.
 2. Call `editor.content.insert` or `editor.content.replace` with the reference, `content: { format: "text", value: text }` and `confirm: true`. Replacement requires the expected revision. Insert targets the end of the current selection.
-3. Review and confirm the proposal in the extension's **Connections** panel. The default SDK write deadline is 30 seconds. The worker binds the approval to that single request, rechecks the target and grant, and verifies the result with a fresh state read.
-4. Reread after a conflict, disconnection, timeout or unknown result. Chrome can finish an already dispatched operation before the worker knows its outcome. The SDK never replays a write.
+3. Review and confirm the proposal in the extension's **Connections** panel (which shows the 240-character preview and lets the user expand the full bounded text before confirming). The default SDK write deadline is 30 seconds. The worker binds the approval to that single request, rechecks the target and grant, and verifies the result with a fresh state read.
+4. Reread after a conflict, disconnection, timeout or unknown result. Chrome can finish an already dispatched operation before the worker knows its outcome. The SDK never replays a write and blocks further writes to that editor reference until `editor.state.read` or `editor.content.read` succeeds.
 
-An adapter registers its read methods and schemas in `mainWorldMethods`. The SDK manages the write-check and preparation phases and validates their inputs and outputs. The pre-confirmation check receives only the action and any expected revision or selection fingerprint. An approved write is committed by the isolated page agent.
+An adapter registers its read methods and schemas in `mainWorldMethods` and must provide `identity()`. Adapters declaring write capabilities must also provide `commit()` and `isTarget()` so general page actions cannot bypass controlled editor writes. The SDK manages the write-check and preparation phases and validates their inputs and outputs. The pre-confirmation check receives only the action and any expected revision or selection fingerprint. An approved write is committed by the isolated page agent.
 
 MCP, OpenAI and LangChain tool definitions share the five editor methods. Editor state, selection and content are read on demand. Editor change subscriptions and rich-text operations are future work. The local textarea fixture in `pnpm test:extension extension` checks separate content authorization, confirmation, insertion, replacement, content and selection conflicts, readiness, and navigation.

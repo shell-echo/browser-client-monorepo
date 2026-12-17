@@ -161,6 +161,7 @@ export interface EditorWriteApproval {
   reference: EditorReference
   action: "insert" | "replace"
   preview: string
+  fullText?: string
   length: number
   start: number
   end: number

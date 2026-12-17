@@ -292,6 +292,7 @@ test("real maintenance previews and invalid selectors do not alter project sourc
     ["remove", "all"],
     ["dev", "all"],
     ["add", "portal", "--type=web=admin", "--port=3001"],
+    ["add", "ui", "--type", "admin", "--port", "5298"],
   ])
     await assert.rejects(runner.run(process.execPath, ["scripts/app.mts", ...args]))
   assert.equal(await fingerprint(root), before)

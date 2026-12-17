@@ -163,6 +163,19 @@ test("production checker rejects leaked dev permissions, CSP, clients and missin
   await writeFile(join(dist, "assets/lazy.js"), 'import "https://example.com/runtime.js"')
   await assert.rejects(checkExtension(dist, source), /local path/)
   await writeFile(join(dist, "assets/lazy.js"), "export {}")
+  await manifest({
+    ...source,
+    content_scripts: [{ matches: ["http://127.0.0.1:3000/*"], js: ["assets/main.js"] }],
+    web_accessible_resources: [{ matches: ["http://127.0.0.1:3000/*"], resources: ["assets/*"] }],
+  })
+  await assert.rejects(
+    checkExtension(dist, {
+      ...source,
+      content_scripts: [{ matches: ["http://127.0.0.1:3000/*"], js: ["assets/main.js"] }],
+    }),
+    /without wildcards/,
+  )
+  await manifest(source)
   await rm(join(dist, "assets/main.js"))
   await assert.rejects(checkExtension(dist, source), /ENOENT/)
 })

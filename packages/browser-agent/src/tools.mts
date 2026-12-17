@@ -22,6 +22,7 @@ export interface BrowserAgentJsonSchema {
   type: "object"
   properties: Record<string, Record<string, unknown>>
   required?: readonly string[]
+  not?: Record<string, unknown>
   additionalProperties: false
 }
 
@@ -108,11 +109,25 @@ const scrollSchema = Object.freeze({
     deltaY: { type: "integer", minimum: -2000, maximum: 2000 },
   }),
   required: ["deltaX", "deltaY"],
+  not: Object.freeze({
+    properties: Object.freeze({
+      deltaX: { const: 0 },
+      deltaY: { const: 0 },
+    }),
+    required: ["deltaX", "deltaY"],
+  }),
   additionalProperties: false,
 } satisfies BrowserAgentJsonSchema)
 const typeSchema = Object.freeze({
   type: "object",
-  properties: Object.freeze({ text: { type: "string", maxLength: 4096 }, replace: { type: "boolean" } }),
+  properties: Object.freeze({
+    text: {
+      type: "string",
+      maxLength: 4096,
+      description: "Plain text up to 4096 UTF-16 code units.",
+    },
+    replace: { type: "boolean" },
+  }),
   required: ["text"],
   additionalProperties: false,
 } satisfies BrowserAgentJsonSchema)
@@ -123,7 +138,9 @@ const keypressSchema = Object.freeze({
       type: "string",
       minLength: 1,
       maxLength: browserActionLimits.keyLength,
-      description: "A key name or a character. Use letters, numbers, punctuation, symbols or spaces.",
+      pattern: "^[\\p{L}\\p{N}\\p{P}\\p{S} ]+$",
+      description:
+        "A key name or a character (up to 32 UTF-16 code units). Use letters, numbers, punctuation, symbols or spaces.",
     },
     confirm: { type: "boolean", description: "Required when Enter would submit a high-impact form." },
   }),
@@ -137,9 +154,14 @@ const navigateSchema = Object.freeze({
       type: "string",
       format: "uri",
       maxLength: browserActionLimits.navigationUrlLength,
-      description: "An HTTP or HTTPS URL without embedded credentials.",
+      pattern: "^https?://[^\\s@/?#]+(?:[/?#].*)?$",
+      description: "An HTTP or HTTPS URL without embedded credentials (up to 2048 UTF-16 code units).",
     },
-    confirm: { type: "boolean", description: "Navigation always requires explicit confirmation." },
+    confirm: {
+      type: "boolean",
+      const: true,
+      description: "Navigation always requires explicit confirmation (must be true).",
+    },
   }),
   required: ["url", "confirm"],
   additionalProperties: false,
@@ -147,12 +169,12 @@ const navigateSchema = Object.freeze({
 const referenceSchema = {
   type: "object",
   properties: {
-    adapterId: { type: "string", minLength: 1, maxLength: 80 },
-    adapterVersion: { type: "integer", minimum: 1 },
-    tabId: { type: "integer", minimum: 0 },
-    documentId: { type: "string", minLength: 1, maxLength: 128 },
-    origin: { type: "string", format: "uri" },
-    instanceId: { type: "string", minLength: 1, maxLength: 128 },
+    adapterId: { type: "string", minLength: 1, maxLength: 80, pattern: "^[a-z][a-z0-9._-]{0,79}$" },
+    adapterVersion: { type: "integer", minimum: 1, maximum: Number.MAX_SAFE_INTEGER },
+    tabId: { type: "integer", minimum: 0, maximum: Number.MAX_SAFE_INTEGER },
+    documentId: { type: "string", minLength: 1, maxLength: 128, pattern: "^[a-zA-Z0-9_-]{1,128}$" },
+    origin: { type: "string", format: "uri", maxLength: 256, pattern: "^https?://[^\\s@/?#]+$" },
+    instanceId: { type: "string", minLength: 1, maxLength: 128, pattern: "^[a-zA-Z0-9_-]{1,128}$" },
   },
   required: ["adapterId", "adapterVersion", "tabId", "documentId", "origin", "instanceId"],
   additionalProperties: false,
@@ -171,14 +193,23 @@ const editorWriteSchema = Object.freeze({
       type: "object",
       properties: {
         format: { type: "string", enum: ["text"] },
-        value: { type: "string", maxLength: editorLimits.inputChars },
+        value: {
+          type: "string",
+          maxLength: editorLimits.inputChars,
+          pattern: "^[^\\u0000]*$",
+          description: "Plain text up to 4096 UTF-16 code units without NUL characters.",
+        },
       },
       required: ["format", "value"],
       additionalProperties: false,
     },
-    expectedRevision: { type: "string", minLength: 64, maxLength: 64 },
-    expectedSelectionFingerprint: { type: "string", minLength: 64, maxLength: 64 },
-    confirm: { type: "boolean", description: "Set true to request a separate confirmation in the extension." },
+    expectedRevision: { type: "string", minLength: 64, maxLength: 64, pattern: "^[a-f0-9]{64}$" },
+    expectedSelectionFingerprint: { type: "string", minLength: 64, maxLength: 64, pattern: "^[a-f0-9]{64}$" },
+    confirm: {
+      type: "boolean",
+      const: true,
+      description: "Must be true to request a separate confirmation in the extension.",
+    },
   },
   required: ["reference", "content", "confirm"],
   additionalProperties: false,

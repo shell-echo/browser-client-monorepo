@@ -42,10 +42,25 @@ export interface ClientOptions {
 }
 type Pending = {
   method: Method
+  editorRef?: string
   resolve: (value: unknown) => void
   reject: (error: Error) => void
   timer: ReturnType<typeof setTimeout>
   abort?: () => void
+}
+function editorRefKey(value: unknown): string | undefined {
+  if (!record(value)) return undefined
+  const { adapterId, adapterVersion, tabId, documentId, origin, instanceId } = value
+  if (
+    typeof adapterId !== "string" ||
+    !Number.isSafeInteger(adapterVersion) ||
+    !Number.isSafeInteger(tabId) ||
+    typeof documentId !== "string" ||
+    typeof origin !== "string" ||
+    typeof instanceId !== "string"
+  )
+    return undefined
+  return JSON.stringify([adapterId, adapterVersion, tabId, documentId, origin, instanceId])
 }
 export function createClient(options: ClientOptions) {
   let port: Port | undefined
@@ -64,6 +79,7 @@ export function createClient(options: ClientOptions) {
   const subscriptions = new Map<Topic, Set<(value: Json) => void>>()
   const revisions = new Map<Topic, { epoch: string; revision: number }>()
   const states = new Set<(value: ConnectionState) => void>()
+  const unknownEditors = new Set<string>()
   function getState(): ConnectionState {
     return state
   }
@@ -89,13 +105,26 @@ export function createClient(options: ClientOptions) {
     clearTimeout(entry.timer)
     entry.abort?.()
     if (error) {
+      const write = editorMethod(entry.method) && editorWriteMethod(entry.method)
       const hint = editorRetryHint(entry.method)
+      const unknown =
+        write &&
+        error instanceof BridgeError &&
+        ["EDITOR_RESULT_UNKNOWN", "TIMEOUT", "CANCELLED", "DISCONNECTED", "CLOSED"].includes(error.code)
+      if (unknown && entry.editorRef) unknownEditors.add(entry.editorRef)
       entry.reject(
         hint && error instanceof BridgeError && ["TIMEOUT", "CANCELLED", "DISCONNECTED", "CLOSED"].includes(error.code)
           ? new BridgeError(error.code, error.message + hint)
           : error,
       )
-    } else entry.resolve(value)
+    } else {
+      if (entry.method === "editor.state.read" || entry.method === "editor.content.read") {
+        if (entry.editorRef) unknownEditors.delete(entry.editorRef)
+        const refKey = record(value) ? editorRefKey(value.reference) : undefined
+        if (refKey) unknownEditors.delete(refKey)
+      }
+      entry.resolve(value)
+    }
   }
   function schedule() {
     if (!options.reconnect || !subscriptions.size || state === "closed" || reconnectTimer || attempts >= 5) return
@@ -209,8 +238,10 @@ export function createClient(options: ClientOptions) {
         settle(id, undefined, new BridgeError(code, code === "TIMEOUT" ? "Extension request timed out" : "Request cancelled"))
       }
       const onAbort = () => cancel("CANCELLED")
+      const editorRef = editorMethod(method) && record(params) ? editorRefKey(params.reference) : undefined
       const entry: Pending = {
         method,
+        editorRef,
         resolve,
         reject,
         timer: setTimeout(() => cancel("TIMEOUT"), timeout),
@@ -258,6 +289,7 @@ export function createClient(options: ClientOptions) {
           throw new BridgeError("PROTOCOL", "Extension protocol negotiation failed")
         if (!port || getState() === "closed") throw new BridgeError("DISCONNECTED", "Extension disconnected during negotiation")
         workerEpoch = info.epoch
+        attempts = 0
         notifyState("connected")
         for (const name of subscriptions.keys()) port.postMessage({ v: VERSION, kind: "subscribe", topic: name })
       } catch (error) {
@@ -334,6 +366,15 @@ export function createClient(options: ClientOptions) {
         !validEditorWriteInput(params, method === "editor.content.replace")
       )
         throw new BridgeError("INVALID_INPUT", "Invalid editor write input")
+      if (editorMethod(method) && editorWriteMethod(method)) {
+        const raw: unknown = params
+        const refKey = record(raw) ? editorRefKey(raw.reference) : undefined
+        if (refKey && unknownEditors.has(refKey))
+          throw new BridgeError(
+            "EDITOR_RESULT_UNKNOWN",
+            "Previous editor write outcome is unknown. Reread editor state before editing again.",
+          )
+      }
       if (requests >= 32) throw new BridgeError("BUSY", "Too many queued extension requests")
       requests++
       try {
@@ -376,6 +417,7 @@ export function createClient(options: ClientOptions) {
       notifyState("closed")
       for (const waiter of [...connectionWaiters]) waiter.reject(new BridgeError("CLOSED", "SDK client disposed"))
       subscriptions.clear()
+      unknownEditors.clear()
       detach(new BridgeError("CLOSED", "SDK client disposed"))
       states.clear()
     },

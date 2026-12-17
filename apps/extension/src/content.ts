@@ -1,4 +1,5 @@
 import { createPageAgent } from "@browser-client/extension-sdk/agent"
+import { createPagePrivacyPolicy } from "@browser-client/extension-sdk/page-policy"
 import { BridgeError, PORT_NAME } from "@browser-client/extension-sdk/protocol"
 import type { PageAction, PageActionResult, PageInfo, PageObservation } from "@browser-client/extension-sdk/protocol"
 import { editorCommit, editorIdentity, isRegisteredEditorTarget } from "./lib/editor-adapters.ts"
@@ -6,41 +7,18 @@ import { editorCommit, editorIdentity, isRegisteredEditorTarget } from "./lib/ed
 // ISOLATED world only. No window.postMessage/CustomEvent bridge into page scripts.
 const scope = globalThis as typeof globalThis & { __browserClientPageAgent?: { connect(): void } }
 if (!scope.__browserClientPageAgent) {
+  const privacy = createPagePrivacyPolicy()
   const pageInfo = (): PageInfo => ({
     title: document.title.slice(0, 512),
     url: `${location.origin}${location.pathname}`.slice(0, 2048),
-    selection: window.getSelection()?.toString().slice(0, 4096) ?? "",
+    selection: privacy.readSafeSelection(document, window.getSelection()),
   })
-  const sensitive = (element: Element | null) => {
-    const field = element?.closest("input, textarea, select")
-    if (!(field instanceof HTMLInputElement || field instanceof HTMLTextAreaElement || field instanceof HTMLSelectElement))
-      return false
-    return (
-      (field instanceof HTMLInputElement && field.type.toLowerCase() === "password") ||
-      /password|passcode|secret|card|cvv|cvc|security.?code/i.test(`${field.name} ${field.id} ${field.autocomplete}`) ||
-      /cc-/.test(field.autocomplete)
-    )
-  }
+  const sensitive = (element: Element | null) => privacy.isSensitiveElement(element)
   // The template intentionally runs only in the top frame. An iframe may host
   // a cross-origin payment/password control we cannot inspect, so suppress the
   // screenshot conservatively instead of trying to inspect another origin.
-  const hasSensitiveFields = () =>
-    Boolean(document.querySelector("iframe")) ||
-    Array.from(document.querySelectorAll("input, textarea, select")).some((element) => sensitive(element))
-  const impactText = (element: Element) =>
-    `${element.textContent ?? ""} ${element.getAttribute("aria-label") ?? ""} ${element.getAttribute("name") ?? ""}`
-      .trim()
-      .toLowerCase()
-  const requiresConfirmation = (element: Element) => {
-    const tag = element.tagName.toLowerCase()
-    const type = element instanceof HTMLInputElement ? element.type.toLowerCase() : ""
-    return (
-      (tag === "button" && element.closest("form") !== null) ||
-      type === "submit" ||
-      element.hasAttribute("data-browser-client-high-impact") ||
-      /\b(submit|send|purchase|buy|pay|delete|remove|transfer|publish|confirm)\b/.test(impactText(element))
-    )
-  }
+  const hasSensitiveFields = () => privacy.hasSensitiveContent(document)
+  const requiresConfirmation = (element: Element) => privacy.requiresConfirmation(element)
   const action = (value: PageAction): PageActionResult => {
     if (value.action === "click") {
       const target = document.elementFromPoint(value.x, value.y)

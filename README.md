@@ -85,7 +85,7 @@ Open **http://127.0.0.1:3000/extension** after starting `pnpm dev` to run the re
 | [Extension](apps/extension) | `pnpm dev:extension`     | Load `apps/extension/dist-dev`; dev port `5174` | Workspace popup, Settings, side panel, background service worker       |
 | Extension UI preview        | `pnpm preview:extension` | `http://127.0.0.1:5174`                         | Ordinary browser preview of popup and settings                         |
 
-`pnpm dev` starts Web, Admin, and the actual extension dev service. Extension development and UI preview share port `5174`; run one at a time. All development servers bind to localhost.
+`pnpm dev` starts every currently registered application (the table above shows the default three-instance composition; after removing a default instance, use `pnpm app <command> <id>` and see [templates](templates) for the independent seeds). Extension development and UI preview share port `5174`; run one at a time. All development servers bind to localhost.
 
 Admin is based on the official shadcn [login-05](https://ui.shadcn.com/blocks/login#login-05) and [sidebar-08](https://ui.shadcn.com/blocks/sidebar#sidebar-08) blocks. Its login actions are UI examples; authentication, protected routes, backend services, and production data must be connected by the application. Production Admin hosts need an SPA fallback for routes such as `/dashboard`.
 

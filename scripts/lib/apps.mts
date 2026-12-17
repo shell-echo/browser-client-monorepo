@@ -188,6 +188,32 @@ export async function readApplications(root: string, { directories = true } = {}
   }
   return result
 }
+export async function assertAvailablePackageName(root: string, id: string) {
+  const packageName = `@browser-client/${id}`
+  const target = packageName.toLowerCase()
+  const rootManifest: PackageManifest = JSON.parse(await readSourceFile(join(root, "package.json")))
+  assert(
+    !rootManifest.name || rootManifest.name.toLowerCase() !== target,
+    `Workspace package name is already in use: ${packageName}`,
+  )
+  for (const parent of ["apps", "packages"]) {
+    const base = join(root, parent)
+    for (const entry of await readdir(base, { withFileTypes: true })) {
+      if (!entry.isDirectory()) continue
+      let manifest: PackageManifest
+      try {
+        manifest = JSON.parse(await readSourceFile(join(base, entry.name, "package.json")))
+      } catch (error) {
+        if ((error as NodeJS.ErrnoException).code === "ENOENT") continue
+        throw error
+      }
+      assert(
+        typeof manifest.name !== "string" || manifest.name.toLowerCase() !== target,
+        `Workspace package name is already in use by ${parent}/${entry.name}: ${packageName}`,
+      )
+    }
+  }
+}
 export function identityOf(app: AppIdentity): AppIdentity {
   return { instanceId: app.instanceId, type: app.type, legacy: app.legacy, integrationVersion: app.integrationVersion }
 }

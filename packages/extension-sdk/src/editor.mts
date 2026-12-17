@@ -31,15 +31,21 @@ export interface EditorMainWorldReadMethod {
   outputSchema: EditorJsonSchema
 }
 
-export interface EditorAdapterRegistration {
+export interface ReadOnlyEditorAdapterRegistration {
   descriptor: EditorAdapterDescriptor
   mainWorldMethods: readonly EditorMainWorldReadMethod[]
-  identity?(): EditorIdentity | null
+  identity(): EditorIdentity | null
   isTarget?(element: Element | null): boolean
-  commit?(operation: EditorCommitOperation): EditorWriteResult
   mainWorld(operation: EditorOperation, limits: typeof editorLimits): unknown | Promise<unknown>
   errors?: Readonly<Record<string, string>>
 }
+
+export interface WritableEditorAdapterRegistration extends ReadOnlyEditorAdapterRegistration {
+  isTarget(element: Element | null): boolean
+  commit(operation: EditorCommitOperation): EditorWriteResult
+}
+
+export type EditorAdapterRegistration = ReadOnlyEditorAdapterRegistration | WritableEditorAdapterRegistration
 
 interface ChromeScripting {
   executeScript(details: {
@@ -67,7 +73,9 @@ function validateRegistry(adapters: readonly EditorAdapterRegistration[]) {
       (adapter) =>
         validEditorDescriptor(adapter.descriptor) &&
         adapter.mainWorldMethods.length > 0 &&
+        typeof adapter.identity === "function" &&
         typeof adapter.mainWorld === "function" &&
+        (adapter.isTarget === undefined || typeof adapter.isTarget === "function") &&
         adapter.mainWorldMethods.every(
           (method) =>
             editorRecord(method, ["name", "inputSchema", "outputSchema"]) &&
@@ -79,7 +87,7 @@ function validateRegistry(adapters: readonly EditorAdapterRegistration[]) {
         ) &&
         adapter.descriptor.capabilities.every((capability) =>
           editorWriteMethod(capability)
-            ? typeof adapter.commit === "function"
+            ? "commit" in adapter && typeof adapter.commit === "function" && typeof adapter.isTarget === "function"
             : adapter.mainWorldMethods.some(({ name }) => name === capability),
         ) &&
         new Set(adapter.mainWorldMethods.map((method) => method.name)).size === adapter.mainWorldMethods.length,
@@ -134,7 +142,12 @@ export function createEditorPageHandlers(adapters: readonly EditorAdapterRegistr
     },
     editorCommit(operation: EditorCommitOperation): EditorWriteResult {
       const adapter = adapterFor(adapters, operation.reference)
-      if (!adapter?.commit || !adapter.descriptor.capabilities.includes(operation.method))
+      if (
+        !adapter ||
+        !("commit" in adapter) ||
+        typeof adapter.commit !== "function" ||
+        !adapter.descriptor.capabilities.includes(operation.method)
+      )
         throw new BridgeError("UNSUPPORTED", "Editor commit is unavailable")
       const active = findCurrent()
       const identity = decodeEditorIdentity(active?.identity ?? null)

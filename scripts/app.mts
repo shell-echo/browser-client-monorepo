@@ -41,7 +41,8 @@ async function main() {
   }
   // Recovery must also start while package.json or node_modules is between
   // its backup and replacement renames. Load external tooling only afterward.
-  const { readApplications, selectApplications, appTypes, assertAppId } = await import("./lib/apps.mts")
+  const { readApplications, selectApplications, appTypes, assertAppId, assertAvailablePackageName } =
+    await import("./lib/apps.mts")
   const { runMaintenance, readArchive, assertRemovable } = await import("./lib/maintenance.mts")
   const apps = await readApplications(root)
   if (command === "list" || command === "doctor") {
@@ -114,6 +115,7 @@ async function main() {
     )
     assert(!apps.some((app) => app.id === ids[0] || app.port === definition.port), "Application name or port is occupied")
     assert(!(await exists(join(root, "apps", ids[0]))), "Application directory is occupied")
+    await assertAvailablePackageName(root, ids[0])
     operation = { kind: "add", id: ids[0], definition }
   } else {
     assert.equal(values.size, 0, "Type/port options only apply to app add")
@@ -129,6 +131,7 @@ async function main() {
         !apps.some((app) => app.id === archive.metadata.id || app.port === archive.metadata.definition.port),
         "Restore name or port is occupied",
       )
+      await assertAvailablePackageName(root, archive.metadata.id)
       operation = { kind: "restore", archive: ids[0] }
     }
   }

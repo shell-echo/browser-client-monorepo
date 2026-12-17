@@ -29,6 +29,31 @@ export async function recoverMaintenance(
   for (const path of [state, lock]) assert(!(await lstat(path)).isSymbolicLink(), "Recovery paths must not be symbolic links")
   const owner = JSON.parse(await readFile(join(lock, "owner.json"), "utf8"))
   assert.equal(owner.id, id, "Recovery identifier does not match the maintenance lock")
+  if (owner.operation === "cleanup") {
+    assert(owner.stage === undefined && owner.backup === undefined, "Unexpected cleanup lock metadata")
+    console.log(JSON.stringify({ operation: "recover", kind: "cleanup", id, backup: null, apply }, null, 2))
+    if (!apply) return
+    assert(!processOrGroupExists(owner.pid, false), "The cleanup owner is still running")
+    await hooks.boundary?.("before-claim")
+    const generation = owner.recoveryGeneration === undefined ? "initial" : owner.recoveryGeneration
+    assert(typeof generation === "string" && /^[a-z0-9-]{1,80}$/.test(generation), "Invalid recovery owner generation")
+    const claim = join(lock, `recovery-${generation}`)
+    try {
+      await mkdir(claim, { mode: 0o700 })
+    } catch (error) {
+      throw new Error(`Recovery owner generation is already claimed or cannot be acquired; inspect ${claim} before retrying`, {
+        cause: error,
+      })
+    }
+    assert.deepEqual(
+      JSON.parse(await readFile(join(lock, "owner.json"), "utf8")),
+      owner,
+      "Recovery owner changed before its claim was acquired",
+    )
+    await rm(lock, { recursive: true })
+    console.log("Cleanup lock verified and released.")
+    return
+  }
   assert.equal(owner.stage, join(state, "staging", id), "Unexpected recovery staging path")
   assert.equal(owner.backup, backup, "Unexpected recovery backup path")
   const hasJournal = await exists(join(backup, "journal.json"))

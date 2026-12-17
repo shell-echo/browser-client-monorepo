@@ -15,7 +15,7 @@ The popup's **Open side panel** button opens the same controls alongside the sel
 
 ## Workspace settings
 
-The installed extension stores `workspaceName` in `chrome.storage.local`. Popup/options views and the broker serving side panel and Web SDK clients share [the same read function](../apps/extension/src/lib/settings.ts); [the independent Extension seed](../templates/extension/src/lib/settings.ts) follows the same rule. Reads expose at most the first 80 UTF-16 code units, matching JavaScript string length. Missing, non-string or whitespace-only values use the existing `Browser Client` default. Other existing whitespace is preserved.
+The installed extension stores `workspaceName` in `chrome.storage.local`. Popup/options views and the broker serving side panel and Web SDK clients share [the same read function](../templates/extension/src/lib/settings.ts) (copied into each Extension instance, such as `apps/extension/src/lib/settings.ts` in the default three-app composition). Reads expose at most the first 80 UTF-16 code units, matching JavaScript string length. Missing, non-string or whitespace-only values use the existing `Browser Client` default. Other existing whitespace is preserved.
 
 Reading never rewrites the stored value or changes its key. An existing longer name stays intact in storage while every view receives the same bounded name. Explicit saves keep the existing validation: trim surrounding whitespace and require 1–80 UTF-16 code units. Ordinary browser preview uses its separate `browser-client-workspace-name` localStorage key with the same read rule. Regression tests cover existing values and read-side data preservation; browser acceptance compares popup, options, side panel, Web subscriptions and SDK results against the original stored value.
 
@@ -34,16 +34,28 @@ import { chromeTransport, createClient } from "@browser-client/extension-sdk"
 
 // Web supplies the installed extension ID. Extension UI omits this argument.
 const sdk = createClient({ connect: chromeTransport(extensionId), reconnect: true })
-await sdk.request("access.request", {
-  capabilities: ["page.observe", "page.click", "page.scroll", "page.type", "page.keypress"],
+const requested = ["workspace.read", "page.observe", "page.click", "page.scroll", "page.type", "page.keypress"] as const
+const stopWorkspace = sdk.subscribe("workspace", (snapshot) => render(snapshot))
+const ready = new Promise<void>((resolve) => {
+  const stopAccess = sdk.subscribe("access", (snapshot) => {
+    const granted =
+      snapshot && typeof snapshot === "object" && !Array.isArray(snapshot) && Array.isArray(snapshot.capabilities)
+        ? snapshot.capabilities
+        : []
+    if (requested.every((cap) => granted.includes(cap))) {
+      stopAccess()
+      resolve()
+    }
+  })
 })
-// After the user approves inside the extension:
+const approval = await sdk.request("access.request", { capabilities: [...requested] })
+// Wait for user approval inside the extension before observing or acting.
+if (approval.status === "pending") await ready
 const observation = await sdk.request("page.observe", { includeScreenshot: true })
 await sdk.request("page.scroll", { deltaX: 0, deltaY: 480 })
 // Observe again before choosing the next coordinate.
-const stop = sdk.subscribe("workspace", (snapshot) => render(snapshot))
 // Component teardown:
-stop()
+stopWorkspace()
 sdk.close()
 ```
 

@@ -31,7 +31,7 @@
 - `chrome-port`：默认控制传输；
 - `document-scoped`：授权绑定精确来源、标签页和文档身份。
 
-能力目录保持保守。本模板不会公开任意脚本执行、调试器、Cookie、网络代理、下载或持久写入任务。截图只覆盖当前视口、经过压缩，并且 SDK 不会持久化；检测到密码/支付类字段或页面包含 iframe 时会抑制截图，因为顶层 Agent 无法检查另一个来源。截图尺寸是编码后图片的像素数，Chrome 适配器将长边限制为 1280 像素。`pixelRatio` 是图片宽度与 CSS 视口宽度之比，`viewport.devicePixelRatio` 仍是屏幕 DPR。图片坐标通过 `x * viewport.width / screenshot.width` 和 `y * viewport.height / screenshot.height` 换算；动作使用 CSS 视口像素。提交、发送、购买、删除等高影响控件必须传入 `confirm: true`，Web 导航限制在已批准来源内。新增能力前，必须先定义权限、身份、取消、限额、审计和浏览器覆盖，再加入公开目录并实现。
+能力目录保持保守。本模板不会公开任意脚本执行、调试器、Cookie、网络代理、下载或持久写入任务。`@browser-client/extension-sdk/page-policy` 为选区读取（`page.read`）、视口观察（`page.observe`）和页面动作（`page.click`、`page.type`、`page.keypress`）提供统一的隐私与高影响操作策略。截图只覆盖当前视口、经过压缩，并且 SDK 不会持久化；识别到敏感控件（密码/支付/验证码/密钥属性、`[data-browser-client-sensitive]` 或扩展配置的自定义规则）时会抑制选区读取、拒绝交互并在页面存在敏感控件或 `iframe` 时抑制截图（顶层 Agent 无法检查跨源内容）。该保护覆盖已识别或扩展显式配置的控件，不承诺自动识别任意未标记的自定义 DOM 组件。截图尺寸是编码后图片的像素数，Chrome 适配器将长边限制为 1280 像素。`pixelRatio` 是图片宽度与 CSS 视口宽度之比，`viewport.devicePixelRatio` 仍是屏幕 DPR。图片坐标通过 `x * viewport.width / screenshot.width` 和 `y * viewport.height / screenshot.height` 换算；动作使用 CSS 视口像素。高影响页面动作（`page.click`、`page.keypress`、`page.navigate`）采用**调用方参数确认**（`confirm: true`，可通过 `createPagePrivacyPolicy` 钩子扩展自定义组件和多语言文案），而受控编辑器写入要求在打包的扩展界面内完成**独立的人工审批**。Web 导航限制在已批准来源内。新增能力前，必须先定义权限、身份、取消、限额、审计和浏览器覆盖，再加入公开目录并实现。
 
 ## Agent 接入边界
 
@@ -73,9 +73,23 @@ const browser = createClient({
   reconnect: true,
 })
 
-await browser.request("access.request", {
-  capabilities: ["page.observe", "page.click", "page.scroll", "page.type", "page.keypress"],
+const requested = ["page.observe", "page.click", "page.scroll", "page.type", "page.keypress"] as const
+const ready = new Promise<void>((resolve) => {
+  const stop = browser.subscribe("access", (snapshot) => {
+    const granted =
+      snapshot && typeof snapshot === "object" && !Array.isArray(snapshot) && Array.isArray(snapshot.capabilities)
+        ? snapshot.capabilities
+        : []
+    if (requested.every((cap) => granted.includes(cap))) {
+      stop()
+      resolve()
+    }
+  })
 })
+
+const approval = await browser.request("access.request", { capabilities: [...requested] })
+if (approval.status === "pending") await ready
+
 const observation = await browser.request("page.observe", { includeScreenshot: true })
 // 把 observation.screenshot?.dataUrl 交给多模态模型，然后执行一个有界动作，
 // 再次 observe。不要依据过期画面猜坐标。
@@ -103,9 +117,9 @@ browser.close()
 
 1. 读取状态和选区，使用返回的正文版本和选区指纹准备候选内容。
 2. 调用 `editor.content.insert` 或 `editor.content.replace`，带上引用、`content: { format: "text", value: text }` 和 `confirm: true`。替换必须提供预期版本，插入位置为当前选区末尾。
-3. 在扩展的 **Connections** 面板审阅并确认。SDK 默认给写入 30 秒。Worker 将审批绑定到单次请求，重新核对目标和授权，并通过复读状态验证结果。
-4. 遇到冲突、断线、超时或结果未知时，重新读取。已经投递至 Chrome 的操作可能先于 Worker 的反馈结束。SDK 不会自动重放写入。
+3. 在扩展的 **Connections** 面板审阅并确认（界面展示 240 字符预览，并支持在确认前展开查看完整有界待写入正文）。SDK 默认给写入 30 秒。Worker 将审批绑定到单次请求，重新核对目标和授权，并通过复读状态验证结果。
+4. 遇到冲突、断线、超时或结果未知时，重新读取。已经投递至 Chrome 的操作可能先于 Worker 的反馈结束。SDK 不会自动重放写入，并会在成功执行 `editor.state.read` 或 `editor.content.read` 之前阻止对该编辑器引用的后续写入。
 
-适配器通过 `mainWorldMethods` 注册读取方法及其 schema。SDK 管理写入检查与准备阶段，并校验它们的输入和输出。确认前的检查只收到动作类型和调用方提供的预期版本或选区指纹。用户批准后，由隔离页 Agent 提交写入。
+适配器通过 `mainWorldMethods` 注册读取方法及其 schema，且必须提供 `identity()`；声明写入能力的适配器还必须提供 `commit()` 和 `isTarget()`，以确保普通页面动作不会绕过受控编辑器写入保护。SDK 管理写入检查与准备阶段，并校验它们的输入和输出。确认前的检查只收到动作类型和调用方提供的预期版本或选区指纹。用户批准后，由隔离页 Agent 提交写入。
 
 MCP、OpenAI 和 LangChain 共用五个编辑器工具的定义。编辑器状态、选区和正文按需读取，编辑器变化订阅和富文本操作留待后续实现。`pnpm test:extension extension` 中的本地 textarea 夹具覆盖正文单独授权、人工确认、插入、替换、正文及选区冲突、未就绪和导航。

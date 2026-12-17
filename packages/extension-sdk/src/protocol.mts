@@ -636,7 +636,7 @@ export function decodeEditorResult<M extends EditorMethod>(method: M, value: unk
 
 function validEditorApproval(value: unknown) {
   return (
-    editorRecord(value, ["id", "reference", "action", "preview", "length", "start", "end", "expiresAt"]) &&
+    editorRecord(value, ["id", "reference", "action", "preview", "fullText", "length", "start", "end", "expiresAt"]) &&
     editorToken(value.id) &&
     validEditorReference(value.reference) &&
     (value.action === "insert" || value.action === "replace") &&
@@ -644,6 +644,11 @@ function validEditorApproval(value: unknown) {
     value.preview.length <= editorLimits.previewChars &&
     count(value.length, editorLimits.inputChars) &&
     value.preview.length <= value.length &&
+    (value.fullText === undefined ||
+      (typeof value.fullText === "string" &&
+        value.fullText.length === value.length &&
+        value.fullText.startsWith(value.preview) &&
+        !value.fullText.includes("\0"))) &&
     count(value.start, editorLimits.documentChars) &&
     count(value.end, editorLimits.documentChars) &&
     value.start <= value.end &&
@@ -714,13 +719,14 @@ export function decodeSnapshot(name: Topic, value: unknown): Json {
   if (!record(value) || !boundedJson(value)) fail("PROTOCOL", "Invalid access snapshot")
   if (exact(value, ["capabilities"]) && validCapabilities(value.capabilities)) return value as Json
   if (
-    exact(value, ["pending", "grants"]) &&
+    exact(value, ["pending", "grants", "grantRevision"]) &&
     Number.isSafeInteger(value.pending) &&
     Number(value.pending) >= 0 &&
     Number(value.pending) <= 20 &&
     Number.isSafeInteger(value.grants) &&
     Number(value.grants) >= 0 &&
-    Number(value.grants) <= 64
+    Number(value.grants) <= 64 &&
+    (value.grantRevision === undefined || (Number.isSafeInteger(value.grantRevision) && Number(value.grantRevision) >= 0))
   )
     return value as Json
   fail("PROTOCOL", "Invalid access snapshot")

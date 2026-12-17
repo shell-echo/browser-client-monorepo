@@ -99,7 +99,11 @@ export async function checkExtension(
     assert(resources.length > 0, "Production web_accessible_resources entry has no resources")
     for (const resource of resources) {
       assert(typeof resource === "string" && resource.length > 0, "Invalid web_accessible_resources path")
-      if (!resource.includes("*")) await localAsset(resource)
+      assert(
+        !resource.includes("*"),
+        `Production web_accessible_resources must list explicit assets without wildcards: ${resource}`,
+      )
+      await localAsset(resource)
     }
   }
   for (const page of [

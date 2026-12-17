@@ -16,6 +16,7 @@ export function ConnectionPanel() {
   const client = useRef<BridgeClient | null>(null)
   const [requests, setRequests] = useState<AccessRequest[]>([])
   const [writes, setWrites] = useState<EditorWriteApproval[]>([])
+  const [expandedWrites, setExpandedWrites] = useState<Record<string, boolean>>({})
   const [grants, setGrants] = useState<AccessRequest[]>([])
   const [workspace, setWorkspace] = useState("")
   const [page, setPage] = useState<PageInfo | null>(null)
@@ -27,11 +28,12 @@ export function ConnectionPanel() {
     let current = true
     let hasRequests = false
     let grantCount = 0
+    let grantRevision = -1
     let hasWrites = false
     let refreshing = false
-    let pendingSnapshot: { pending: number; grants: number } | null = null
+    let pendingSnapshot: { pending: number; grants: number; grantRevision?: number } | null = null
     const sdk = createClient({ connect: chromeTransport(), reconnect: true })
-    const refresh = async (snapshot: { pending: number; grants: number }) => {
+    const refresh = async (snapshot: { pending: number; grants: number; grantRevision?: number }) => {
       if (refreshing) {
         pendingSnapshot = snapshot
         return
@@ -39,7 +41,8 @@ export function ConnectionPanel() {
       refreshing = true
       try {
         const needRequests = snapshot.pending > 0
-        const needGrants = snapshot.grants > 0 && (hasRequests || snapshot.grants !== grantCount)
+        const revisionChanged = snapshot.grantRevision !== undefined && snapshot.grantRevision !== grantRevision
+        const needGrants = snapshot.grants > 0 && (hasRequests || snapshot.grants !== grantCount || revisionChanged)
         const needWrites = snapshot.grants > 0 || hasWrites
         const [pending, approved, pendingWrites] = await Promise.all([
           needRequests ? sdk.request("access.pending", {}) : Promise.resolve({ requests: [] as AccessRequest[] }),
@@ -57,6 +60,7 @@ export function ConnectionPanel() {
             grantCount = approved.grants.length
             setGrants(approved.grants)
           }
+          if (snapshot.grantRevision !== undefined) grantRevision = snapshot.grantRevision
           hasWrites = pendingWrites.writes.length > 0
           setWrites(pendingWrites.writes)
           setError("")
@@ -76,7 +80,14 @@ export function ConnectionPanel() {
       if (state !== "connected") {
         hasRequests = false
         grantCount = 0
+        grantRevision = -1
         hasWrites = false
+        if (current) {
+          setRequests([])
+          setGrants([])
+          setWrites([])
+          setExpandedWrites({})
+        }
       }
       if (current) setStatus(state)
     })
@@ -88,7 +99,11 @@ export function ConnectionPanel() {
         typeof value.pending === "number" &&
         typeof value.grants === "number"
       )
-        void refresh({ pending: value.pending, grants: value.grants })
+        void refresh({
+          pending: value.pending,
+          grants: value.grants,
+          grantRevision: typeof value.grantRevision === "number" ? value.grantRevision : undefined,
+        })
     })
     const stopWorkspace = sdk.subscribe("workspace", (value) => {
       if (current && value && typeof value === "object" && !Array.isArray(value) && typeof value.name === "string")
@@ -194,8 +209,24 @@ export function ConnectionPanel() {
                   Revision and selection captured at review; both are rechecked before writing. Expires at{" "}
                   {new Date(write.expiresAt).toLocaleTimeString()}.
                 </p>
-                <p className="max-h-40 overflow-auto break-words whitespace-pre-wrap">{write.preview || "Empty text"}</p>
-                {write.preview.length < write.length && <p>Preview truncated.</p>}
+                <p className="max-h-40 overflow-auto break-words whitespace-pre-wrap">
+                  {(expandedWrites[write.id] ? (write.fullText ?? write.preview) : write.preview) || "Empty text"}
+                </p>
+                {write.preview.length < write.length && (
+                  <div className="flex flex-wrap items-center gap-2">
+                    <span>{expandedWrites[write.id] ? "Showing full text." : "Preview truncated."}</span>
+                    {write.fullText !== undefined && (
+                      <Button
+                        size="sm"
+                        variant="ghost"
+                        type="button"
+                        onClick={() => setExpandedWrites((previous) => ({ ...previous, [write.id]: !previous[write.id] }))}
+                      >
+                        {expandedWrites[write.id] ? "Show preview" : `Show full text (${write.length} characters)`}
+                      </Button>
+                    )}
+                  </div>
+                )}
                 <div className="flex flex-wrap gap-2">
                   <Button
                     size="sm"

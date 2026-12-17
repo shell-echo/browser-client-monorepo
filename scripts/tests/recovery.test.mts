@@ -440,3 +440,23 @@ test("recovery CLI starts without package.json, node_modules or application tool
   assert.match(output, /"operation": "recover"/)
   assert.match(output, /"apply": false/)
 })
+
+test("stale cleanup lock can be previewed and released through standard recovery", async (t) => {
+  const root = await realpath(await mkdtemp(join(tmpdir(), "browser-client-cleanup-recover-")))
+  t.after(() => rm(root, { recursive: true, force: true }))
+  const id = "cleanup-interrupted"
+  const lock = join(root, ".reinit/lock")
+  await mkdir(lock, { recursive: true })
+  const child = spawn(process.execPath, ["-e", ""], { stdio: "ignore" })
+  assert(child.pid)
+  const deadPid = child.pid
+  await new Promise<void>((resolve, reject) => {
+    child.once("error", reject)
+    child.once("close", () => resolve())
+  })
+  await writeFile(join(lock, "owner.json"), JSON.stringify({ id, pid: deadPid, operation: "cleanup", version: 1 }))
+  await recoverMaintenance(root, id, false)
+  assert(await readFile(join(lock, "owner.json"), "utf8"))
+  await recoverMaintenance(root, id, true)
+  await assert.rejects(readFile(join(lock, "owner.json")), /ENOENT/)
+})

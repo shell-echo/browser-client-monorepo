@@ -21,6 +21,11 @@ import { createBroker, identify } from "../../packages/extension-sdk/src/broker.
 import { attachPageAgent, createPageAgent } from "../../packages/extension-sdk/src/agent.mts"
 import { createChromeEditorRuntime, createEditorPageHandlers } from "../../packages/extension-sdk/src/editor.mts"
 import {
+  createPagePrivacyPolicy,
+  type PageDocumentLike,
+  type PageElementLike,
+} from "../../packages/extension-sdk/src/page-policy.mts"
+import {
   BridgeError,
   boundedJson,
   decodeAction,
@@ -114,7 +119,12 @@ test("editor runtime accepts only registered editor methods and validates bridge
       additionalProperties: false,
     },
   } as const
-  const adapter = { descriptor, mainWorldMethods: [method], mainWorld: async () => ({}) }
+  const adapter = {
+    descriptor,
+    mainWorldMethods: [method],
+    identity: () => ({ id: descriptor.id, version: descriptor.version, instance: "instance" }),
+    mainWorld: async () => ({}),
+  }
   const operation = { method: "editor.state.read", reference, expiresAt: Date.now() + 1000, salt: "salt" } as const
   let calls = 0
   let result: unknown = { ready: true }
@@ -154,6 +164,7 @@ test("editor runtime accepts only registered editor methods and validates bridge
       {
         ...adapter,
         descriptor: { ...descriptor, capabilities: ["editor.state.read", "editor.content.replace"] },
+        isTarget: () => false,
         commit: () => assert.fail("The main-world executor must not commit an edit"),
       },
     ],
@@ -182,6 +193,28 @@ test("editor runtime accepts only registered editor methods and validates bridge
     mainWorldMethods: [method, { ...method, name: "editor.write.check" }],
   } as unknown as EditorAdapterRegistration
   assert.throws(() => createChromeEditorRuntime([withInternalMethod], scripting), /Invalid editor adapter registry/)
+  assert.throws(
+    () =>
+      createChromeEditorRuntime(
+        [{ descriptor, mainWorldMethods: [method], mainWorld: async () => ({}) } as unknown as EditorAdapterRegistration],
+        scripting,
+      ),
+    /Invalid editor adapter registry/,
+  )
+  assert.throws(
+    () =>
+      createChromeEditorRuntime(
+        [
+          {
+            ...adapter,
+            descriptor: { ...descriptor, capabilities: ["editor.state.read", "editor.content.replace"] },
+            commit: () => assert.fail("unreachable"),
+          } as unknown as EditorAdapterRegistration,
+        ],
+        scripting,
+      ),
+    /Invalid editor adapter registry/,
+  )
   assert.equal(validEditorJsonSchema({ type: "object", required: null }), false)
   assert.equal(validEditorJsonSchema({ type: "string", maxItems: 4 }), false)
 })
@@ -209,6 +242,7 @@ test("isolated editor commits match the entire instance token", () => {
         },
       ],
       identity: () => ({ id: descriptor.id, version: descriptor.version, instance }),
+      isTarget: () => false,
       mainWorld: () => ({}),
       commit: ({ reference }) => {
         commits++
@@ -602,6 +636,9 @@ test("editor calls require named grants and trusted confirmation for the exact i
   await delay(5)
   await assert.rejects(admin.request("editor.write.decide", { id: expired.id, allow: true }), { code: "EXPIRED" })
   assert.equal(commits, 0)
+  // After an aborted/unknown write, the SDK blocks further writes until state is reread.
+  await assert.rejects(site.request("editor.content.replace", write), { code: "EDITOR_RESULT_UNKNOWN" })
+  await site.request("editor.state.read", { reference: state.reference })
 
   const pending = site.request("editor.content.replace", write)
   const approval = await waiting()
@@ -1321,7 +1358,7 @@ test("content entry retains its reconnect hook across persisted pagehide and pag
       },
       getSelection: () => null,
     },
-    document: { title: "Cached page" },
+    document: { title: "Cached page", activeElement: null, querySelector: () => null, querySelectorAll: () => [] },
     location: { origin, pathname: "/" },
   })
   Reflect.deleteProperty(globalThis, "__browserClientPageAgent")
@@ -1331,10 +1368,15 @@ test("content entry retains its reconnect hook across persisted pagehide and pag
     join(sdk, "package.json"),
     JSON.stringify({
       type: "module",
-      exports: { "./agent": "./agent.mjs", "./protocol": "./protocol.mjs", "./editor": "./editor.mjs" },
+      exports: {
+        "./agent": "./agent.mjs",
+        "./protocol": "./protocol.mjs",
+        "./editor": "./editor.mjs",
+        "./page-policy": "./page-policy.mjs",
+      },
     }),
   )
-  for (const name of ["agent", "protocol", "editor"]) {
+  for (const name of ["agent", "protocol", "editor", "page-policy"]) {
     await writeFile(
       join(sdk, `${name}.mjs`),
       `export * from ${JSON.stringify(new URL(`../../packages/extension-sdk/src/${name}.mts`, import.meta.url).href)}\n`,
@@ -1488,4 +1530,314 @@ test("unsolicited agent replies are rate-limited while broker-initiated replies 
     flood.client.postMessage({ v: 1, kind: "agent.result", id: `unsolicited-${index}`, value: null })
   await delay(10)
   assert.equal(flood.stopped(), true)
+})
+
+test("revoking a grant cancels queued page actions before agent dispatch", async (t) => {
+  let agentCalls = 0
+  let releaseFirst!: () => void
+  const firstEntered = new Promise<void>((resolve) => {
+    releaseFirst = resolve
+  })
+  let resumeFirst!: () => void
+  const firstGate = new Promise<void>((resolve) => {
+    resumeFirst = resolve
+  })
+  const { broker, admin, client } = fixture(t)
+  const agentPort = pair()
+  broker.attach(agentPort.server, { ...web, id: extensionId }, false)
+  const stopAgent = attachPageAgent(agentPort.client, {
+    read: () => ({ title: "Demo", url: `${origin}/extension`, selection: "" }),
+    observe: () => ({
+      page: { title: "Demo", url: `${origin}/extension`, selection: "" },
+      viewport: { width: 800, height: 600, scrollX: 0, scrollY: 0, devicePixelRatio: 1 },
+      sensitiveFields: false,
+    }),
+    action: async (action) => {
+      agentCalls++
+      if (agentCalls === 1) {
+        releaseFirst()
+        await firstGate
+      }
+      return { accepted: true, action: action.action }
+    },
+  })
+  t.after(stopAgent)
+  const site = client()
+  const requested = await site.request("access.request", { capabilities: ["page.scroll"] })
+  await admin.request("access.decide", { id: requested.id, allow: true })
+  const first = site.request("page.scroll", { deltaX: 0, deltaY: 100 })
+  await firstEntered
+  const second = site.request("page.scroll", { deltaX: 0, deltaY: 200 })
+  await delay(5)
+  const grants = await admin.request("access.grants", {})
+  assert.equal(grants.grants.length, 1)
+  await admin.request("access.revoke", { id: grants.grants[0].id })
+  assert.equal(agentCalls, 1)
+  resumeFirst()
+  await assert.rejects(first, { code: "NOT_AUTHORIZED" })
+  await assert.rejects(second, { code: "NOT_AUTHORIZED" })
+  assert.equal(agentCalls, 1)
+})
+
+test("workspace subscription established before grant delivers snapshot once workspace.read is approved", async (t) => {
+  const { admin, client } = fixture(t)
+  const site = client()
+  const snapshots: unknown[] = []
+  const stop = site.subscribe("workspace", (value) => snapshots.push(value))
+  t.after(stop)
+  await delay(15)
+  assert.deepEqual(snapshots, [])
+  const requested = await site.request("access.request", { capabilities: ["workspace.read"] })
+  await admin.request("access.decide", { id: requested.id, allow: true })
+  for (let attempt = 0; snapshots.length < 1 && attempt < 30; attempt++) await delay(10)
+  assert.deepEqual(snapshots, [{ name: "Workspace" }])
+  await admin.request("workspace.set", { name: "Updated" })
+  for (let attempt = 0; snapshots.length < 2 && attempt < 30; attempt++) await delay(10)
+  assert.deepEqual(snapshots, [{ name: "Workspace" }, { name: "Updated" }])
+})
+
+test("UI access snapshots increment grantRevision when a grant is replaced with the same total count", async (t) => {
+  const { admin, client } = fixture(t)
+  const site = client()
+  const revisions: Array<{ pending: number; grants: number; grantRevision?: number }> = []
+  const stop = admin.subscribe("access", (value) => {
+    if (value && typeof value === "object" && !Array.isArray(value))
+      revisions.push(value as { pending: number; grants: number; grantRevision?: number })
+  })
+  t.after(stop)
+  const first = await site.request("access.request", { capabilities: ["workspace.read"] })
+  await admin.request("access.decide", { id: first.id, allow: true })
+  for (let attempt = 0; !revisions.some((entry) => entry.grants === 1) && attempt < 30; attempt++) await delay(10)
+  const firstGrantRev = revisions.findLast((entry) => entry.grants === 1)?.grantRevision
+  assert.equal(typeof firstGrantRev, "number")
+  const second = await site.request("access.request", { capabilities: ["workspace.read", "page.read"] })
+  await admin.request("access.decide", { id: second.id, allow: true })
+  for (
+    let attempt = 0;
+    !revisions.some((entry) => entry.grants === 1 && (entry.grantRevision ?? 0) > firstGrantRev!) && attempt < 30;
+    attempt++
+  )
+    await delay(10)
+  const secondGrantRev = revisions.findLast((entry) => entry.grants === 1)?.grantRevision
+  assert(typeof secondGrantRev === "number" && secondGrantRev > firstGrantRev!)
+})
+
+test("auto-reconnect resets consecutive failure attempts after each successful connection", async (t) => {
+  const { broker } = fixture(t)
+  const ports: Array<ReturnType<typeof pair>> = []
+  const sdk = createClient({
+    connect: () => {
+      const next = pair()
+      ports.push(next)
+      broker.attach(next.server, ui, false)
+      return next.client
+    },
+    reconnect: true,
+  })
+  t.after(() => sdk.close())
+  const originalSetTimeout = globalThis.setTimeout
+  globalThis.setTimeout = ((fn: (...args: unknown[]) => void, ms?: number, ...args: unknown[]) =>
+    originalSetTimeout(fn, Math.min(ms ?? 0, 5), ...args)) as typeof setTimeout
+  t.after(() => {
+    globalThis.setTimeout = originalSetTimeout
+  })
+  const stop = sdk.subscribe("workspace", () => {})
+  t.after(stop)
+  for (let cycle = 1; cycle <= 7; cycle++) {
+    for (let attempt = 0; (ports.length < cycle || sdk.getState() !== "connected") && attempt < 50; attempt++) await delay(5)
+    assert.equal(sdk.getState(), "connected")
+    assert.equal(ports.length, cycle)
+    ports[cycle - 1].server.disconnect()
+  }
+  for (let attempt = 0; (ports.length < 8 || sdk.getState() !== "connected") && attempt < 50; attempt++) await delay(5)
+  assert.equal(sdk.getState(), "connected")
+  assert.equal(ports.length, 8)
+})
+
+test("tool JSON schemas encode runtime constraints for scroll, confirm, patterns and safe integers", () => {
+  const tools = new Map(createMcpBrowserAgentTools().map((tool) => [tool.name, tool.inputSchema]))
+  assert.deepEqual(tools.get("browser_page_scroll")?.not, {
+    properties: { deltaX: { const: 0 }, deltaY: { const: 0 } },
+    required: ["deltaX", "deltaY"],
+  })
+  assert.equal(tools.get("browser_page_navigate")?.properties.confirm.const, true)
+  assert.equal(typeof tools.get("browser_page_navigate")?.properties.url.pattern, "string")
+  assert.equal(typeof tools.get("browser_page_keypress")?.properties.key.pattern, "string")
+  const replace = tools.get("browser_editor_content_replace")
+  assert.equal(replace?.properties.confirm.const, true)
+  assert.equal(replace?.properties.expectedRevision.pattern, "^[a-f0-9]{64}$")
+  assert.equal(replace?.properties.expectedSelectionFingerprint.pattern, "^[a-f0-9]{64}$")
+  const contentProps = (replace?.properties.content as { properties: Record<string, Record<string, unknown>> }).properties
+  assert.equal(contentProps.value.pattern, "^[^\\u0000]*$")
+  const refProps = (replace?.properties.reference as { properties: Record<string, Record<string, unknown>> }).properties
+  assert.equal(refProps.adapterVersion.maximum, Number.MAX_SAFE_INTEGER)
+  assert.equal(refProps.tabId.maximum, Number.MAX_SAFE_INTEGER)
+  assert.equal(refProps.origin.maxLength, 256)
+})
+
+test("page privacy policy unifies sensitive selection suppression, screenshot suppression and extensible high-impact classification", () => {
+  function fakeElement(
+    tagName: string,
+    opts: {
+      attrs?: Record<string, string>
+      textContent?: string
+      type?: string
+      name?: string
+      id?: string
+      autocomplete?: string
+      parents?: PageElementLike[]
+    } = {},
+  ): PageElementLike {
+    const attrs = opts.attrs ?? {}
+    const matches = (el: PageElementLike, selector: string) => {
+      if (selector === "form") return el.tagName.toLowerCase() === "form"
+      if (selector === "[data-browser-client-sensitive]") return el.hasAttribute("data-browser-client-sensitive")
+      if (selector.includes("input")) {
+        const tag = el.tagName.toLowerCase()
+        return (
+          tag === "input" ||
+          tag === "textarea" ||
+          tag === "select" ||
+          el.getAttribute("role") === "textbox" ||
+          el.getAttribute("contenteditable") === "true"
+        )
+      }
+      return false
+    }
+    const self: PageElementLike = {
+      tagName,
+      textContent: opts.textContent ?? "",
+      type: opts.type,
+      name: opts.name,
+      id: opts.id,
+      autocomplete: opts.autocomplete,
+      hasAttribute: (name) => Object.hasOwn(attrs, name),
+      getAttribute: (name) => (Object.hasOwn(attrs, name) ? attrs[name] : null),
+      closest(selector) {
+        for (const candidate of [self, ...(opts.parents ?? [])]) {
+          if (matches(candidate, selector)) return candidate
+        }
+        return null
+      },
+    }
+    return self
+  }
+
+  const policy = createPagePrivacyPolicy({
+    isSensitiveElement: (el) => el.getAttribute("data-custom-secret") === "yes",
+    extraHighImpactPattern: /发布|删除/,
+    isHighImpactElement: (el) => el.getAttribute("data-danger-action") === "true",
+  })
+
+  const passwordInput = fakeElement("input", { type: "password" })
+  const otpInput = fakeElement("input", { type: "text", autocomplete: "one-time-code" })
+  const sensitiveBox = fakeElement("div", { attrs: { "data-browser-client-sensitive": "" } })
+  const insideSensitiveBox = fakeElement("span", { parents: [sensitiveBox] })
+  const customSecret = fakeElement("div", { attrs: { "data-custom-secret": "yes" } })
+  const normalParagraph = fakeElement("p", { textContent: "Public summary" })
+
+  assert.equal(policy.isSensitiveElement(passwordInput), true)
+  assert.equal(policy.isSensitiveElement(otpInput), true)
+  assert.equal(policy.isSensitiveElement(insideSensitiveBox), true)
+  assert.equal(policy.isSensitiveElement(customSecret), true)
+  assert.equal(policy.isSensitiveElement(normalParagraph), false)
+
+  const docWith = (activeElement: PageElementLike | null, elements: PageElementLike[]): PageDocumentLike => ({
+    activeElement,
+    querySelector: (selector) =>
+      elements.find((el) => el.closest(selector) !== null || el.tagName.toLowerCase() === selector) ?? null,
+    querySelectorAll: () => elements,
+  })
+
+  assert.equal(policy.hasSensitiveContent(docWith(null, [normalParagraph])), false)
+  assert.equal(policy.hasSensitiveContent(docWith(null, [normalParagraph, otpInput])), true)
+  assert.equal(policy.hasSensitiveContent(docWith(null, [fakeElement("iframe")])), true)
+  assert.equal(policy.hasSensitiveContent(docWith(null, [sensitiveBox])), true)
+
+  // Selection inside sensitive activeElement or anchorNode is suppressed.
+  assert.equal(
+    policy.readSafeSelection(docWith(passwordInput, [passwordInput]), {
+      anchorNode: { nodeType: 3, parentElement: normalParagraph },
+      focusNode: { nodeType: 3, parentElement: normalParagraph },
+      toString: () => "secret-token",
+    }),
+    "",
+  )
+  assert.equal(
+    policy.readSafeSelection(docWith(null, [insideSensitiveBox]), {
+      anchorNode: { nodeType: 3, parentElement: insideSensitiveBox },
+      focusNode: { nodeType: 3, parentElement: insideSensitiveBox },
+      toString: () => "secret-in-box",
+    }),
+    "",
+  )
+  assert.equal(
+    policy.readSafeSelection(docWith(null, [normalParagraph]), {
+      anchorNode: { nodeType: 3, parentElement: normalParagraph },
+      focusNode: { nodeType: 3, parentElement: normalParagraph },
+      toString: () => "Public summary",
+    }),
+    "Public summary",
+  )
+
+  // High-impact controls cover native, marked, localized pattern, and custom hooks.
+  assert.equal(policy.requiresConfirmation(fakeElement("button", { textContent: "Publish" })), true)
+  assert.equal(policy.requiresConfirmation(fakeElement("button", { textContent: "确认发布" })), true)
+  assert.equal(policy.requiresConfirmation(fakeElement("div", { attrs: { "data-danger-action": "true" } })), true)
+  assert.equal(policy.requiresConfirmation(fakeElement("button", { textContent: "Expand details" })), false)
+})
+
+test("pending editor write approval includes both bounded preview and full text for trusted UI review", () => {
+  const longText = "a".repeat(320)
+  const decoded = decodeResult("editor.write.pending", {
+    writes: [
+      {
+        id: "approval-1",
+        reference: {
+          adapterId: "plain-text-fixture",
+          adapterVersion: 1,
+          tabId: 7,
+          documentId: "document-one",
+          origin,
+          instanceId: "instance-one",
+        },
+        action: "insert",
+        preview: longText.slice(0, editorLimits.previewChars),
+        fullText: longText,
+        length: longText.length,
+        start: 0,
+        end: 0,
+        expiresAt: Date.now() + 10_000,
+      },
+    ],
+  }) as { writes: Array<{ preview: string; fullText?: string; length: number }> }
+  assert.equal(decoded.writes[0].preview.length, editorLimits.previewChars)
+  assert.equal(decoded.writes[0].fullText, longText)
+  assert.equal(decoded.writes[0].length, 320)
+  assert.throws(
+    () =>
+      decodeResult("editor.write.pending", {
+        writes: [
+          {
+            id: "approval-2",
+            reference: {
+              adapterId: "plain-text-fixture",
+              adapterVersion: 1,
+              tabId: 7,
+              documentId: "document-one",
+              origin,
+              instanceId: "instance-one",
+            },
+            action: "insert",
+            preview: "mismatch",
+            fullText: longText,
+            length: longText.length,
+            start: 0,
+            end: 0,
+            expiresAt: Date.now() + 10_000,
+          },
+        ],
+      }),
+    { code: "PROTOCOL" },
+  )
 })

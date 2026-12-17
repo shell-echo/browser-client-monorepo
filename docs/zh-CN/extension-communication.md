@@ -15,7 +15,7 @@
 
 ## 工作区设置
 
-已安装扩展将 `workspaceName` 保存在 `chrome.storage.local`。弹出页、设置页和服务于侧边栏及网站 SDK 的后台共用[同一个读取函数](../../apps/extension/src/lib/settings.ts)，[独立扩展种子](../../templates/extension/src/lib/settings.ts)也遵循相同规则。读取最多返回前 80 个 UTF-16 代码单元，与 JavaScript 字符串长度规则一致。缺失、非字符串或仅含空白的值使用既有默认名称 `Browser Client`；其他已有空白保持原样。
+已安装扩展将 `workspaceName` 保存在 `chrome.storage.local`。弹出页、设置页和服务于侧边栏及网站 SDK 的后台共用[同一个读取函数](../../templates/extension/src/lib/settings.ts)（每个扩展实例均包含独立副本，默认三端组合中位于 `apps/extension/src/lib/settings.ts`）。读取最多返回前 80 个 UTF-16 代码单元，与 JavaScript 字符串长度规则一致。缺失、非字符串或仅含空白的值使用既有默认名称 `Browser Client`；其他已有空白保持原样。
 
 读取不会改写存储值或更换存储键。已有的超长名称仍完整保留在存储中，各端看到相同的截取结果。显式保存沿用原有校验：去掉首尾空白，长度须为 1–80 个 UTF-16 代码单元。普通网页预览使用独立的 `browser-client-workspace-name` localStorage 键，读取规则相同。回归测试覆盖已有数据及读取时的数据保留；浏览器验收核对弹出页、设置页、侧边栏、网站订阅与 SDK 返回值，并检查原始存储值未变。
 
@@ -34,16 +34,28 @@ import { chromeTransport, createClient } from "@browser-client/extension-sdk"
 
 // 网站传入已安装扩展的 ID；扩展界面省略此参数
 const sdk = createClient({ connect: chromeTransport(extensionId), reconnect: true })
-await sdk.request("access.request", {
-  capabilities: ["page.observe", "page.click", "page.scroll", "page.type", "page.keypress"],
+const requested = ["workspace.read", "page.observe", "page.click", "page.scroll", "page.type", "page.keypress"] as const
+const stopWorkspace = sdk.subscribe("workspace", (snapshot) => render(snapshot))
+const ready = new Promise<void>((resolve) => {
+  const stopAccess = sdk.subscribe("access", (snapshot) => {
+    const granted =
+      snapshot && typeof snapshot === "object" && !Array.isArray(snapshot) && Array.isArray(snapshot.capabilities)
+        ? snapshot.capabilities
+        : []
+    if (requested.every((cap) => granted.includes(cap))) {
+      stopAccess()
+      resolve()
+    }
+  })
 })
-// 用户在扩展中批准后
+const approval = await sdk.request("access.request", { capabilities: [...requested] })
+// 等待用户在扩展中批准后再观察或执行动作
+if (approval.status === "pending") await ready
 const observation = await sdk.request("page.observe", { includeScreenshot: true })
 await sdk.request("page.scroll", { deltaX: 0, deltaY: 480 })
 // 在选择下一次坐标前再次观察
-const stop = sdk.subscribe("workspace", (snapshot) => render(snapshot))
 // 组件卸载时释放
-stop()
+stopWorkspace()
 sdk.close()
 ```
 

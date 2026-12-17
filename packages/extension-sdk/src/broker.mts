@@ -159,6 +159,7 @@ export function createBroker(options: BrokerOptions) {
   if (!descriptors.every(validEditorDescriptor) || new Set(descriptors.map((item) => item.id)).size !== descriptors.length)
     throw new Error("Invalid editor adapter registry")
   let revision = 0
+  let grantRevision = 0
   let globalTokens = 120
   let globalAt = Date.now()
   let writes: Promise<unknown> = Promise.resolve()
@@ -220,24 +221,32 @@ export function createBroker(options: BrokerOptions) {
     if (!boundedJson(value)) fail("BUSY", "Stored authorization capacity exceeded")
     return options.saveGrants(value)
   }
-  function granted(session: Session, capability: Capability, editor?: AccessRequest["editor"]) {
-    return (
-      session.identity.kind === "ui" ||
-      (!invalidatedTabs.has(session.identity.tabId) &&
-        grants.some(
-          (grant) =>
-            grant.key === session.identity.key &&
-            grant.expiresAt > Date.now() &&
-            grant.capabilities.includes(capability) &&
-            (!editor || (grant.editor?.id === editor.id && grant.editor.version === editor.version)),
-        ))
+  function activeGrant(session: Session, capability: Capability, editor?: AccessRequest["editor"]): Grant | undefined {
+    if (session.identity.kind === "ui" || invalidatedTabs.has(session.identity.tabId)) return undefined
+    return grants.find(
+      (grant) =>
+        grant.key === session.identity.key &&
+        grant.expiresAt > Date.now() &&
+        grant.capabilities.includes(capability) &&
+        (!editor || (grant.editor?.id === editor.id && grant.editor.version === editor.version)),
     )
+  }
+  function granted(session: Session, capability: Capability, editor?: AccessRequest["editor"]) {
+    return session.identity.kind === "ui" || activeGrant(session, capability, editor) !== undefined
   }
   function requireUI(session: Session) {
     if (session.identity.kind !== "ui") fail("FORBIDDEN", "Open the extension to manage access")
   }
   function requireCapability(session: Session, capability: Capability) {
     if (!granted(session, capability)) fail("NOT_AUTHORIZED", "Approve this capability in the extension first")
+  }
+  function requireGrant(session: Session, capability: Capability, expected?: Grant): Grant | undefined {
+    if (!sessions.has(session)) fail("CANCELLED", "Request cancelled")
+    if (session.identity.kind === "ui") return undefined
+    const current = activeGrant(session, capability)
+    if (!current || (expected !== undefined && current !== expected))
+      fail("NOT_AUTHORIZED", "Approve this capability in the extension first")
+    return current
   }
   function send(session: Session, value: unknown) {
     if (!sessions.has(session)) return
@@ -265,6 +274,7 @@ export function createBroker(options: BrokerOptions) {
       return {
         pending: [...approvals.values()].filter((a) => a.request.expiresAt > Date.now()).length,
         grants: grants.filter((g) => g.expiresAt > Date.now()).length,
+        grantRevision,
       }
     return { capabilities: capabilities.filter((c) => granted(session, c)) }
   }
@@ -291,13 +301,14 @@ export function createBroker(options: BrokerOptions) {
       void (async () => {
         for (const item of dirty) {
           if (!session.topics.has(item) || !sessions.has(session)) continue
+          if (item === "workspace" && !granted(session, "workspace.read")) continue
           const currentRevision = revision
           try {
             const value = await snapshot(session, item)
             if (session.topics.has(item) && (item !== "workspace" || granted(session, "workspace.read")))
               send(session, { v: VERSION, kind: "event", topic: item, epoch, revision: currentRevision, value })
           } catch {
-            session.topics.delete(item)
+            if (item !== "workspace") session.topics.delete(item)
           }
         }
       })().finally(() => {
@@ -308,7 +319,11 @@ export function createBroker(options: BrokerOptions) {
   }
   function changed(name: Topic) {
     revision++
-    for (const session of sessions) if (session.topics.has(name)) queue(session, name)
+    for (const session of sessions) {
+      if (session.topics.has(name)) queue(session, name)
+      if (name === "access" && session.topics.has("workspace") && granted(session, "workspace.read"))
+        queue(session, "workspace")
+    }
   }
   function cleanupApprovals() {
     for (const [id, entry] of approvals)
@@ -455,7 +470,7 @@ export function createBroker(options: BrokerOptions) {
     }
   }
   async function pageAction(session: Session, capability: Capability, action: PageAction, signal: AbortSignal) {
-    requireCapability(session, capability)
+    const grant = requireGrant(session, capability)
     const selectedTab = session.identity.kind === "ui" ? await options.activeTab() : undefined
     const key = selectedTab !== undefined ? `tab:${selectedTab}` : agentKey(session.identity.tabId, session.identity.documentId)
     const previous = actionTails.get(key) ?? Promise.resolve()
@@ -468,14 +483,17 @@ export function createBroker(options: BrokerOptions) {
     try {
       await previous
       if (signal.aborted) fail("CANCELLED", "Request cancelled")
+      requireGrant(session, capability, grant)
       const { agent } = await pageTarget(session, selectedTab === undefined ? {} : { tabId: selectedTab }, signal)
+      if (signal.aborted) fail("CANCELLED", "Request cancelled")
+      requireGrant(session, capability, grant)
       const result = await requestAgent(
         agent,
         { v: VERSION, kind: "agent.action", id: crypto.randomUUID(), action },
         decodeActionResult,
         signal,
       )
-      requireCapability(session, capability)
+      requireGrant(session, capability, grant)
       return result
     } finally {
       release()
@@ -483,15 +501,17 @@ export function createBroker(options: BrokerOptions) {
     }
   }
   async function pageNavigate(session: Session, params: Record<string, unknown>, signal: AbortSignal) {
-    requireCapability(session, "page.navigate")
+    const grant = requireGrant(session, "page.navigate")
     if (params.confirm !== true) fail("CONFIRMATION_REQUIRED", "Navigation requires explicit confirmation")
     const target = new URL(String(params.url))
     if (session.identity.kind === "web" && target.origin !== session.identity.origin)
       fail("FORBIDDEN", "Web navigation is limited to the approved origin")
     if (!(await options.authorizeOrigin(target.origin))) fail("FORBIDDEN", "Navigation origin is not permitted")
+    requireGrant(session, "page.navigate", grant)
     if (!options.navigatePage) fail("UNSUPPORTED", "Navigation is unavailable in this extension build")
     const { tabId } = await pageTarget(session, {}, signal)
     if (signal.aborted || !sessions.has(session)) fail("CANCELLED", "Request cancelled")
+    requireGrant(session, "page.navigate", grant)
     await options.navigatePage(tabId, target.href)
     return { accepted: true as const, action: "navigate" as const, url: target.href }
   }
@@ -567,6 +587,7 @@ export function createBroker(options: BrokerOptions) {
       action: operation.action,
       length: operation.text.length,
       preview: operation.text.slice(0, editorLimits.previewChars),
+      fullText: operation.text,
       start: range.start,
       end: range.end,
       expiresAt: deadline,
@@ -952,6 +973,7 @@ export function createBroker(options: BrokerOptions) {
               fail("EXPIRED", "The requesting document or permission changed")
             }
             grants = candidate
+            grantRevision++
             for (const approval of editorApprovals.values())
               if (!grants.includes(approval.grant))
                 approval.finish(new BridgeError("NOT_AUTHORIZED", "Editor approval was replaced"))
@@ -980,6 +1002,7 @@ export function createBroker(options: BrokerOptions) {
         return serial(async () => {
           const revoked = grants.find((g) => g.id === params.id)
           grants = grants.filter((g) => g.id !== params.id)
+          if (revoked) grantRevision++
           for (const approval of editorApprovals.values())
             if (approval.session.identity.key === revoked?.key)
               approval.finish(new BridgeError("NOT_AUTHORIZED", "Editor access was revoked"))
@@ -1118,9 +1141,8 @@ export function createBroker(options: BrokerOptions) {
           session.topics.delete(message.topic)
           return
         }
-        if (message.topic === "workspace" && !granted(session, "workspace.read")) return
         session.topics.add(message.topic)
-        queue(session, message.topic)
+        if (message.topic !== "workspace" || granted(session, "workspace.read")) queue(session, message.topic)
         return
       }
       if (message.kind !== "request") return
@@ -1177,6 +1199,7 @@ export function createBroker(options: BrokerOptions) {
           const previousLength = grants.length
           grants = grants.filter((g) => !batch.has(g.tabId))
           if (previousLength !== grants.length) {
+            grantRevision++
             await persist()
             changed("access")
           }
@@ -1188,11 +1211,13 @@ export function createBroker(options: BrokerOptions) {
     },
     revokeAll() {
       revokedDuringLoad = true
+      if (grants.length) grantRevision++
       grants = []
       for (const approval of editorApprovals.values())
         approval.finish(new BridgeError("NOT_AUTHORIZED", "Editor access was revoked"))
       return serial(async () => {
         await ready
+        if (grants.length) grantRevision++
         grants = []
         await persist()
         changed("access")
