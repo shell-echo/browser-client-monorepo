@@ -1,12 +1,15 @@
+import { browserOriginMatchPattern } from "@browser-client/browser-agent"
 import { createBroker } from "@browser-client/extension-sdk/broker"
 import { BridgeError, PORT_NAME } from "@browser-client/extension-sdk/protocol"
-import { webOrigins } from "./bridge-policy"
+import { webMatches, webOrigins } from "./bridge-policy"
 import { readWorkspaceName, validateWorkspaceName } from "./lib/settings"
 import { createViewportCapture } from "./lib/viewport-capture"
 import { createChromeEditorRuntime } from "@browser-client/extension-sdk/editor"
 import { editorAdapters } from "./lib/editor-adapters.ts"
 
-const grantKey = `bridge:grants:v1:${chrome.extension.inIncognitoContext ? "private" : "regular"}`
+const profileScope = chrome.extension.inIncognitoContext ? "private" : "regular"
+const grantKey = `bridge:grants:v1:${profileScope}`
+const dynamicOriginsKey = `bridge:dynamic-origins:v1:${profileScope}`
 const captureViewport = createViewportCapture()
 const broker = createBroker({
   instance: chrome.runtime.id,
@@ -15,6 +18,44 @@ const broker = createBroker({
   loadGrants: async () => (await chrome.storage.session.get(grantKey))[grantKey],
   saveGrants: async (value) => {
     await chrome.storage.session.set({ [grantKey]: value })
+  },
+  loadDynamicOrigins: async () => (await chrome.storage.local.get(dynamicOriginsKey))[dynamicOriginsKey],
+  saveDynamicOrigins: async (origins) => {
+    await chrome.storage.local.set({ [dynamicOriginsKey]: origins })
+  },
+  revokeOriginPermission: async (origin) => {
+    const pattern = browserOriginMatchPattern(origin)
+    if (webMatches.includes(pattern)) return
+    const remaining = (await chrome.storage.local.get(dynamicOriginsKey))[dynamicOriginsKey]
+    if (
+      Array.isArray(remaining) &&
+      remaining.some((item) => typeof item === "string" && browserOriginMatchPattern(item) === pattern)
+    )
+      return
+    await chrome.permissions.remove({ origins: [pattern] })
+  },
+  listTabs: async () => {
+    const tabs = await chrome.tabs.query({})
+    return tabs
+      .filter((tab): tab is chrome.tabs.Tab & { id: number } => typeof tab.id === "number")
+      .map((tab) => ({
+        tabId: tab.id,
+        url: tab.pendingUrl || tab.url,
+        title: tab.title,
+        active: Boolean(tab.active),
+        windowId: typeof tab.windowId === "number" && tab.windowId >= 0 ? tab.windowId : undefined,
+      }))
+  },
+  focusTab: async (tabId) => {
+    const tab = await chrome.tabs.update(tabId, { active: true })
+    if (typeof tab?.windowId === "number" && tab.windowId >= 0) {
+      await chrome.windows.update(tab.windowId, { focused: true }).catch(() => undefined)
+    }
+  },
+  openTab: async (url, active) => {
+    const tab = await chrome.tabs.create({ url, active })
+    if (typeof tab.id !== "number") throw new BridgeError("ACTION_FAILED", "Unable to open tab")
+    return { tabId: tab.id }
   },
   workspace: readWorkspaceName,
   setWorkspace: async (value) => {

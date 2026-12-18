@@ -9,6 +9,7 @@ export default defineManifest({
   minimum_chrome_version: "116",
   permissions: ["storage", "activeTab", "scripting", "sidePanel"],
   host_permissions: webMatches,
+  optional_host_permissions: ["https://*/*", "http://127.0.0.1/*", "http://localhost/*"],
   incognito: "split",
   externally_connectable: { ids: [], matches: webMatches },
   content_scripts: [{ matches: webMatches, js: ["src/content.ts"], run_at: "document_idle", all_frames: false }],

@@ -1098,3 +1098,413 @@ test("cross-audit regressions: idempotent unsubscribe, cached snapshot replay, e
     /Invalid editor adapter registry/,
   )
 })
+
+test("Phase 1 high-level client, broker, and diagnostics handle snapshots, ref actions, ELEMENT_STALE, and cancellable page.wait", async (t) => {
+  const diagnostics: ClientDiagnosticEvent[] = []
+  let screenshotFails = false
+  const harness = createMemoryBridgeHarness({
+    timeoutMs: 3_000,
+    brokerOverrides: {
+      capturePage: async () => {
+        if (screenshotFails) throw new Error("transient capture failure")
+        return { dataUrl: "data:image/jpeg;base64,AAAA", mimeType: "image/jpeg", width: 800, height: 600 }
+      },
+    },
+  })
+  t.after(() => harness.close())
+
+  let observeCount = 0
+  let staleRef = false
+  let waitSignalAborted: boolean
+  let releasePendingWait: (() => void) | undefined
+  harness.attachAgent({
+    read: () => ({ title: "Phase 1", url: `${harness.origin}/`, selection: "" }),
+    observe(_signal, options) {
+      observeCount++
+      return {
+        page: { title: "Phase 1", url: `${harness.origin}/`, selection: "" },
+        viewport: { width: 800, height: 600, scrollX: 0, scrollY: 0, devicePixelRatio: 1 },
+        sensitiveFields: false,
+        ...(options?.includeSnapshot
+          ? {
+              snapshot: {
+                snapshotId: `snapshot_${observeCount}`,
+                truncated: false,
+                suppressedCount: 1,
+                elements: [
+                  {
+                    ref: "e1",
+                    role: "button",
+                    name: "Run",
+                    bounds: { x: 10, y: 10, width: 80, height: 30 },
+                  },
+                  {
+                    ref: "e2",
+                    role: "textbox",
+                    name: "Query",
+                    bounds: { x: 10, y: 50, width: 200, height: 30 },
+                  },
+                ].slice(0, options.maxElements ?? 120),
+              },
+            }
+          : {}),
+      }
+    },
+    action(action) {
+      if (action.action === "click" && "target" in action) {
+        if (staleRef) throw new BridgeError("ELEMENT_STALE", "Snapshot element is stale; observe again")
+        return { accepted: true, action: "click", ref: action.target.ref }
+      }
+      if (action.action === "type" && action.target) {
+        return { accepted: true, action: "type", ref: action.target.ref }
+      }
+      return { accepted: true, action: action.action }
+    },
+    async wait(condition, signal) {
+      if (condition.kind === "text" && condition.text === "Immediate") {
+        return { matched: true, elapsedMs: 12 }
+      }
+      return await new Promise((resolve, reject) => {
+        const timer = setTimeout(
+          () => reject(new BridgeError("TIMEOUT", "Wait condition timed out")),
+          condition.timeoutMs ?? 200,
+        )
+        const onAbort = () => {
+          waitSignalAborted = true
+          clearTimeout(timer)
+          reject(new BridgeError("CANCELLED", "Request cancelled"))
+        }
+        signal?.addEventListener("abort", onAbort, { once: true })
+        releasePendingWait = () => {
+          clearTimeout(timer)
+          signal?.removeEventListener("abort", onAbort)
+          resolve({ matched: true, elapsedMs: 50 })
+        }
+      })
+    },
+  })
+
+  const raw = createClient({
+    connect: () => {
+      const pair = createMemoryPortPair()
+      harness.broker.attach(pair.server, harness.webSender, true)
+      return pair.client
+    },
+    timeoutMs: 3_000,
+    onDiagnostic: (event) => {
+      diagnostics.push(event)
+    },
+  })
+  t.after(() => raw.close())
+  const agent = createBrowserAgentClient(raw)
+  await harness.approve(raw, ["page.observe", "page.click", "page.type", "page.wait"])
+
+  // 1. Snapshot observation + ref targeting on click and type.
+  const obs = await agent.page.observe({ includeScreenshot: true, includeSnapshot: true, maxElements: 2 })
+  assert.equal(obs.screenshot?.mimeType, "image/jpeg")
+  assert.equal(obs.snapshot?.elements.length, 2)
+  assert.equal(obs.snapshot?.suppressedCount, 1)
+  const snapshotId = obs.snapshot!.snapshotId
+
+  assert.deepEqual(await agent.page.click({ target: { snapshotId, ref: "e1" } }), {
+    accepted: true,
+    action: "click",
+    ref: "e1",
+  })
+  assert.deepEqual(await agent.page.type({ target: { snapshotId, ref: "e2" }, text: "hello", replace: true, confirm: true }), {
+    accepted: true,
+    action: "type",
+    ref: "e2",
+  })
+
+  // 2. Fallback snapshot still returned even when screenshot capture fails transiently.
+  screenshotFails = true
+  const fallbackObs = await agent.page.observe({ includeScreenshot: true, includeSnapshot: true, maxElements: 1 })
+  assert.equal(fallbackObs.screenshotSuppressedReason, "unavailable")
+  assert.equal(fallbackObs.snapshot?.elements.length, 1)
+  screenshotFails = false
+
+  // 3. ELEMENT_STALE is classified as conflict + requiresReread and preserved in diagnostics.
+  staleRef = true
+  let staleErr: unknown
+  try {
+    await agent.page.click({ target: { snapshotId, ref: "e1" } })
+  } catch (error) {
+    staleErr = error
+  }
+  assert(staleErr instanceof BridgeError && staleErr.code === "ELEMENT_STALE")
+  assert.deepEqual(classifyBridgeError(staleErr, { method: "page.click" }), {
+    category: "conflict",
+    code: "ELEMENT_STALE",
+    message: "Snapshot element is stale; observe again",
+    retryable: false,
+    requiresReread: true,
+    requiresApproval: false,
+  })
+  assert(diagnostics.some((event) => event.type === "request" && event.status === "error" && event.code === "ELEMENT_STALE"))
+
+  // 4. page.wait succeeds on match, times out cleanly, cancels via AbortSignal, and aborts on revocation.
+  assert.deepEqual(await agent.page.wait({ kind: "text", text: "Immediate", timeoutMs: 500 }), {
+    matched: true,
+    elapsedMs: 12,
+  })
+  await assert.rejects(agent.page.wait({ kind: "text", text: "Never", timeoutMs: 120 }), { code: "TIMEOUT" })
+
+  waitSignalAborted = false
+  const abortController = new AbortController()
+  const cancelledWait = agent.page.wait({ kind: "text", text: "AbortMe", timeoutMs: 2_000 }, { signal: abortController.signal })
+  await delay(25)
+  abortController.abort()
+  await assert.rejects(cancelledWait, { code: "CANCELLED" })
+  await delay(25)
+  assert.equal(waitSignalAborted, true)
+
+  // Revoking access while page.wait is in flight rejects immediately with NOT_AUTHORIZED.
+  const { grants } = await harness.admin.request("access.grants", {})
+  assert(grants.length >= 1)
+  waitSignalAborted = false
+  const revokedWait = agent.page.wait({ kind: "text", text: "WaitUntilRevoked", timeoutMs: 2_500 })
+  await delay(25)
+  await harness.admin.request("access.revoke", { id: grants[0].id })
+  await assert.rejects(revokedWait, { code: "NOT_AUTHORIZED" })
+  assert.equal(waitSignalAborted, true)
+  releasePendingWait?.()
+})
+
+test("Phase 2 controlled multi-tab primitives and dynamic site permissions enforce strict origin isolation and revocation", async (t) => {
+  const dynamicOrigin = "https://docs.example.test"
+  const privateOrigin = "https://bank.example.test"
+  const browserPermitted = new Set<string>(["http://127.0.0.1:3000"])
+  let storedDynamicOrigins: string[] = []
+  const revokedPatterns: string[] = []
+  const focusedTabs: number[] = []
+  let nextTabId = 50
+  const tabs: Array<{ tabId: number; url?: string; title?: string; active: boolean; windowId?: number }> = [
+    { tabId: 7, url: "http://127.0.0.1:3000/extension?secret=1", title: "Local  App", active: true, windowId: 1 },
+    { tabId: 8, url: `${dynamicOrigin}/guide?token=abc`, title: "Docs ".repeat(60), active: false, windowId: 1 },
+    { tabId: 9, url: `${privateOrigin}/account?pin=9999`, title: "Private Bank", active: false, windowId: 1 },
+    { tabId: 10, url: "chrome://settings", title: "Settings", active: false, windowId: 1 },
+  ]
+
+  const harness = createMemoryBridgeHarness({
+    brokerOverrides: {
+      authorizeOrigin: async (origin) => browserPermitted.has(origin),
+      loadDynamicOrigins: async () => [...storedDynamicOrigins],
+      saveDynamicOrigins: async (origins) => {
+        storedDynamicOrigins = [...origins]
+      },
+      revokeOriginPermission: async (origin) => {
+        revokedPatterns.push(origin)
+        browserPermitted.delete(origin)
+      },
+      listTabs: async () => tabs.map((tab) => ({ ...tab })),
+      focusTab: async (tabId) => {
+        focusedTabs.push(tabId)
+        for (const tab of tabs) tab.active = tab.tabId === tabId
+      },
+      openTab: async (url, active) => {
+        const tabId = ++nextTabId
+        if (active) for (const tab of tabs) tab.active = false
+        tabs.push({ tabId, url, title: "Opened", active, windowId: 1 })
+        return { tabId }
+      },
+    },
+  })
+  t.after(() => harness.close())
+
+  const ui = createBrowserAgentClient(harness.admin)
+  const web = createBrowserAgentClient(harness.client())
+  await harness.approve(web.raw, ["tabs.read", "tabs.control"])
+
+  // 1. Web cannot access trusted UI site permission controls.
+  await assert.rejects(web.sites.list(), { code: "FORBIDDEN" })
+  await assert.rejects(web.sites.allow(dynamicOrigin), { code: "FORBIDDEN" })
+  await assert.rejects(web.sites.revoke(dynamicOrigin), { code: "FORBIDDEN" })
+
+  // 2. Web tabs.list sees ONLY same-origin tabs with normalized origin and no path/query leakage.
+  const webTabs = await web.tabs.list()
+  assert.deepEqual(webTabs, {
+    tabs: [{ tabId: 7, origin: "http://127.0.0.1:3000", title: "Local App", active: true, windowId: 1 }],
+    truncated: false,
+  })
+  await assert.rejects(web.tabs.focus({ tabId: 8 }), { code: "FORBIDDEN" })
+  await assert.rejects(web.tabs.focus({ tabId: 9 }), { code: "FORBIDDEN" })
+  await assert.rejects(web.tabs.open({ url: `${dynamicOrigin}/new`, confirm: true }), { code: "FORBIDDEN" })
+  assert.deepEqual(focusedTabs, [])
+
+  // Web can open and focus a same-origin tab with confirm=true.
+  const webOpened = await web.tabs.open({ url: "http://127.0.0.1:3000/sub", active: false, confirm: true })
+  assert.equal(webOpened.accepted, true)
+  assert.equal(webOpened.origin, "http://127.0.0.1:3000")
+  assert.deepEqual(await web.tabs.focus({ tabId: webOpened.tabId }), {
+    accepted: true,
+    tabId: webOpened.tabId,
+    origin: "http://127.0.0.1:3000",
+  })
+
+  // 3. UI dynamic site authorization requires browser permission first.
+  await assert.rejects(ui.sites.allow(dynamicOrigin), { code: "FORBIDDEN" })
+  browserPermitted.add(dynamicOrigin)
+  assert.deepEqual(await ui.sites.allow(dynamicOrigin), { origin: dynamicOrigin, added: true })
+  assert.deepEqual(await ui.sites.allow(dynamicOrigin), { origin: dynamicOrigin, added: false })
+  assert.deepEqual(storedDynamicOrigins, [dynamicOrigin])
+  assert.deepEqual(await ui.sites.list(), {
+    staticOrigins: ["http://127.0.0.1:3000"],
+    dynamicOrigins: [dynamicOrigin],
+  })
+
+  // 4. UI tabs.list now sees static + dynamic origins, truncates long titles, and NEVER exposes unauthorized tabs.
+  const uiTabs = await ui.tabs.list()
+  assert.equal(
+    uiTabs.tabs.some((tab) => tab.origin === privateOrigin || tab.tabId === 10),
+    false,
+  )
+  const docTab = uiTabs.tabs.find((tab) => tab.tabId === 8)
+  assert(docTab)
+  assert.equal(docTab.origin, dynamicOrigin)
+  assert.equal(docTab.title.length, 160)
+  assert.deepEqual(await ui.tabs.focus({ tabId: 8 }), { accepted: true, tabId: 8, origin: dynamicOrigin })
+  await assert.rejects(ui.tabs.focus({ tabId: 9 }), { code: "FORBIDDEN" })
+  await assert.rejects(ui.tabs.open({ url: `${privateOrigin}/x`, confirm: true }), { code: "FORBIDDEN" })
+
+  // 5. Revoking a static origin fails; revoking a dynamic origin persists, removes browser permission, and blocks tab access.
+  await assert.rejects(ui.sites.revoke("http://127.0.0.1:3000"), { code: "FORBIDDEN" })
+  assert.deepEqual(await ui.sites.revoke(dynamicOrigin), { origin: dynamicOrigin, removed: true })
+  assert.deepEqual(storedDynamicOrigins, [])
+  assert.deepEqual(revokedPatterns, [dynamicOrigin])
+  await assert.rejects(ui.tabs.focus({ tabId: 8 }), { code: "FORBIDDEN" })
+
+  // 6. Error classification treats tab/site mutations as non-retryable on disconnect.
+  assert.equal(classifyBridgeError(new BridgeError("DISCONNECTED", "dropped"), { method: "tabs.open" }).retryable, false)
+  assert.equal(classifyBridgeError(new BridgeError("DISCONNECTED", "dropped"), { method: "sites.allow" }).retryable, false)
+})
+
+test("Phase 3 native host sessions, Pause/Resume takeover, Revoke all, and redacted activity controls", async (t) => {
+  const diagnostics: ClientDiagnosticEvent[] = []
+  let activeTabId = 7
+  const harness = createMemoryBridgeHarness({
+    timeoutMs: 2_000,
+    brokerOverrides: {
+      activeTab: async () => activeTabId,
+      nativeCapabilities: ["page.read", "page.wait", "tabs.read"],
+      listTabs: async () => [
+        { tabId: 7, url: "http://127.0.0.1:3000/page", title: "Allowed", active: true },
+        { tabId: 9, url: "https://private.example.test/secret", title: "Private", active: false },
+      ],
+    },
+  })
+  t.after(() => harness.close())
+
+  harness.attachAgent({
+    read: () => ({ title: "Allowed", url: "http://127.0.0.1:3000/page", selection: "" }),
+    async wait(_condition, signal) {
+      return await new Promise((_resolve, reject) => {
+        const timer = setTimeout(() => reject(new BridgeError("TIMEOUT", "Wait timed out")), 2_000)
+        signal?.addEventListener(
+          "abort",
+          () => {
+            clearTimeout(timer)
+            reject(new BridgeError("CANCELLED", "Cancelled"))
+          },
+          { once: true },
+        )
+      })
+    },
+  })
+
+  // Attach an unauthorized-origin agent on tab 9 to prove native host cannot inspect it.
+  harness.attachAgent(
+    { read: () => ({ title: "Private", url: "https://private.example.test/secret", selection: "" }) },
+    {
+      url: "https://private.example.test/secret",
+      origin: "https://private.example.test",
+      documentId: "document-one",
+      documentLifecycle: "active",
+      frameId: 0,
+      tab: { id: 9, incognito: false },
+    },
+  )
+
+  const ui = createBrowserAgentClient(harness.admin)
+  const webRaw = createClient({
+    connect: () => {
+      const pair = createMemoryPortPair()
+      harness.broker.attach(pair.server, harness.webSender, true)
+      return pair.client
+    },
+    timeoutMs: 2_000,
+    onDiagnostic: (event) => {
+      diagnostics.push(event)
+    },
+  })
+  t.after(() => webRaw.close())
+  const web = createBrowserAgentClient(webRaw)
+  await harness.approve(webRaw, ["page.read", "page.wait"])
+
+  const nativePair = createMemoryPortPair()
+  harness.broker.attachNative(nativePair.server, "com.example.codex_host")
+  const nativeClient = createBrowserAgentClient(createClient({ connect: () => nativePair.client, timeoutMs: 2_000 }))
+  t.after(() => nativeClient.close())
+
+  // 1. Native host negotiates context="native", cannot call UI control methods, and respects site boundaries.
+  assert.equal((await nativeClient.raw.request("bridge.info", {})).context, "native")
+  await assert.rejects(nativeClient.sites.list(), { code: "FORBIDDEN" })
+  await assert.rejects(nativeClient.control.state(), { code: "FORBIDDEN" })
+  await assert.rejects(nativeClient.control.pause(true), { code: "FORBIDDEN" })
+  await assert.rejects(nativeClient.workspace.set("Hijack"), { code: "FORBIDDEN" })
+  assert.equal((await nativeClient.page.read()).title, "Allowed")
+
+  activeTabId = 9
+  await assert.rejects(nativeClient.page.read(), { code: "FORBIDDEN" })
+  activeTabId = 7
+
+  // Default broker without nativeCapabilities fails closed for native hosts.
+  const closedHarness = createMemoryBridgeHarness()
+  t.after(() => closedHarness.close())
+  const closedNativePair = createMemoryPortPair()
+  closedHarness.broker.attachNative(closedNativePair.server, "com.example.unconfigured")
+  const closedNative = createClient({ connect: () => closedNativePair.client, timeoutMs: 1_000 })
+  t.after(() => closedNative.close())
+  await assert.rejects(closedNative.request("workspace.get", {}), { code: "NOT_AUTHORIZED" })
+
+  // 2. UI Pause immediately aborts in-flight page.wait with PAUSED and blocks web + native calls.
+  const inflightWait = web.page.wait({ kind: "text", text: "Later", timeoutMs: 2_000 })
+  await delay(25)
+  assert.deepEqual(await ui.control.pause(true), { paused: true })
+  await assert.rejects(inflightWait, { code: "PAUSED" })
+  await assert.rejects(web.page.read(), { code: "PAUSED" })
+  await assert.rejects(nativeClient.page.read(), { code: "PAUSED" })
+
+  assert.deepEqual(classifyBridgeError(new BridgeError("PAUSED", "Paused")), {
+    category: "authorization",
+    code: "PAUSED",
+    message: "Paused",
+    retryable: false,
+    requiresReread: false,
+    requiresApproval: true,
+  })
+  assert(diagnostics.some((event) => event.type === "request" && event.status === "error" && event.code === "PAUSED"))
+
+  // control.state reports counts and redacted lastActivity without any URLs or payloads.
+  const state = await ui.control.state()
+  assert.equal(state.paused, true)
+  assert.equal(state.activeSessions.web, 1)
+  assert.equal(state.activeSessions.native, 1)
+  assert.equal(state.activeGrants, 1)
+  assert.equal(state.lastActivity?.outcome, "error")
+  assert.equal(state.lastActivity?.code, "PAUSED")
+
+  // 3. Resume restores access; Revoke all drops all grants and disconnects web + native while keeping UI connected.
+  assert.deepEqual(await ui.control.pause(false), { paused: false })
+  assert.equal((await web.page.read()).title, "Allowed")
+  assert.equal((await nativeClient.page.read()).title, "Allowed")
+
+  const revoked = await ui.control.revokeAll()
+  assert.equal(revoked.revokedGrants, 1)
+  assert.equal(revoked.disconnectedSessions, 2)
+  const afterRevoke = await ui.control.state()
+  assert.equal(afterRevoke.activeGrants, 0)
+  assert.equal(afterRevoke.activeSessions.web, 0)
+  assert.equal(afterRevoke.activeSessions.native, 0)
+  assert(afterRevoke.activeSessions.ui >= 1)
+})

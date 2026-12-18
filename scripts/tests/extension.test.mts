@@ -33,6 +33,8 @@ test("the independent seed manifest and its policy load with Node ESM for produc
   assert.equal(manifest.background.type, "module")
   assert.deepEqual(manifest.externally_connectable.matches, ["http://127.0.0.1/*", "http://localhost/*"])
   assert.deepEqual(manifest.host_permissions, manifest.externally_connectable.matches)
+  assert.deepEqual(manifest.optional_host_permissions, ["https://*/*", "http://127.0.0.1/*", "http://localhost/*"])
+  assert.equal(manifest.permissions.includes("tabs"), false)
 })
 
 test("CRX root-relative assets work; remote and escaping paths fail", () => {

@@ -45,6 +45,7 @@ export function ExtensionConnection() {
   const [y, setY] = useState("420")
   const [scrollY, setScrollY] = useState("480")
   const [text, setText] = useState("Agent input from the real browser bridge")
+  const [waitText, setWaitText] = useState("The real Chrome click reached this button")
   const [fixtureMessage, setFixtureMessage] = useState("Waiting for a real browser action")
   const [actionLog, setActionLog] = useState<{ id: number; text: string }[]>([])
   const [error, setError] = useState("")
@@ -122,7 +123,7 @@ export function ExtensionConnection() {
         stopWorkspace?.()
       }
       await sdk.request("access.request", {
-        capabilities: ["workspace.read", "page.read", "page.observe", "page.click", "page.scroll", "page.type"],
+        capabilities: ["workspace.read", "page.read", "page.observe", "page.click", "page.scroll", "page.type", "page.wait"],
       })
     } catch (reason) {
       if (generation.current === requestGeneration) setError(reason instanceof Error ? reason.message : "Unable to connect")
@@ -166,10 +167,11 @@ export function ExtensionConnection() {
         setPage((value as PageObservation).page)
       }
       const frame = name === "browser_page_observe" ? (value as PageObservation) : null
+      const snapshotSummary = frame?.snapshot ? ` · ${frame.snapshot.elements.length} snapshot elements` : ""
       const detail = frame
         ? frame.screenshot
-          ? "viewport screenshot received"
-          : `metadata received; screenshot ${frame.screenshotSuppressedReason ?? "unavailable"}`
+          ? `viewport screenshot received${snapshotSummary}`
+          : `metadata received; screenshot ${frame.screenshotSuppressedReason ?? "unavailable"}${snapshotSummary}`
         : `${JSON.stringify(input)} · accepted; observe again to verify`
       setLastTool(`${name} → ${detail}`)
       const entry = { id: ++logSequence.current, text: `${new Date().toLocaleTimeString()}  ${name}` }
@@ -288,7 +290,7 @@ export function ExtensionConnection() {
                   </div>
                 )}
               </div>
-              <dl className="grid min-h-12 gap-2 text-xs text-muted-foreground sm:grid-cols-2">
+              <dl className="grid min-h-12 gap-2 text-xs text-muted-foreground sm:grid-cols-3">
                 <div>
                   <dt className="font-medium text-foreground">Viewport</dt>
                   <dd>
@@ -305,11 +307,48 @@ export function ExtensionConnection() {
                       : (observation?.screenshotSuppressedReason ?? "Awaiting observation")}
                   </dd>
                 </div>
+                <div>
+                  <dt className="font-medium text-foreground">Interactive snapshot</dt>
+                  <dd>
+                    {observation?.snapshot
+                      ? `${observation.snapshot.elements.length} refs${observation.snapshot.suppressedCount ? ` · ${observation.snapshot.suppressedCount} sensitive omitted` : ""}`
+                      : "Awaiting observation"}
+                  </dd>
+                </div>
               </dl>
+              {observation?.snapshot && observation.snapshot.elements.length > 0 && (
+                <div className="space-y-2 rounded-lg border bg-background p-3">
+                  <p className="text-xs font-medium text-foreground">
+                    Snapshot element refs (click any ref to run <code>browser_page_click</code> by target)
+                  </p>
+                  <div className="flex flex-wrap gap-1.5">
+                    {observation.snapshot.elements.slice(0, 12).map((element) => (
+                      <Button
+                        key={element.ref}
+                        type="button"
+                        size="sm"
+                        variant="outline"
+                        className="h-auto py-1 text-xs"
+                        disabled={busy || !access.includes("page.click") || Boolean(element.disabled)}
+                        onClick={() =>
+                          void runTool("browser_page_click", {
+                            target: { snapshotId: observation.snapshot!.snapshotId, ref: element.ref },
+                            ...(element.requiresConfirmation ? { confirm: true } : {}),
+                          })
+                        }
+                      >
+                        <span className="font-mono">{element.ref}</span>
+                        <span className="text-muted-foreground">· {element.role}</span>
+                        {element.name ? <span className="max-w-36 truncate">· {element.name}</span> : null}
+                      </Button>
+                    ))}
+                  </div>
+                </div>
+              )}
               <div className="flex flex-wrap gap-2">
                 <Button
                   disabled={busy || !access.includes("page.observe")}
-                  onClick={() => void runTool("browser_page_observe", { includeScreenshot: true })}
+                  onClick={() => void runTool("browser_page_observe", { includeScreenshot: true, includeSnapshot: true })}
                 >
                   Observe real viewport
                 </Button>
@@ -365,7 +404,7 @@ export function ExtensionConnection() {
               className="w-full"
               variant="outline"
               disabled={busy || !access.includes("page.observe")}
-              onClick={() => void runTool("browser_page_observe", { includeScreenshot: true })}
+              onClick={() => void runTool("browser_page_observe", { includeScreenshot: true, includeSnapshot: true })}
             >
               Observe after action
             </Button>
@@ -419,6 +458,25 @@ export function ExtensionConnection() {
               }}
             >
               Type into focused page field
+            </Button>
+            <div>
+              <Label htmlFor="agent-wait-text">Wait for visible text</Label>
+              <Input id="agent-wait-text" value={waitText} onChange={(event) => setWaitText(event.target.value)} />
+            </div>
+            <Button
+              className="w-full"
+              variant="outline"
+              disabled={busy || !access.includes("page.wait") || !waitText.trim()}
+              onClick={() =>
+                void runTool("browser_page_wait", {
+                  kind: "text",
+                  text: waitText,
+                  present: true,
+                  timeoutMs: 3000,
+                })
+              }
+            >
+              Wait for visible text
             </Button>
           </CardContent>
         </Card>

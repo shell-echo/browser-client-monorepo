@@ -1,5 +1,22 @@
-import { editorCapabilities, editorLimits, validEditorDescriptor } from "@browser-client/browser-agent"
-import type { EditorReference, EditorWriteApproval, EditorWriteInput } from "@browser-client/browser-agent"
+import {
+  browserSnapshotLimits,
+  browserTabsLimits,
+  editorCapabilities,
+  editorLimits,
+  isBrowserDynamicOrigin,
+  isBrowserNativeHostName,
+  isBrowserTabId,
+  validEditorDescriptor,
+} from "@browser-client/browser-agent"
+import type {
+  BrowserElementTarget,
+  BrowserSessionActivity,
+  BrowserTabSummary,
+  BrowserWaitCondition,
+  EditorReference,
+  EditorWriteApproval,
+  EditorWriteInput,
+} from "@browser-client/browser-agent"
 import {
   boundedJson,
   BridgeError,
@@ -15,6 +32,8 @@ import {
   decodeIncoming,
   decodeObservation,
   decodePage,
+  decodeWaitCondition,
+  decodeWaitResult,
   fail,
   identifier,
   PORT_NAME,
@@ -47,7 +66,7 @@ export interface Sender {
   tab?: { id?: number; incognito?: boolean }
 }
 export interface Identity {
-  kind: "ui" | "web" | "agent"
+  kind: "ui" | "web" | "agent" | "native"
   key: string
   origin: string
   tabId: number
@@ -133,6 +152,14 @@ export interface BrokerOptions {
     context: { signal: AbortSignal; assertAuthorized(): void },
   ): Promise<{ dataUrl: string; mimeType: "image/jpeg" | "image/png"; width?: number; height?: number }>
   navigatePage?(tabId: number, url: string): Promise<void>
+  loadDynamicOrigins?(): Promise<unknown>
+  saveDynamicOrigins?(origins: string[]): Promise<void>
+  revokeOriginPermission?(origin: string): Promise<void>
+  listTabs?(): Promise<Array<{ tabId: number; url?: string; title?: string; active: boolean; windowId?: number }>>
+  focusTab?(tabId: number): Promise<void>
+  openTab?(url: string, active: boolean): Promise<{ tabId: number }>
+  /** Explicitly permitted capabilities for external Native Messaging hosts (defaults to empty — fail-closed). */
+  nativeCapabilities?: readonly Capability[]
 }
 export function createBroker(options: BrokerOptions) {
   const epoch = crypto.randomUUID()
@@ -143,6 +170,13 @@ export function createBroker(options: BrokerOptions) {
   const actionTails = new Map<string, Promise<void>>()
   const buckets = new Map<string, { tokens: number; at: number }>()
   let grants: Grant[] = []
+  const dynamicOrigins = new Set<string>()
+  const isOriginAllowed = (origin: string) => options.policy.origins.includes(origin) || dynamicOrigins.has(origin)
+  const nativeCapabilities = new Set<Capability>(
+    (options.nativeCapabilities ?? []).filter((cap): cap is Capability => capabilities.includes(cap)),
+  )
+  let paused = false
+  let lastActivity: BrowserSessionActivity | undefined
   const editorApprovals = new Map<
     string,
     {
@@ -170,10 +204,29 @@ export function createBroker(options: BrokerOptions) {
   let uiGlobalAt = Date.now()
   let writes: Promise<unknown> = Promise.resolve()
   const invalidatedTabs = new Set<number>()
+  const activeWaits = new Set<{ session: Session; grant?: Grant; abort: (code?: "NOT_AUTHORIZED" | "PAUSED") => void }>()
   let invalidation: Promise<void> | undefined
   let closed = false
   let revokedDuringLoad = false
-  const ready = options.loadGrants().then((value) => {
+  const ready = (async () => {
+    const rawDynamic = options.loadDynamicOrigins ? await options.loadDynamicOrigins() : undefined
+    if (!revokedDuringLoad && Array.isArray(rawDynamic)) {
+      let pruned = false
+      for (const item of rawDynamic) {
+        if (dynamicOrigins.size >= browserTabsLimits.maxDynamicOrigins) {
+          pruned = true
+          break
+        }
+        if (isBrowserDynamicOrigin(item) && !options.policy.origins.includes(item) && !dynamicOrigins.has(item)) {
+          if (await options.authorizeOrigin(item)) dynamicOrigins.add(item)
+          else pruned = true
+        } else {
+          pruned = true
+        }
+      }
+      if (pruned && options.saveDynamicOrigins) await options.saveDynamicOrigins([...dynamicOrigins])
+    }
+    const value = await options.loadGrants()
     if (
       !revokedDuringLoad &&
       boundedJson(value) &&
@@ -189,7 +242,7 @@ export function createBroker(options: BrokerOptions) {
           typeof g.key === "string" &&
           g.key.length < 512 &&
           typeof g.origin === "string" &&
-          options.policy.origins.includes(g.origin) &&
+          isOriginAllowed(g.origin) &&
           Number.isSafeInteger(g.tabId) &&
           Number(g.tabId) >= 0 &&
           typeof g.documentId === "string" &&
@@ -214,7 +267,7 @@ export function createBroker(options: BrokerOptions) {
           g.key === `web:${g.origin}:${g.tabId}:${g.documentId}`,
       )
     }
-  })
+  })()
   // Keep a rejected initialization observable to each request without an unhandled rejection.
   void ready.catch(() => undefined)
   function serial<T>(action: () => Promise<T>): Promise<T> {
@@ -228,7 +281,8 @@ export function createBroker(options: BrokerOptions) {
     return options.saveGrants(value)
   }
   function activeGrant(session: Session, capability: Capability, editor?: AccessRequest["editor"]): Grant | undefined {
-    if (session.identity.kind === "ui" || invalidatedTabs.has(session.identity.tabId)) return undefined
+    if (session.identity.kind === "ui" || session.identity.kind === "native" || invalidatedTabs.has(session.identity.tabId))
+      return undefined
     return grants.find(
       (grant) =>
         grant.key === session.identity.key &&
@@ -238,17 +292,28 @@ export function createBroker(options: BrokerOptions) {
     )
   }
   function granted(session: Session, capability: Capability, editor?: AccessRequest["editor"]) {
-    return session.identity.kind === "ui" || activeGrant(session, capability, editor) !== undefined
+    if (session.identity.kind === "ui") return true
+    if (session.identity.kind === "native") return !paused && nativeCapabilities.has(capability)
+    return activeGrant(session, capability, editor) !== undefined
   }
   function requireUI(session: Session) {
     if (session.identity.kind !== "ui") fail("FORBIDDEN", "Open the extension to manage access")
   }
+  function requireNotPaused(session: Session) {
+    if (paused && session.identity.kind !== "ui") fail("PAUSED", "Browser Agent automation is paused in the extension")
+  }
   function requireCapability(session: Session, capability: Capability) {
+    requireNotPaused(session)
     if (!granted(session, capability)) fail("NOT_AUTHORIZED", "Approve this capability in the extension first")
   }
   function requireGrant(session: Session, capability: Capability, expected?: Grant): Grant | undefined {
     if (!sessions.has(session)) fail("CANCELLED", "Request cancelled")
+    requireNotPaused(session)
     if (session.identity.kind === "ui") return undefined
+    if (session.identity.kind === "native") {
+      if (!nativeCapabilities.has(capability)) fail("NOT_AUTHORIZED", "Capability is not enabled for native hosts")
+      return undefined
+    }
     const current = activeGrant(session, capability)
     if (!current || (expected !== undefined && current !== expected))
       fail("NOT_AUTHORIZED", "Approve this capability in the extension first")
@@ -342,7 +407,7 @@ export function createBroker(options: BrokerOptions) {
   async function pageTarget(session: Session, params: Record<string, unknown>, signal: AbortSignal) {
     let tabId = session.identity.tabId
     let documentId = session.identity.documentId
-    if (session.identity.kind === "ui") {
+    if (session.identity.kind === "ui" || session.identity.kind === "native") {
       tabId = await options.activeTab()
       if (params.tabId !== undefined && params.tabId !== tabId)
         fail("FORBIDDEN", "Only the selected active tab may be controlled")
@@ -363,16 +428,24 @@ export function createBroker(options: BrokerOptions) {
     if (signal.aborted || !sessions.has(session)) fail("CANCELLED", "Request cancelled")
     if (session.identity.kind === "web" && agent.identity.origin !== session.identity.origin)
       fail("FORBIDDEN", "Page origin changed")
+    if (session.identity.kind === "native") {
+      if (!isOriginAllowed(agent.identity.origin) || !(await options.authorizeOrigin(agent.identity.origin)))
+        fail("FORBIDDEN", "Active tab origin is outside the authorized site list")
+      if (signal.aborted || !sessions.has(session)) fail("CANCELLED", "Request cancelled")
+    }
     return { tabId, documentId, agent }
   }
   async function requestAgent<T>(
     agent: Session,
     message:
-      | { v: 1; kind: "agent.read" | "agent.observe" | "agent.editor.identity"; id: string }
+      | { v: 1; kind: "agent.read" | "agent.editor.identity"; id: string }
+      | { v: 1; kind: "agent.observe"; id: string; includeSnapshot?: boolean; maxElements?: number }
       | { v: 1; kind: "agent.action"; id: string; action: PageAction }
+      | { v: 1; kind: "agent.wait"; id: string; condition: BrowserWaitCondition }
       | { v: 1; kind: "agent.editor.commit"; id: string; operation: EditorCommitOperation },
     decode: (value: unknown) => T,
     signal: AbortSignal,
+    timeoutMs = 4_000,
   ): Promise<T> {
     if (signal.aborted) fail("CANCELLED", "Request cancelled")
     const id = message.id
@@ -388,7 +461,10 @@ export function createBroker(options: BrokerOptions) {
         send(agent, { v: VERSION, kind: "agent.cancel", id })
         finish(undefined, new BridgeError("CANCELLED", "Request cancelled"))
       }
-      const timer = setTimeout(() => finish(undefined, new BridgeError("TIMEOUT", "Page agent did not respond")), 4_000)
+      const timer = setTimeout(() => {
+        send(agent, { v: VERSION, kind: "agent.cancel", id })
+        finish(undefined, new BridgeError("TIMEOUT", "Page agent did not respond"))
+      }, timeoutMs)
       agentCalls.set(id, { session: agent, resolve: (value) => finish(value), reject: (reason) => finish(undefined, reason) })
       signal.addEventListener("abort", cancel, { once: true })
       send(agent, message)
@@ -406,6 +482,13 @@ export function createBroker(options: BrokerOptions) {
   async function pageObserve(session: Session, params: Record<string, unknown>, signal: AbortSignal) {
     requireCapability(session, "page.observe")
     const { tabId, agent } = await pageTarget(session, params, signal)
+    const snapshotOpts =
+      params.includeSnapshot === true
+        ? {
+            includeSnapshot: true as const,
+            ...(params.maxElements !== undefined ? { maxElements: Number(params.maxElements) } : {}),
+          }
+        : {}
     const assertAuthorized = () => {
       if (signal.aborted) fail("CANCELLED", "Observation cancelled")
       if (!sessions.has(session)) fail("DISCONNECTED", "The requesting document disconnected")
@@ -413,17 +496,42 @@ export function createBroker(options: BrokerOptions) {
       if (agents.get(agentKey(tabId, agent.identity.documentId)) !== agent)
         fail("FORBIDDEN", "The approved page navigated during observation")
     }
+    const wantScreenshot = params.includeScreenshot !== false
     const observation = await requestAgent(
       agent,
-      { v: VERSION, kind: "agent.observe", id: crypto.randomUUID() },
+      { v: VERSION, kind: "agent.observe", id: crypto.randomUUID(), ...(wantScreenshot ? {} : snapshotOpts) },
       decodeObservation,
       signal,
     )
     if (new URL(observation.page.url).origin !== agent.identity.origin) fail("FORBIDDEN", "Page identity changed")
     assertAuthorized()
-    if (params.includeScreenshot === false) return observation
-    if (observation.sensitiveFields) return { ...observation, screenshotSuppressedReason: "sensitive-fields" as const }
-    if (!options.capturePage) return { ...observation, screenshotSuppressedReason: "unavailable" as const }
+    if (!wantScreenshot) return observation
+    if (observation.sensitiveFields) {
+      const sensitiveObs =
+        params.includeSnapshot === true
+          ? await requestAgent(
+              agent,
+              { v: VERSION, kind: "agent.observe", id: crypto.randomUUID(), ...snapshotOpts },
+              decodeObservation,
+              signal,
+            )
+          : observation
+      assertAuthorized()
+      return { ...sensitiveObs, screenshotSuppressedReason: "sensitive-fields" as const }
+    }
+    if (!options.capturePage) {
+      const fallbackObs =
+        params.includeSnapshot === true
+          ? await requestAgent(
+              agent,
+              { v: VERSION, kind: "agent.observe", id: crypto.randomUUID(), ...snapshotOpts },
+              decodeObservation,
+              signal,
+            )
+          : observation
+      assertAuthorized()
+      return { ...fallbackObs, screenshotSuppressedReason: "unavailable" as const }
+    }
     const beforeCapture = await requestAgent(
       agent,
       { v: VERSION, kind: "agent.observe", id: crypto.randomUUID() },
@@ -431,7 +539,19 @@ export function createBroker(options: BrokerOptions) {
       signal,
     )
     assertAuthorized()
-    if (beforeCapture.sensitiveFields) return { ...beforeCapture, screenshotSuppressedReason: "sensitive-fields" as const }
+    if (beforeCapture.sensitiveFields) {
+      const sensitiveObs =
+        params.includeSnapshot === true
+          ? await requestAgent(
+              agent,
+              { v: VERSION, kind: "agent.observe", id: crypto.randomUUID(), ...snapshotOpts },
+              decodeObservation,
+              signal,
+            )
+          : beforeCapture
+      assertAuthorized()
+      return { ...sensitiveObs, screenshotSuppressedReason: "sensitive-fields" as const }
+    }
     if (agents.get(agentKey(tabId, agent.identity.documentId)) !== agent)
       fail("FORBIDDEN", "The approved page navigated during observation")
     let latestObservation = beforeCapture
@@ -444,7 +564,7 @@ export function createBroker(options: BrokerOptions) {
         throw new BridgeError("PAYLOAD_TOO_LARGE", "Viewport image exceeds bridge limits")
       const afterCapture = await requestAgent(
         agent,
-        { v: VERSION, kind: "agent.observe", id: crypto.randomUUID() },
+        { v: VERSION, kind: "agent.observe", id: crypto.randomUUID(), ...snapshotOpts },
         decodeObservation,
         signal,
       )
@@ -476,10 +596,31 @@ export function createBroker(options: BrokerOptions) {
       return observed
     } catch (reason) {
       assertAuthorized()
-      if (reason instanceof BridgeError && reason.code === "PAYLOAD_TOO_LARGE")
-        return { ...latestObservation, screenshotSuppressedReason: "too-large" as const }
+      if (reason instanceof BridgeError && reason.code === "PAYLOAD_TOO_LARGE") {
+        const snapshotFallback =
+          params.includeSnapshot === true && latestObservation.snapshot === undefined
+            ? await requestAgent(
+                agent,
+                { v: VERSION, kind: "agent.observe", id: crypto.randomUUID(), ...snapshotOpts },
+                decodeObservation,
+                signal,
+              )
+            : latestObservation
+        assertAuthorized()
+        return { ...snapshotFallback, screenshotSuppressedReason: "too-large" as const }
+      }
       if (reason instanceof BridgeError) throw reason
-      return { ...observation, screenshotSuppressedReason: "unavailable" as const }
+      const unavailableFallback =
+        params.includeSnapshot === true && latestObservation.snapshot === undefined
+          ? await requestAgent(
+              agent,
+              { v: VERSION, kind: "agent.observe", id: crypto.randomUUID(), ...snapshotOpts },
+              decodeObservation,
+              signal,
+            )
+          : latestObservation
+      assertAuthorized()
+      return { ...unavailableFallback, screenshotSuppressedReason: "unavailable" as const }
     }
   }
   async function pageAction(
@@ -490,7 +631,8 @@ export function createBroker(options: BrokerOptions) {
     expectedGrant?: Grant,
   ) {
     const grant = requireGrant(session, capability, expectedGrant)
-    const selectedTab = session.identity.kind === "ui" ? await options.activeTab() : undefined
+    const selectedTab =
+      session.identity.kind === "ui" || session.identity.kind === "native" ? await options.activeTab() : undefined
     const key = selectedTab !== undefined ? `tab:${selectedTab}` : agentKey(session.identity.tabId, session.identity.documentId)
     const previous = actionTails.get(key) ?? Promise.resolve()
     let release!: () => void
@@ -519,12 +661,54 @@ export function createBroker(options: BrokerOptions) {
       if (actionTails.get(key) === tail) actionTails.delete(key)
     }
   }
+  async function pageWait(session: Session, params: Record<string, unknown>, signal: AbortSignal) {
+    const grant = requireGrant(session, "page.wait")
+    const condition = decodeWaitCondition(params)
+    const { tabId, agent } = await pageTarget(session, {}, signal)
+    requireGrant(session, "page.wait", grant)
+    const waitBudget = Math.min(7_500, (condition.timeoutMs ?? browserSnapshotLimits.defaultWaitMs) + 1_500)
+    const waitController = new AbortController()
+    let abortReason: "NOT_AUTHORIZED" | "PAUSED" | undefined
+    const onParentAbort = () => waitController.abort()
+    signal.addEventListener("abort", onParentAbort, { once: true })
+    const entry = {
+      session,
+      grant,
+      abort: (code: "NOT_AUTHORIZED" | "PAUSED" = "NOT_AUTHORIZED") => {
+        abortReason ??= code
+        waitController.abort()
+      },
+    }
+    activeWaits.add(entry)
+    try {
+      const result = await requestAgent(
+        agent,
+        { v: VERSION, kind: "agent.wait", id: crypto.randomUUID(), condition },
+        decodeWaitResult,
+        waitController.signal,
+        waitBudget,
+      )
+      if (agents.get(agentKey(tabId, agent.identity.documentId)) !== agent)
+        fail("PAGE_CHANGED", "The approved page navigated during wait")
+      requireGrant(session, "page.wait", grant)
+      return result
+    } catch (reason) {
+      if (abortReason === "PAUSED") fail("PAUSED", "Browser Agent automation was paused in the extension")
+      if (abortReason === "NOT_AUTHORIZED") fail("NOT_AUTHORIZED", "Access was revoked during wait")
+      throw reason
+    } finally {
+      activeWaits.delete(entry)
+      signal.removeEventListener("abort", onParentAbort)
+    }
+  }
   async function pageNavigate(session: Session, params: Record<string, unknown>, signal: AbortSignal, expectedGrant?: Grant) {
     const grant = requireGrant(session, "page.navigate", expectedGrant)
     if (params.confirm !== true) fail("CONFIRMATION_REQUIRED", "Navigation requires explicit confirmation")
     const target = new URL(String(params.url))
     if (session.identity.kind === "web" && target.origin !== session.identity.origin)
       fail("FORBIDDEN", "Web navigation is limited to the approved origin")
+    if ((session.identity.kind === "ui" || session.identity.kind === "native") && !isOriginAllowed(target.origin))
+      fail("FORBIDDEN", "Navigation origin is not in the authorized site list")
     if (!(await options.authorizeOrigin(target.origin))) fail("FORBIDDEN", "Navigation origin is not permitted")
     requireGrant(session, "page.navigate", grant)
     if (!options.navigatePage) fail("UNSUPPORTED", "Navigation is unavailable in this extension build")
@@ -533,6 +717,91 @@ export function createBroker(options: BrokerOptions) {
     requireGrant(session, "page.navigate", grant)
     await options.navigatePage(tabId, target.href)
     return { accepted: true as const, action: "navigate" as const, url: target.href }
+  }
+  function parseHttpOrigin(rawUrl: string | undefined): string | undefined {
+    if (!rawUrl) return undefined
+    try {
+      const parsed = new URL(rawUrl)
+      return parsed.protocol === "http:" || parsed.protocol === "https:" ? parsed.origin : undefined
+    } catch {
+      return undefined
+    }
+  }
+  async function tabsList(session: Session, signal: AbortSignal) {
+    const grant = requireGrant(session, "tabs.read")
+    if (!options.listTabs) fail("UNSUPPORTED", "Tab discovery is unavailable in this extension build")
+    const rawTabs = await options.listTabs()
+    if (signal.aborted || !sessions.has(session)) fail("CANCELLED", "Request cancelled")
+    requireGrant(session, "tabs.read", grant)
+    const authCache = new Map<string, boolean>()
+    const isPermitted = async (origin: string) => {
+      if (session.identity.kind === "web") return origin === session.identity.origin
+      if (!isOriginAllowed(origin)) return false
+      const cached = authCache.get(origin)
+      if (cached !== undefined) return cached
+      const allowed = await options.authorizeOrigin(origin)
+      authCache.set(origin, allowed)
+      return allowed
+    }
+    const tabs: BrowserTabSummary[] = []
+    let truncated = false
+    for (const entry of rawTabs) {
+      if (!isBrowserTabId(entry.tabId)) continue
+      const origin = parseHttpOrigin(entry.url)
+      if (!origin || !(await isPermitted(origin))) continue
+      if (tabs.length >= browserTabsLimits.maxListedTabs) {
+        truncated = true
+        break
+      }
+      tabs.push({
+        tabId: entry.tabId,
+        origin,
+        title: (entry.title ?? "").replace(/\s+/g, " ").trim().slice(0, browserTabsLimits.maxTitleLength),
+        active: Boolean(entry.active),
+        ...(isBrowserTabId(entry.windowId) ? { windowId: entry.windowId } : {}),
+      })
+    }
+    if (signal.aborted || !sessions.has(session)) fail("CANCELLED", "Request cancelled")
+    requireGrant(session, "tabs.read", grant)
+    return { tabs, truncated }
+  }
+  async function tabsFocus(session: Session, params: Record<string, unknown>, signal: AbortSignal) {
+    const grant = requireGrant(session, "tabs.control")
+    if (!options.listTabs || !options.focusTab) fail("UNSUPPORTED", "Tab focus is unavailable in this extension build")
+    const tabId = Number(params.tabId)
+    const rawTabs = await options.listTabs()
+    if (signal.aborted || !sessions.has(session)) fail("CANCELLED", "Request cancelled")
+    requireGrant(session, "tabs.control", grant)
+    const match = rawTabs.find((entry) => entry.tabId === tabId)
+    const origin = parseHttpOrigin(match?.url)
+    if (!origin) fail("FORBIDDEN", "Tab is outside the authorized origin policy")
+    if (session.identity.kind === "web" && origin !== session.identity.origin)
+      fail("FORBIDDEN", "Web sessions can only focus tabs on their approved origin")
+    if (
+      (session.identity.kind === "ui" || session.identity.kind === "native") &&
+      (!isOriginAllowed(origin) || !(await options.authorizeOrigin(origin)))
+    )
+      fail("FORBIDDEN", "Tab is outside the authorized origin policy")
+    if (signal.aborted || !sessions.has(session)) fail("CANCELLED", "Request cancelled")
+    requireGrant(session, "tabs.control", grant)
+    await options.focusTab(tabId)
+    return { accepted: true as const, tabId, origin }
+  }
+  async function tabsOpen(session: Session, params: Record<string, unknown>, signal: AbortSignal) {
+    const grant = requireGrant(session, "tabs.control")
+    if (params.confirm !== true) fail("CONFIRMATION_REQUIRED", "Opening a tab requires explicit confirmation")
+    if (!options.openTab) fail("UNSUPPORTED", "Opening tabs is unavailable in this extension build")
+    const target = new URL(String(params.url))
+    if (session.identity.kind === "web" && target.origin !== session.identity.origin)
+      fail("FORBIDDEN", "Web sessions can only open tabs on their approved origin")
+    if ((session.identity.kind === "ui" || session.identity.kind === "native") && !isOriginAllowed(target.origin))
+      fail("FORBIDDEN", "Target origin is not in the authorized site list")
+    if (!(await options.authorizeOrigin(target.origin))) fail("FORBIDDEN", "Target origin is not permitted")
+    if (signal.aborted || !sessions.has(session)) fail("CANCELLED", "Request cancelled")
+    requireGrant(session, "tabs.control", grant)
+    const opened = await options.openTab(target.href, params.active !== false)
+    if (!isBrowserTabId(opened?.tabId)) fail("PROTOCOL", "Opened tab did not return a valid tab ID")
+    return { accepted: true as const, tabId: opened.tabId, origin: target.origin }
   }
   async function editorTarget(session: Session, signal: AbortSignal) {
     if (session.identity.kind !== "web" || !options.editor)
@@ -853,6 +1122,7 @@ export function createBroker(options: BrokerOptions) {
     await ready
     if (!sessions.has(session) || signal.aborted) fail("CANCELLED", "Request cancelled")
     const { method, params } = request
+    if (method !== "bridge.info" && session.identity.kind !== "ui") requireNotPaused(session)
     const actionGrant =
       method === "page.click" ||
       method === "page.scroll" ||
@@ -915,12 +1185,18 @@ export function createBroker(options: BrokerOptions) {
         return pageAction(
           session,
           "page.click",
-          {
-            action: "click",
-            x: Number(params.x),
-            y: Number(params.y),
-            ...(params.confirm === undefined ? {} : { confirm: params.confirm as boolean }),
-          },
+          params.target !== undefined
+            ? {
+                action: "click",
+                target: params.target as BrowserElementTarget,
+                ...(params.confirm === undefined ? {} : { confirm: params.confirm as boolean }),
+              }
+            : {
+                action: "click",
+                x: Number(params.x),
+                y: Number(params.y),
+                ...(params.confirm === undefined ? {} : { confirm: params.confirm as boolean }),
+              },
           signal,
           actionGrant,
         )
@@ -940,6 +1216,8 @@ export function createBroker(options: BrokerOptions) {
             action: "type",
             text: String(params.text),
             ...(params.replace === undefined ? {} : { replace: params.replace as boolean }),
+            ...(params.target === undefined ? {} : { target: params.target as BrowserElementTarget }),
+            ...(params.confirm === undefined ? {} : { confirm: params.confirm as boolean }),
           },
           signal,
           actionGrant,
@@ -958,6 +1236,110 @@ export function createBroker(options: BrokerOptions) {
         )
       case "page.navigate":
         return pageNavigate(session, params, signal, actionGrant)
+      case "page.wait":
+        return pageWait(session, params, signal)
+      case "tabs.list":
+        return tabsList(session, signal)
+      case "tabs.focus":
+        return tabsFocus(session, params, signal)
+      case "tabs.open":
+        return tabsOpen(session, params, signal)
+      case "sites.list":
+        requireUI(session)
+        return { staticOrigins: [...options.policy.origins], dynamicOrigins: [...dynamicOrigins] }
+      case "sites.allow":
+        requireUI(session)
+        return serial(async () => {
+          if (signal.aborted) fail("CANCELLED", "Request cancelled")
+          const origin = String(params.origin)
+          if (!isBrowserDynamicOrigin(origin)) fail("INVALID_INPUT", "Invalid site origin")
+          if (!(await options.authorizeOrigin(origin)))
+            fail("FORBIDDEN", "Grant browser host permission for this site before enabling it")
+          if (signal.aborted) fail("CANCELLED", "Request cancelled")
+          if (options.policy.origins.includes(origin) || dynamicOrigins.has(origin)) return { origin, added: false }
+          if (dynamicOrigins.size >= browserTabsLimits.maxDynamicOrigins)
+            fail("BUSY", "Revoke an existing dynamic site origin first")
+          const next = [...dynamicOrigins, origin]
+          await options.saveDynamicOrigins?.(next)
+          dynamicOrigins.add(origin)
+          return { origin, added: true }
+        })
+      case "sites.revoke":
+        requireUI(session)
+        return serial(async () => {
+          if (signal.aborted) fail("CANCELLED", "Request cancelled")
+          const origin = String(params.origin)
+          if (options.policy.origins.includes(origin))
+            fail("FORBIDDEN", "Static origins configured in bridge-policy.ts cannot be revoked dynamically")
+          const removed = dynamicOrigins.delete(origin)
+          if (removed) await options.saveDynamicOrigins?.([...dynamicOrigins])
+          const affectedKeys = new Set(grants.filter((g) => g.origin === origin).map((g) => g.key))
+          if (affectedKeys.size > 0) {
+            grants = grants.filter((g) => g.origin !== origin)
+            grantRevision++
+            for (const approval of editorApprovals.values())
+              if (affectedKeys.has(approval.session.identity.key))
+                approval.finish(new BridgeError("NOT_AUTHORIZED", "Site permission was revoked"))
+            for (const wait of activeWaits) if (affectedKeys.has(wait.session.identity.key)) wait.abort()
+            await persist()
+            changed("access")
+          }
+          if (removed && options.revokeOriginPermission) await options.revokeOriginPermission(origin)
+          return { origin, removed }
+        })
+      case "control.state": {
+        requireUI(session)
+        let web = 0
+        let native = 0
+        let ui = 0
+        let pendingRequests = 0
+        for (const item of sessions) {
+          if (item.identity.kind === "web") web++
+          else if (item.identity.kind === "native") native++
+          else if (item.identity.kind === "ui") ui++
+          pendingRequests += item.pending.size
+        }
+        return {
+          paused,
+          activeSessions: { web, native, ui },
+          activeGrants: grants.filter((g) => g.expiresAt > Date.now()).length,
+          pendingRequests,
+          ...(lastActivity ? { lastActivity } : {}),
+        }
+      }
+      case "control.pause": {
+        requireUI(session)
+        const nextPaused = params.paused === true
+        paused = nextPaused
+        if (paused) {
+          for (const wait of activeWaits) wait.abort("PAUSED")
+          for (const approval of editorApprovals.values())
+            approval.finish(new BridgeError("PAUSED", "Browser Agent automation was paused in the extension"))
+        }
+        changed("access")
+        return { paused }
+      }
+      case "control.revokeAll":
+        requireUI(session)
+        return serial(async () => {
+          const revokedGrants = grants.length
+          let disconnectedSessions = 0
+          revokeEpoch++
+          if (grants.length) grantRevision++
+          grants = []
+          for (const approval of editorApprovals.values())
+            approval.finish(new BridgeError("NOT_AUTHORIZED", "All access was revoked in the extension"))
+          for (const wait of activeWaits) wait.abort()
+          for (const item of [...sessions]) {
+            if (item.identity.kind === "web" || item.identity.kind === "native") {
+              disconnectedSessions++
+              item.dispose()
+            }
+          }
+          await persist()
+          changed("access")
+          return { revokedGrants, disconnectedSessions }
+        })
       case "access.request": {
         if (session.identity.kind !== "web") fail("FORBIDDEN", "Only a Web document requests access")
         const requested = params.capabilities as Capability[]
@@ -1044,6 +1426,7 @@ export function createBroker(options: BrokerOptions) {
             for (const approval of editorApprovals.values())
               if (!grants.includes(approval.grant))
                 approval.finish(new BridgeError("NOT_AUTHORIZED", "Editor approval was replaced"))
+            for (const wait of activeWaits) if (wait.grant && !grants.includes(wait.grant)) wait.abort()
           }
           approvals.delete(String(params.id))
           changed("access")
@@ -1073,6 +1456,9 @@ export function createBroker(options: BrokerOptions) {
           for (const approval of editorApprovals.values())
             if (approval.session.identity.key === revoked?.key)
               approval.finish(new BridgeError("NOT_AUTHORIZED", "Editor access was revoked"))
+          if (revoked) {
+            for (const wait of activeWaits) if (wait.session.identity.key === revoked.key) wait.abort()
+          }
           await persist()
           changed("access")
           return { accepted: true }
@@ -1114,6 +1500,22 @@ export function createBroker(options: BrokerOptions) {
       port.disconnect()
       return
     }
+    attachSession(port, identity)
+  }
+  function attachNative(port: Port, hostId: string) {
+    if (closed || !isBrowserNativeHostName(hostId)) {
+      port.disconnect()
+      return
+    }
+    attachSession(port, {
+      kind: "native",
+      key: `native:${hostId}`,
+      origin: `native://${hostId}`,
+      tabId: -1,
+      documentId: "",
+    })
+  }
+  function attachSession(port: Port, identity: Identity) {
     if (identity.kind === "ui") {
       const uiCount = [...sessions].filter((s) => s.identity.kind === "ui").length
       if (uiCount >= 16) {
@@ -1254,12 +1656,40 @@ export function createBroker(options: BrokerOptions) {
       const controller = new AbortController()
       session.pending.set(message.id, controller)
       const timer = setTimeout(() => controller.abort(), message.deadline - now)
+      const trackActivity = ![
+        "bridge.info",
+        "control.state",
+        "sites.list",
+        "access.pending",
+        "access.grants",
+        "editor.write.pending",
+      ].includes(message.method)
       void handle(session, message, controller.signal)
         .then((result) => {
           if (controller.signal.aborted) fail("CANCELLED", "Request deadline elapsed or caller cancelled")
+          if (trackActivity) {
+            lastActivity = {
+              method: message.method,
+              context: identity.kind as "ui" | "web" | "native",
+              outcome: "ok",
+              at: Date.now(),
+            }
+          }
           send(session, { v: VERSION, kind: "result", id: message.id, value: result })
         })
-        .catch((reason: unknown) => error(session, message.id, reason))
+        .catch((reason: unknown) => {
+          if (trackActivity) {
+            const rawCode = reason instanceof BridgeError ? reason.code : "INTERNAL"
+            lastActivity = {
+              method: message.method,
+              context: identity.kind as "ui" | "web" | "native",
+              outcome: "error",
+              code: /^[A-Z0-9_]{1,48}$/.test(rawCode) ? rawCode : "UNKNOWN",
+              at: Date.now(),
+            }
+          }
+          error(session, message.id, reason)
+        })
         .finally(() => {
           clearTimeout(timer)
           session.pending.delete(message.id)
@@ -1276,6 +1706,7 @@ export function createBroker(options: BrokerOptions) {
   }
   return {
     attach,
+    attachNative,
     workspaceChanged: () => changed("workspace"),
     invalidateTab(tabId: number) {
       for (const session of [...sessions]) if (session.identity.tabId === tabId) session.dispose()
@@ -1306,10 +1737,21 @@ export function createBroker(options: BrokerOptions) {
       grants = []
       for (const approval of editorApprovals.values())
         approval.finish(new BridgeError("NOT_AUTHORIZED", "Editor access was revoked"))
+      for (const wait of activeWaits) wait.abort()
       return serial(async () => {
         await ready
         if (grants.length) grantRevision++
         grants = []
+        if (dynamicOrigins.size > 0) {
+          let changedOrigins = false
+          for (const origin of [...dynamicOrigins]) {
+            if (!(await options.authorizeOrigin(origin))) {
+              dynamicOrigins.delete(origin)
+              changedOrigins = true
+            }
+          }
+          if (changedOrigins) await options.saveDynamicOrigins?.([...dynamicOrigins])
+        }
         await persist()
         changed("access")
       })

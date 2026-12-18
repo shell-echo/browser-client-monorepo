@@ -18,20 +18,24 @@ The capability package is intentionally small. It does not import React, Chrome 
 
 - `workspace.read`: read the extension's bounded workspace value;
 - `page.read`: read title, URL and the current selection from the approved top-level document;
-- `page.observe`: read viewport geometry, scroll position and a bounded compressed screenshot when no sensitive fields are detected;
-- `page.click`: click a viewport coordinate after document and origin checks;
+- `page.observe`: read viewport geometry, scroll position, an optional bounded interactive element snapshot (`includeSnapshot`, `maxElements` up to 120) with short `ref` handles (`e1`, `e2`, …) and `snapshotId`, and a bounded compressed screenshot when no sensitive fields are detected;
+- `page.click`: click either a viewport coordinate (`{ x, y }`) or a snapshot element target (`{ target: { snapshotId, ref } }`) after document, origin, liveness (`ELEMENT_STALE`), and sensitivity checks;
 - `page.scroll`: scroll by a bounded delta;
-- `page.type`: type into the focused non-sensitive text control;
+- `page.type`: type into the focused non-sensitive text control or a targeted snapshot element (`target: { snapshotId, ref }`);
 - `page.keypress`: dispatch a bounded key to the focused control;
 - `page.navigate`: navigate an allowed tab only with explicit confirmation;
+- `page.wait`: bounded declarative wait (`100..5000ms`) for visible non-sensitive text (`kind: "text"`) or a snapshot element ref state (`kind: "ref"`, `detached | enabled | disabled`), aborted immediately on cancellation, navigation, or revocation;
+- `tabs.read`: list bounded summaries (`tabId`, `origin`, truncated title, `active`) exclusively for tabs within the caller's authorized origin policy (Web callers see only their approved origin; extension UI sees static + explicitly granted dynamic origins without requiring Chrome's static `"tabs"` permission);
+- `tabs.control`: focus an authorized tab (`tabs.focus`) or open a new tab (`tabs.open`, requiring `confirm: true`) within the caller's authorized origin policy; newly opened tabs never inherit existing grants;
 - `editor.state.read`: discover a registered editor and its short-lived document reference;
 - `editor.selection.read`: read the bounded selected text and selection fingerprint;
 - `editor.content.read`: read bounded content under a separate authorization;
 - `editor.content.insert` and `editor.content.replace`: propose confirmed writes guarded by a revision and selection fingerprint;
 - `chrome-port`: the default control transport;
+- `native-messaging`: optional external host transport (Chrome Native Messaging 4-byte LE framed JSON via `nativeMessagingTransport`, `createNativeHostPort`, and `broker.attachNative`; requires downstream `"nativeMessaging"` permission and explicit `nativeCapabilities`, defaulting to empty / fail-closed);
 - `document-scoped`: grants are bound to exact origin, tab and document identity.
 
-The catalog is deliberately conservative. The template does not advertise arbitrary script execution, debugger access, cookies, network proxying, downloads or durable write jobs. `@browser-client/extension-sdk/page-policy` applies one shared privacy and high-impact policy across selection reading (`page.read`), viewport observation (`page.observe`), and page actions (`page.click`, `page.type`, `page.keypress`). Screenshots are viewport-only, compressed and never persisted by the SDK; recognized sensitive controls (password/payment/OTP/secret metadata, `[data-browser-client-sensitive]`, or extension-configured hooks) suppress selection reads, block control actions, and suppress screenshots alongside any top-frame `iframe` because the top-frame agent cannot inspect another origin. This protection covers recognized or extension-configured controls rather than arbitrary undocumented custom DOM widgets. Screenshot dimensions are encoded image pixels; the Chrome adapter limits the long edge to 1280 pixels. `pixelRatio` is encoded width divided by CSS viewport width; `viewport.devicePixelRatio` remains the display DPR. Convert image coordinates using `x * viewport.width / screenshot.width` and `y * viewport.height / screenshot.height`; actions use CSS viewport pixels. High-impact page actions (`page.click`, `page.keypress`, `page.navigate`) require **caller-supplied** `confirm: true` (a request-level safety check, extensible via `createPagePrivacyPolicy` hooks for custom or localized labels), whereas controlled editor writes require **separate in-extension user approval** in the packaged extension UI. Web navigation stays on the approved origin. A future capability must be added to the catalog and implemented in the template runtime only after its permission, identity binding, limits, audit and browser coverage are defined.
+The catalog is deliberately conservative. The template does not advertise arbitrary script execution, debugger access, cookies, network proxying, downloads or durable write jobs. `@browser-client/extension-sdk/page-policy` applies one shared privacy and high-impact policy across selection reading (`page.read`), viewport observation and interactive snapshots (`page.observe`), declarative waits (`page.wait`), and page actions (`page.click`, `page.type`, `page.keypress`). Interactive snapshots resolve short `ref` handles strictly through an isolated `WeakRef<Element>` map in the content script (cleared on `pagehide` and invalidated on every new snapshot), omit sensitive elements (reporting only `suppressedCount`), never leak non-button input values, and re-verify visibility, sensitivity, and confirmation rules live before executing an action. Screenshots are viewport-only, compressed and never persisted by the SDK; recognized sensitive controls (password/payment/OTP/secret metadata, `[data-browser-client-sensitive]`, or extension-configured hooks) suppress selection reads, omit interactive snapshot entries, fail closed for `page.wait` text matching, block control actions, and suppress screenshots alongside any top-frame `iframe` because the top-frame agent cannot inspect another origin. This protection covers recognized or extension-configured controls rather than arbitrary undocumented custom DOM widgets. Screenshot dimensions are encoded image pixels; the Chrome adapter limits the long edge to 1280 pixels. `pixelRatio` is encoded width divided by CSS viewport width; `viewport.devicePixelRatio` remains the display DPR. Convert image coordinates using `x * viewport.width / screenshot.width` and `y * viewport.height / screenshot.height`; actions use CSS viewport pixels. High-impact page actions (`page.click`, `page.type`, `page.keypress`, `page.navigate`) require **caller-supplied** `confirm: true` (a request-level safety check, extensible via `createPagePrivacyPolicy` hooks for custom or localized labels), whereas controlled editor writes require **separate in-extension user approval** in the packaged extension UI. Web navigation stays on the approved origin. A future capability must be added to the catalog and implemented in the template runtime only after its permission, identity binding, limits, audit and browser coverage are defined.
 
 ## Agent integration boundary
 
@@ -54,12 +58,13 @@ The template's `/extension` page is a reference UI for requesting access. A prod
 The capability package includes dependency-free schemas for three common Agent integrations:
 
 - `createMcpBrowserAgentTools()` returns MCP-style `name`, `description`, and `inputSchema` entries;
+- `createMcpBrowserAgentServer(request, options?)` provides a dependency-free MCP JSON-RPC 2.0 handler (`initialize`, `ping`, `tools/list`, `tools/call`) so external hosts (stdio / Native Messaging / IDE clients) can bridge local MCP clients into the extension broker without installing third-party MCP or LLM SDKs in the extension;
 - `createOpenAiBrowserAgentTools()` returns OpenAI-compatible function tool definitions;
 - `createLangChainBrowserAgentTools(request)` returns tool objects with a JSON schema and `invoke` method that can be wrapped by a LangChain `StructuredTool` without adding LangChain to the extension runtime.
 
 All three adapters use the same catalog. `invokeBrowserAgentTool` validates each action's bounded input before calling the SDK request function. The adapter does not grant access, retry commands, or bypass the extension's consent, document binding, sensitive-field checks or quota checks.
 
-The tool adapter and Chrome protocol share the input rules for click coordinates, keypress values and navigation URLs. The adapter rejects malformed input with `INVALID_INPUT` before sending a request and reports a missing navigation confirmation separately from an invalid URL.
+The tool adapter and Chrome protocol share the input rules for snapshot bounds, click coordinates or element ref targets (mutually exclusive), keypress values, wait conditions (`100..5000ms`), tab IDs, and navigation/open-tab URLs. The adapter rejects malformed input with `INVALID_INPUT` before sending a request and reports a missing navigation or tab-open confirmation separately from an invalid URL.
 
 ## Minimal connection
 
@@ -73,7 +78,7 @@ const browser = createClient({
   reconnect: true,
 })
 
-const requested = ["page.observe", "page.click", "page.scroll", "page.type", "page.keypress"] as const
+const requested = ["page.observe", "page.click", "page.scroll", "page.type", "page.keypress", "page.wait"] as const
 const ready = new Promise<void>((resolve) => {
   const stop = browser.subscribe("access", (snapshot) => {
     const granted =
@@ -90,14 +95,23 @@ const ready = new Promise<void>((resolve) => {
 const approval = await browser.request("access.request", { capabilities: [...requested] })
 if (approval.status === "pending") await ready
 
-const observation = await browser.request("page.observe", { includeScreenshot: true })
-// Feed observation.screenshot?.dataUrl to the multimodal model, then execute
-// one bounded action and observe again. Never infer a coordinate from stale UI.
-await browser.request("page.click", { x: 640, y: 420, confirm: false })
+const observation = await browser.request("page.observe", { includeScreenshot: true, includeSnapshot: true })
+// Prefer ref-based targeting from the latest interactive snapshot when available,
+// falling back to viewport coordinates when needed. Re-observe on ELEMENT_STALE.
+const first = observation.snapshot?.elements[0]
+if (observation.snapshot && first) {
+  await browser.request("page.click", {
+    target: { snapshotId: observation.snapshot.snapshotId, ref: first.ref },
+    confirm: Boolean(first.requiresConfirmation),
+  })
+} else {
+  await browser.request("page.click", { x: 640, y: 420, confirm: false })
+}
+await browser.request("page.wait", { kind: "text", text: "Saved", timeoutMs: 2_000 })
 browser.close()
 ```
 
-The Web example must be approved in the packaged extension UI before a document can observe or act. A tool adapter should surface `NOT_AUTHORIZED`, `CONFIRMATION_REQUIRED`, `SENSITIVE_FIELD`, `DISCONNECTED`, `CANCELLED`, `TIMEOUT`, and `BUSY` as structured tool errors rather than retrying actions. The normal model loop is observe → choose one action → observe again; the SDK does not run an autonomous model or replay an ambiguous action.
+The Web example must be approved in the packaged extension UI before a document can observe or act. A tool adapter should surface `NOT_AUTHORIZED`, `PAUSED`, `CONFIRMATION_REQUIRED`, `SENSITIVE_FIELD`, `ELEMENT_STALE`, `DISCONNECTED`, `CANCELLED`, `TIMEOUT`, and `BUSY` as structured tool errors rather than retrying actions. Users can pause or resume all external (`web` and `native`) automation or revoke all active grants and external connections at any time from the packaged extension's **Active session controls** bar (`control.state`, `control.pause`, `control.revokeAll`). The normal model loop is observe → choose one action → wait/observe again; the SDK does not run an autonomous model or replay an ambiguous action.
 
 ## Template contribution rules
 

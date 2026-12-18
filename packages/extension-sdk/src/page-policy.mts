@@ -1,7 +1,21 @@
+import { browserSnapshotLimits } from "@browser-client/browser-agent"
+import type { InteractiveElementSnapshot, PageInteractiveSnapshot } from "@browser-client/browser-agent"
+
 export interface PageShadowRootLike {
   host?: PageElementLike | null
+  activeElement?: PageElementLike | null
+  getElementById?(id: string): PageElementLike | null
   querySelector(selector: string): PageElementLike | null
   querySelectorAll(selector: string): Iterable<PageElementLike>
+}
+
+export interface PageElementRectLike {
+  left: number
+  top: number
+  width: number
+  height: number
+  right?: number
+  bottom?: number
 }
 
 export interface PageElementLike {
@@ -13,13 +27,17 @@ export interface PageElementLike {
   parentElement?: PageElementLike | null
   shadowRoot?: PageShadowRootLike | null
   getRootNode?(): unknown
+  getBoundingClientRect?(): PageElementRectLike
   type?: string
   name?: string
   id?: string
   autocomplete?: string
+  placeholder?: string
   value?: string
   alt?: string
   title?: string
+  disabled?: boolean
+  checked?: boolean
   isContentEditable?: boolean
 }
 
@@ -34,6 +52,7 @@ export interface PageRangeLike {
 
 export interface PageDocumentLike {
   activeElement: PageElementLike | null
+  getElementById?(id: string): PageElementLike | null
   querySelector(selector: string): PageElementLike | null
   querySelectorAll(selector: string): Iterable<PageElementLike>
 }
@@ -58,6 +77,8 @@ export interface PagePrivacyPolicyOptions {
 }
 
 const SENSITIVE_FIELD_SELECTOR = 'input, textarea, select, [role="textbox"], [contenteditable]:not([contenteditable="false"])'
+const SNAPSHOT_INTERACTIVE_SELECTOR =
+  'button, a[href], input:not([type="hidden"]), textarea, select, [role="button"], [role="link"], [role="textbox"], [role="checkbox"], [role="radio"], [role="switch"], [role="combobox"], [role="menuitem"], [role="tab"], [role="option"], [contenteditable]:not([contenteditable="false"])'
 const SENSITIVE_MARKER_SELECTOR = "[data-browser-client-sensitive]"
 const HIGH_IMPACT_MARKER_SELECTOR = "[data-browser-client-high-impact]"
 const SENSITIVE_AUTOCOMPLETE = /\b(current-password|new-password|one-time-code|cc-[a-z-]+)\b/i
@@ -309,10 +330,235 @@ export function createPagePrivacyPolicy(options: PagePrivacyPolicyOptions = {}) 
     return false
   }
 
+  function deepActiveElement(doc: PageDocumentLike): PageElementLike | null {
+    let current = doc.activeElement
+    let depth = 0
+    while (current?.shadowRoot?.activeElement && depth++ < MAX_SHADOW_DEPTH) {
+      const inner = current.shadowRoot.activeElement
+      if (inner === current) break
+      current = inner
+    }
+    return current
+  }
+
+  function normalizeText(value: string | null | undefined, maxLength = browserSnapshotLimits.maxNameLength): string {
+    return (value ?? "").replace(/\s+/g, " ").trim().slice(0, maxLength)
+  }
+
+  function inferRole(element: PageElementLike): string {
+    const explicit = element.getAttribute("role")?.trim().toLowerCase()
+    if (explicit) return explicit.slice(0, browserSnapshotLimits.maxRoleLength)
+    const tag = element.tagName.toLowerCase()
+    if (tag === "a") return "link"
+    if (tag === "button") return "button"
+    if (tag === "textarea") return "textbox"
+    if (tag === "select") return "combobox"
+    if (tag === "input") {
+      const type = (element.type ?? element.getAttribute("type") ?? "text").toLowerCase()
+      if (type === "checkbox") return "checkbox"
+      if (type === "radio") return "radio"
+      if (type === "submit" || type === "button" || type === "reset" || type === "image") return "button"
+      if (type === "file") return "button"
+      return "textbox"
+    }
+    if (element.isContentEditable || element.getAttribute("contenteditable") !== null) return "textbox"
+    return tag.slice(0, browserSnapshotLimits.maxRoleLength)
+  }
+
+  function accessibleName(element: PageElementLike, root: PageDocumentLike | PageShadowRootLike): string {
+    const ariaLabel = normalizeText(element.getAttribute("aria-label"))
+    if (ariaLabel) return ariaLabel
+    const labelledBy = element.getAttribute("aria-labelledby")?.trim()
+    if (labelledBy && typeof root.getElementById === "function") {
+      const parts: string[] = []
+      for (const id of labelledBy.split(/\s+/).slice(0, 6)) {
+        const refEl = root.getElementById(id)
+        if (refEl && !isSensitiveElement(refEl)) {
+          const text = normalizeText(refEl.textContent)
+          if (text) parts.push(text)
+        }
+      }
+      const joined = normalizeText(parts.join(" "))
+      if (joined) return joined
+    }
+    const id = element.id ?? element.getAttribute("id") ?? ""
+    if (id && /^[A-Za-z0-9_-]{1,80}$/.test(id)) {
+      const label = root.querySelector(`label[for="${id}"]`)
+      if (label && !isSensitiveElement(label)) {
+        const text = normalizeText(label.textContent)
+        if (text) return text
+      }
+    }
+    const wrappingLabel = element.closest("label")
+    if (wrappingLabel && !isSensitiveElement(wrappingLabel)) {
+      const text = normalizeText(wrappingLabel.textContent)
+      if (text) return text
+    }
+    const tag = element.tagName.toLowerCase()
+    if (tag === "input") {
+      const type = (element.type ?? element.getAttribute("type") ?? "text").toLowerCase()
+      if (type === "submit" || type === "button" || type === "reset") {
+        const buttonValue = normalizeText(element.value ?? element.getAttribute("value"))
+        if (buttonValue) return buttonValue
+      }
+      const alt = normalizeText(element.alt ?? element.getAttribute("alt"))
+      if (alt) return alt
+      const placeholder = normalizeText(element.placeholder ?? element.getAttribute("placeholder"))
+      if (placeholder) return placeholder
+      const title = normalizeText(element.title ?? element.getAttribute("title"))
+      if (title) return title
+      return normalizeText(element.name ?? element.getAttribute("name"))
+    }
+    if (tag === "textarea" || tag === "select") {
+      const placeholder = normalizeText(element.placeholder ?? element.getAttribute("placeholder"))
+      if (placeholder) return placeholder
+      const title = normalizeText(element.title ?? element.getAttribute("title"))
+      if (title) return title
+      return normalizeText(element.name ?? element.getAttribute("name"))
+    }
+    const text = normalizeText(element.textContent)
+    if (text) return text
+    return normalizeText(element.title ?? element.getAttribute("title") ?? element.alt ?? element.getAttribute("alt"))
+  }
+
+  function isElementDisabled(element: PageElementLike): boolean {
+    if (element.disabled === true) return true
+    if (element.hasAttribute("disabled")) return true
+    return element.getAttribute("aria-disabled")?.toLowerCase() === "true"
+  }
+
+  function isElementChecked(element: PageElementLike): boolean | undefined {
+    const tag = element.tagName.toLowerCase()
+    const type = (element.type ?? element.getAttribute("type") ?? "").toLowerCase()
+    if (tag === "input" && (type === "checkbox" || type === "radio")) return Boolean(element.checked)
+    const ariaChecked = element.getAttribute("aria-checked")?.toLowerCase()
+    if (ariaChecked === "true") return true
+    if (ariaChecked === "false") return false
+    return undefined
+  }
+
+  function collectInteractiveSnapshot<E extends PageElementLike = PageElementLike>(
+    doc: PageDocumentLike,
+    config: {
+      snapshotId: string
+      maxElements?: number
+      viewport?: { width: number; height: number }
+      isHidden?: (element: PageElementLike) => boolean
+      isExcluded?: (element: PageElementLike) => boolean
+    },
+  ): { snapshot: PageInteractiveSnapshot; refs: Map<string, E> } {
+    const limit = Math.min(
+      browserSnapshotLimits.maxElements,
+      Math.max(1, config.maxElements ?? browserSnapshotLimits.defaultMaxElements),
+    )
+    const refs = new Map<string, E>()
+    if (options.isSensitiveDocument?.(doc)) {
+      return {
+        snapshot: { snapshotId: config.snapshotId, truncated: false, suppressedCount: 1, elements: [] },
+        refs,
+      }
+    }
+    const { roots, truncated: rootsTruncated } = collectRoots(doc)
+    const seen = new Set<PageElementLike>()
+    const elements: InteractiveElementSnapshot[] = []
+    let suppressedCount = 0
+    let truncated = rootsTruncated
+    const focusedElement = deepActiveElement(doc)
+
+    outer: for (const root of roots) {
+      for (const element of root.querySelectorAll(SNAPSHOT_INTERACTIVE_SELECTOR)) {
+        if (seen.has(element)) continue
+        seen.add(element)
+        if (config.isExcluded?.(element)) continue
+        if (isSensitiveElement(element)) {
+          suppressedCount++
+          continue
+        }
+        if (element.hasAttribute("hidden") || element.getAttribute("aria-hidden")?.toLowerCase() === "true") continue
+        if (config.isHidden?.(element)) continue
+        let bounds = { x: 0, y: 0, width: 0, height: 0 }
+        if (typeof element.getBoundingClientRect === "function") {
+          const rect = element.getBoundingClientRect()
+          const right = rect.right ?? rect.left + rect.width
+          const bottom = rect.bottom ?? rect.top + rect.height
+          if (rect.width <= 0 || rect.height <= 0) continue
+          if (
+            config.viewport &&
+            (right <= 0 || bottom <= 0 || rect.left >= config.viewport.width || rect.top >= config.viewport.height)
+          )
+            continue
+          bounds = {
+            x: Math.round(rect.left),
+            y: Math.round(rect.top),
+            width: Math.round(rect.width),
+            height: Math.round(rect.height),
+          }
+        }
+        if (elements.length >= limit) {
+          truncated = true
+          break outer
+        }
+        const ref = `e${elements.length + 1}`
+        const disabled = isElementDisabled(element)
+        const checked = isElementChecked(element)
+        const focused = focusedElement === element
+        const needsConfirm = requiresConfirmation(element)
+        const item: InteractiveElementSnapshot = {
+          ref,
+          role: inferRole(element),
+          name: accessibleName(element, root),
+          bounds,
+          ...(disabled ? { disabled: true } : {}),
+          ...(checked !== undefined ? { checked } : {}),
+          ...(focused ? { focused: true } : {}),
+          ...(needsConfirm ? { requiresConfirmation: true } : {}),
+        }
+        elements.push(item)
+        refs.set(ref, element as E)
+      }
+    }
+
+    return {
+      snapshot: { snapshotId: config.snapshotId, truncated, suppressedCount, elements },
+      refs,
+    }
+  }
+
+  function hasVisibleNonSensitiveText(
+    doc: PageDocumentLike,
+    needle: string,
+    config: { isHidden?: (element: PageElementLike) => boolean } = {},
+  ): boolean {
+    const target = needle.trim()
+    if (!target || options.isSensitiveDocument?.(doc)) return false
+    const { roots, truncated } = collectRoots(doc)
+    if (truncated) return false
+    const { elements: sensitiveNodes, truncated: sensitiveTruncated } = sensitiveElementsIn(doc)
+    if (sensitiveTruncated) return false
+    const tainted = new Set<PageElementLike>()
+    for (const node of sensitiveNodes) {
+      for (const ancestor of walkAncestors(node)) tainted.add(ancestor)
+    }
+    for (const root of roots) {
+      for (const element of root.querySelectorAll("*")) {
+        if (tainted.has(element) || isSensitiveElement(element)) continue
+        const tag = element.tagName.toLowerCase()
+        if (tag === "script" || tag === "style" || tag === "noscript" || tag === "template") continue
+        if (element.hasAttribute("hidden") || element.getAttribute("aria-hidden")?.toLowerCase() === "true") continue
+        if (config.isHidden?.(element)) continue
+        const text = element.textContent
+        if (text && text.includes(target)) return true
+      }
+    }
+    return false
+  }
+
   return {
     isSensitiveElement,
     hasSensitiveContent,
     readSafeSelection,
     requiresConfirmation,
+    collectInteractiveSnapshot,
+    hasVisibleNonSensitiveText,
   }
 }

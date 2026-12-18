@@ -1,5 +1,15 @@
 import type { BrowserAgentCapability } from "./capabilities.mts"
-import { browserActionLimits, isBrowserClickCoordinate, isBrowserKey, isBrowserNavigationUrl } from "./capabilities.mts"
+import {
+  browserActionLimits,
+  browserSnapshotLimits,
+  isBrowserClickCoordinate,
+  isBrowserElementTarget,
+  isBrowserKey,
+  isBrowserMaxElements,
+  isBrowserNavigationUrl,
+  isBrowserTabId,
+  isBrowserWaitCondition,
+} from "./capabilities.mts"
 import { editorLimits, normalizedOriginPattern, validEditorReference, validEditorWriteInput } from "./editor.mts"
 
 export type BrowserAgentToolName =
@@ -12,6 +22,10 @@ export type BrowserAgentToolName =
   | "browser_page_type"
   | "browser_page_keypress"
   | "browser_page_navigate"
+  | "browser_page_wait"
+  | "browser_tabs_list"
+  | "browser_tabs_focus"
+  | "browser_tabs_open"
   | "browser_editor_state_read"
   | "browser_editor_selection_read"
   | "browser_editor_content_read"
@@ -40,6 +54,10 @@ export interface BrowserAgentToolDefinition {
     | "page.type"
     | "page.keypress"
     | "page.navigate"
+    | "page.wait"
+    | "tabs.list"
+    | "tabs.focus"
+    | "tabs.open"
     | "editor.state.read"
     | "editor.selection.read"
     | "editor.content.read"
@@ -93,21 +111,62 @@ const emptySchema = deepFreeze({
   properties: Object.freeze({}),
   additionalProperties: false,
 } satisfies BrowserAgentJsonSchema)
-const observeSchema = Object.freeze({
+const elementTargetSchema = deepFreeze({
   type: "object",
-  properties: Object.freeze({
+  properties: {
+    snapshotId: {
+      type: "string",
+      minLength: 8,
+      maxLength: browserSnapshotLimits.maxSnapshotIdLength,
+      pattern: "^[A-Za-z0-9_-]{8,64}$",
+      description: "Snapshot identifier returned by browser_page_observe with includeSnapshot=true.",
+    },
+    ref: {
+      type: "string",
+      minLength: 2,
+      maxLength: browserSnapshotLimits.maxRefLength,
+      pattern: "^e[1-9][0-9]{0,4}$",
+      description: "Element handle returned by the matching interactive snapshot (for example, e1).",
+    },
+  },
+  required: ["snapshotId", "ref"],
+  additionalProperties: false,
+} as const)
+const observeSchema = deepFreeze({
+  type: "object",
+  properties: {
     includeScreenshot: { type: "boolean", description: "Include a compressed viewport image when safe." },
-  }),
+    includeSnapshot: {
+      type: "boolean",
+      description: "Include a bounded interactive element snapshot with short ref handles (sensitive fields are omitted).",
+    },
+    maxElements: {
+      type: "integer",
+      minimum: 1,
+      maximum: browserSnapshotLimits.maxElements,
+      description: `Maximum number of visible interactive elements to include (1-${browserSnapshotLimits.maxElements}, default ${browserSnapshotLimits.defaultMaxElements}).`,
+    },
+  },
   additionalProperties: false,
 } satisfies BrowserAgentJsonSchema)
-const clickSchema = Object.freeze({
+const clickSchema = deepFreeze({
   type: "object",
-  properties: Object.freeze({
-    x: { type: "number", minimum: 0, maximum: browserActionLimits.clickCoordinate },
-    y: { type: "number", minimum: 0, maximum: browserActionLimits.clickCoordinate },
+  properties: {
+    x: {
+      type: "number",
+      minimum: 0,
+      maximum: browserActionLimits.clickCoordinate,
+      description: "Viewport X coordinate. Provide either (x, y) or target, never both.",
+    },
+    y: {
+      type: "number",
+      minimum: 0,
+      maximum: browserActionLimits.clickCoordinate,
+      description: "Viewport Y coordinate. Provide either (x, y) or target, never both.",
+    },
+    target: elementTargetSchema,
     confirm: { type: "boolean", description: "Required for submit, send, purchase, delete and other high-impact controls." },
-  }),
-  required: ["x", "y"],
+  },
   additionalProperties: false,
 } satisfies BrowserAgentJsonSchema)
 const scrollSchema = Object.freeze({
@@ -126,16 +185,21 @@ const scrollSchema = Object.freeze({
   }),
   additionalProperties: false,
 } satisfies BrowserAgentJsonSchema)
-const typeSchema = Object.freeze({
+const typeSchema = deepFreeze({
   type: "object",
-  properties: Object.freeze({
+  properties: {
     text: {
       type: "string",
       maxLength: 4096,
       description: "Plain text up to 4096 UTF-16 code units.",
     },
     replace: { type: "boolean" },
-  }),
+    target: elementTargetSchema,
+    confirm: {
+      type: "boolean",
+      description: "Required when focusing or typing into a control classified as high-impact.",
+    },
+  },
   required: ["text"],
   additionalProperties: false,
 } satisfies BrowserAgentJsonSchema)
@@ -172,6 +236,54 @@ const navigateSchema = deepFreeze({
     },
   },
   required: ["url", "confirm"],
+  additionalProperties: false,
+} satisfies BrowserAgentJsonSchema)
+const waitSchema = deepFreeze({
+  type: "object",
+  properties: {
+    kind: {
+      type: "string",
+      enum: ["text", "ref"],
+      description: "Wait for visible non-sensitive text ('text') or an observed element handle state ('ref').",
+    },
+    text: {
+      type: "string",
+      minLength: 1,
+      maxLength: browserSnapshotLimits.maxWaitTextLength,
+      pattern: "^[^\\u0000]*$",
+      description: "Non-empty visible text to wait for when kind='text' (up to 200 UTF-16 code units).",
+    },
+    present: {
+      type: "boolean",
+      description: "When kind='text', wait for text to appear (true, default) or disappear (false).",
+    },
+    snapshotId: {
+      type: "string",
+      minLength: 8,
+      maxLength: browserSnapshotLimits.maxSnapshotIdLength,
+      pattern: "^[A-Za-z0-9_-]{8,64}$",
+      description: "Snapshot identifier when kind='ref'.",
+    },
+    ref: {
+      type: "string",
+      minLength: 2,
+      maxLength: browserSnapshotLimits.maxRefLength,
+      pattern: "^e[1-9][0-9]{0,4}$",
+      description: "Element handle when kind='ref'.",
+    },
+    state: {
+      type: "string",
+      enum: ["detached", "enabled", "disabled"],
+      description: "Target element state to wait for when kind='ref'.",
+    },
+    timeoutMs: {
+      type: "integer",
+      minimum: browserSnapshotLimits.minWaitMs,
+      maximum: browserSnapshotLimits.maxWaitMs,
+      description: `Bounded wait duration in milliseconds (${browserSnapshotLimits.minWaitMs}-${browserSnapshotLimits.maxWaitMs}, default ${browserSnapshotLimits.defaultWaitMs}).`,
+    },
+  },
+  required: ["kind"],
   additionalProperties: false,
 } satisfies BrowserAgentJsonSchema)
 const referenceSchema = deepFreeze({
@@ -229,6 +341,45 @@ const editorWriteSchema = deepFreeze({
   additionalProperties: false,
 } satisfies BrowserAgentJsonSchema)
 
+const tabsFocusSchema = Object.freeze({
+  type: "object",
+  properties: {
+    tabId: {
+      type: "integer",
+      minimum: 0,
+      maximum: 2_147_483_647,
+      description: "Authorized tab ID previously returned by browser_tabs_list.",
+    },
+  },
+  required: ["tabId"],
+  additionalProperties: false,
+} satisfies BrowserAgentJsonSchema)
+
+const tabsOpenSchema = Object.freeze({
+  type: "object",
+  properties: {
+    url: {
+      type: "string",
+      minLength: 1,
+      maxLength: browserActionLimits.navigationUrlLength,
+      pattern: "^[Hh][Tt][Tt][Pp][Ss]?://[^\\x00-\\x20\\x7f@\\\\/?#]+(?:[/?#][^\\x00-\\x20\\x7f]*)?$",
+      description:
+        "HTTP or HTTPS URL within an allowed origin. Web sessions are restricted to their approved origin; new tabs do not inherit grants.",
+    },
+    active: {
+      type: "boolean",
+      description: "Whether to activate the newly opened tab. Defaults to true.",
+    },
+    confirm: {
+      type: "boolean",
+      const: true,
+      description: "Must be true to open a new browser tab.",
+    },
+  },
+  required: ["url", "confirm"],
+  additionalProperties: false,
+} satisfies BrowserAgentJsonSchema)
+
 export const browserAgentToolDefinitions: readonly BrowserAgentToolDefinition[] = deepFreeze([
   {
     name: "browser_bridge_info",
@@ -253,14 +404,15 @@ export const browserAgentToolDefinitions: readonly BrowserAgentToolDefinition[] 
   Object.freeze({
     name: "browser_page_observe",
     description:
-      "Observe the approved page viewport, scroll position and a compressed screenshot when no sensitive fields are present.",
+      "Observe the approved page viewport, scroll position, an optional interactive element snapshot with ref handles, and a compressed screenshot when no sensitive fields are present.",
     capability: "page.observe",
     method: "page.observe",
     inputSchema: observeSchema,
   }),
   Object.freeze({
     name: "browser_page_click",
-    description: "Click a viewport coordinate in the approved page. High-impact controls require confirm=true.",
+    description:
+      "Click a viewport coordinate or an observed element ref target in the approved page. High-impact controls require confirm=true.",
     capability: "page.click",
     method: "page.click",
     inputSchema: clickSchema,
@@ -274,7 +426,8 @@ export const browserAgentToolDefinitions: readonly BrowserAgentToolDefinition[] 
   }),
   Object.freeze({
     name: "browser_page_type",
-    description: "Type into the currently focused non-sensitive text field in the approved page.",
+    description:
+      "Type into the currently focused non-sensitive text field or focus and type into an observed element ref target in the approved page.",
     capability: "page.type",
     method: "page.type",
     inputSchema: typeSchema,
@@ -292,6 +445,37 @@ export const browserAgentToolDefinitions: readonly BrowserAgentToolDefinition[] 
     capability: "page.navigate",
     method: "page.navigate",
     inputSchema: navigateSchema,
+  }),
+  Object.freeze({
+    name: "browser_page_wait",
+    description:
+      "Wait up to 5 seconds for non-sensitive visible text or an observed element ref state change in the approved document.",
+    capability: "page.wait",
+    method: "page.wait",
+    inputSchema: waitSchema,
+  }),
+  Object.freeze({
+    name: "browser_tabs_list",
+    description:
+      "List bounded summaries (tabId, origin, truncated title, active) for tabs within the caller's authorized origin policy.",
+    capability: "tabs.read",
+    method: "tabs.list",
+    inputSchema: emptySchema,
+  }),
+  Object.freeze({
+    name: "browser_tabs_focus",
+    description: "Focus an existing browser tab within the caller's authorized origin policy.",
+    capability: "tabs.control",
+    method: "tabs.focus",
+    inputSchema: tabsFocusSchema,
+  }),
+  Object.freeze({
+    name: "browser_tabs_open",
+    description:
+      "Open a new browser tab within an allowed origin; confirm=true is mandatory and the new tab does not inherit existing grants.",
+    capability: "tabs.control",
+    method: "tabs.open",
+    inputSchema: tabsOpenSchema,
   }),
   Object.freeze({
     name: "browser_editor_state_read",
@@ -366,25 +550,32 @@ function validateInput(item: BrowserAgentToolDefinition, input: unknown): Record
     case "browser_bridge_info":
     case "browser_workspace_get":
     case "browser_page_read":
+    case "browser_tabs_list":
       if (Object.keys(value).length)
         throw new BrowserAgentToolError("INVALID_INPUT", "This browser Agent tool does not accept parameters")
       break
     case "browser_page_observe":
       if (
-        !exact(value, ["includeScreenshot"]) ||
-        (value.includeScreenshot !== undefined && typeof value.includeScreenshot !== "boolean")
+        !exact(value, ["includeScreenshot", "includeSnapshot", "maxElements"]) ||
+        (value.includeScreenshot !== undefined && typeof value.includeScreenshot !== "boolean") ||
+        (value.includeSnapshot !== undefined && typeof value.includeSnapshot !== "boolean") ||
+        (value.maxElements !== undefined && !isBrowserMaxElements(value.maxElements))
       )
         throw new BrowserAgentToolError("INVALID_INPUT", "Invalid observation options")
       break
-    case "browser_page_click":
+    case "browser_page_click": {
+      const hasCoords = value.x !== undefined || value.y !== undefined
+      const hasTarget = value.target !== undefined
+      const validCoords = hasCoords && !hasTarget && isBrowserClickCoordinate(value.x) && isBrowserClickCoordinate(value.y)
+      const validTarget = hasTarget && !hasCoords && isBrowserElementTarget(value.target)
       if (
-        !exact(value, ["x", "y", "confirm"]) ||
-        !isBrowserClickCoordinate(value.x) ||
-        !isBrowserClickCoordinate(value.y) ||
+        !exact(value, ["x", "y", "target", "confirm"]) ||
+        (!validCoords && !validTarget) ||
         (value.confirm !== undefined && typeof value.confirm !== "boolean")
       )
-        throw new BrowserAgentToolError("INVALID_INPUT", "Invalid click coordinates")
+        throw new BrowserAgentToolError("INVALID_INPUT", "Provide either valid click coordinates or an element ref target")
       break
+    }
     case "browser_page_scroll":
       if (
         !exact(value, ["deltaX", "deltaY"]) ||
@@ -398,10 +589,12 @@ function validateInput(item: BrowserAgentToolDefinition, input: unknown): Record
       break
     case "browser_page_type":
       if (
-        !exact(value, ["text", "replace"]) ||
+        !exact(value, ["text", "replace", "target", "confirm"]) ||
         typeof value.text !== "string" ||
         value.text.length > 4096 ||
-        (value.replace !== undefined && typeof value.replace !== "boolean")
+        (value.replace !== undefined && typeof value.replace !== "boolean") ||
+        (value.target !== undefined && !isBrowserElementTarget(value.target)) ||
+        (value.confirm !== undefined && typeof value.confirm !== "boolean")
       )
         throw new BrowserAgentToolError("INVALID_INPUT", "Invalid text input")
       break
@@ -417,6 +610,22 @@ function validateInput(item: BrowserAgentToolDefinition, input: unknown): Record
       if (!exact(value, ["url", "confirm"]) || !isBrowserNavigationUrl(value.url))
         throw new BrowserAgentToolError("INVALID_INPUT", "Use an HTTP or HTTPS URL without embedded credentials")
       if (value.confirm !== true) throw new BrowserAgentToolError("INVALID_INPUT", "Navigation requires confirm=true")
+      break
+    case "browser_page_wait":
+      if (!isBrowserWaitCondition(value)) throw new BrowserAgentToolError("INVALID_INPUT", "Invalid wait condition")
+      break
+    case "browser_tabs_focus":
+      if (!exact(value, ["tabId"]) || !isBrowserTabId(value.tabId))
+        throw new BrowserAgentToolError("INVALID_INPUT", "Invalid tab ID")
+      break
+    case "browser_tabs_open":
+      if (
+        !exact(value, ["url", "active", "confirm"]) ||
+        !isBrowserNavigationUrl(value.url) ||
+        (value.active !== undefined && typeof value.active !== "boolean")
+      )
+        throw new BrowserAgentToolError("INVALID_INPUT", "Use an HTTP or HTTPS URL without embedded credentials")
+      if (value.confirm !== true) throw new BrowserAgentToolError("INVALID_INPUT", "Opening a tab requires confirm=true")
       break
     case "browser_editor_state_read":
       // A subsequent state read accepts the same reference as other reads; undefined is treated as omitted.
@@ -471,4 +680,121 @@ export async function invokeBrowserAgentTool(
 ) {
   const item = definition(name)
   return request(item.method, validateInput(item, input), options)
+}
+
+export interface McpJsonRpcRequest {
+  jsonrpc: "2.0"
+  id?: string | number | null
+  method: string
+  params?: Record<string, unknown>
+}
+
+export interface McpJsonRpcResponse {
+  jsonrpc: "2.0"
+  id: string | number | null
+  result?: Record<string, unknown>
+  error?: { code: number; message: string }
+}
+
+export interface McpBrowserAgentServerOptions {
+  name?: string
+  version?: string
+  protocolVersion?: string
+}
+
+function isRpcId(value: unknown): value is string | number | null {
+  return value === null || typeof value === "string" || (typeof value === "number" && Number.isSafeInteger(value))
+}
+
+function errorCodeOf(error: unknown): string {
+  if (error && typeof error === "object" && "code" in error && typeof (error as { code?: unknown }).code === "string") {
+    const code = (error as { code: string }).code
+    if (/^[A-Z0-9_]{1,48}$/.test(code)) return code
+  }
+  return "UNKNOWN"
+}
+
+/**
+ * Dependency-free MCP JSON-RPC 2.0 request handler backed by the shared
+ * Browser Agent tool catalog. External hosts (stdio / Native Messaging / IDE)
+ * wire their own transport while keeping all validation and authorization in
+ * the extension broker.
+ */
+export function createMcpBrowserAgentServer(request: BrowserAgentRequest, options: McpBrowserAgentServerOptions = {}) {
+  const serverInfo = {
+    name: options.name ?? "browser-client-agent",
+    version: options.version ?? "0.1.0",
+  }
+  const protocolVersion = options.protocolVersion ?? "2024-11-05"
+
+  async function handleMessage(message: unknown, callOptions?: BrowserAgentRequestOptions): Promise<McpJsonRpcResponse | null> {
+    if (!message || typeof message !== "object" || Array.isArray(message)) {
+      return { jsonrpc: "2.0", id: null, error: { code: -32600, message: "Invalid JSON-RPC request" } }
+    }
+    const raw = message as Record<string, unknown>
+    const hasId = Object.hasOwn(raw, "id") && raw.id !== undefined
+    const id = hasId && isRpcId(raw.id) ? raw.id : null
+    if (raw.jsonrpc !== "2.0" || typeof raw.method !== "string" || (hasId && !isRpcId(raw.id))) {
+      return { jsonrpc: "2.0", id, error: { code: -32600, message: "Invalid JSON-RPC request" } }
+    }
+    if (!hasId) {
+      // Notifications never receive a JSON-RPC response.
+      return null
+    }
+    switch (raw.method) {
+      case "initialize":
+        return {
+          jsonrpc: "2.0",
+          id,
+          result: {
+            protocolVersion,
+            capabilities: { tools: {} },
+            serverInfo,
+          },
+        }
+      case "ping":
+        return { jsonrpc: "2.0", id, result: {} }
+      case "tools/list":
+        return { jsonrpc: "2.0", id, result: { tools: createMcpBrowserAgentTools() } }
+      case "tools/call": {
+        const params = raw.params
+        if (!params || typeof params !== "object" || Array.isArray(params)) {
+          return { jsonrpc: "2.0", id, error: { code: -32602, message: "Invalid tools/call parameters" } }
+        }
+        const record = params as Record<string, unknown>
+        if (typeof record.name !== "string" || record.name.length === 0) {
+          return { jsonrpc: "2.0", id, error: { code: -32602, message: "Tool name must be a non-empty string" } }
+        }
+        try {
+          const result = await invokeBrowserAgentTool(request, record.name, record.arguments ?? {}, callOptions)
+          return {
+            jsonrpc: "2.0",
+            id,
+            result: {
+              content: [{ type: "text", text: JSON.stringify(result) }],
+              isError: false,
+            },
+          }
+        } catch (error) {
+          const code = errorCodeOf(error)
+          const text = error instanceof Error ? error.message.slice(0, 512) : "Browser Agent tool failed"
+          return {
+            jsonrpc: "2.0",
+            id,
+            result: {
+              content: [{ type: "text", text: JSON.stringify({ code, message: text }) }],
+              isError: true,
+            },
+          }
+        }
+      }
+      default:
+        return { jsonrpc: "2.0", id, error: { code: -32601, message: `Method not found: ${raw.method}` } }
+    }
+  }
+
+  return {
+    handleMessage,
+    listTools: createMcpBrowserAgentTools,
+  }
 }

@@ -5,13 +5,17 @@ import { mkdtemp, mkdir, readFile, writeFile, rm } from "node:fs/promises"
 import { tmpdir } from "node:os"
 import { join } from "node:path"
 import { fileURLToPath, pathToFileURL } from "node:url"
-import { createClient } from "../../packages/extension-sdk/src/client.mts"
+import { createClient, createNativeHostPort, nativeMessagingTransport } from "../../packages/extension-sdk/src/client.mts"
 import {
   BrowserAgentToolError,
   browserAgentDescriptor,
+  browserOriginMatchPattern,
+  createMcpBrowserAgentServer,
   editorCapabilities,
   editorLimits,
   editorOrigin,
+  isBrowserDynamicOrigin,
+  isBrowserNativeHostName,
   validEditorJsonSchema,
   createLangChainBrowserAgentTools,
   createMcpBrowserAgentTools,
@@ -29,10 +33,12 @@ import {
 import {
   BridgeError,
   boundedJson,
+  createNativeMessageDecoder,
   decodeAction,
   decodeIncoming,
   decodeResult,
   decodeSnapshot,
+  encodeNativeMessageFrame,
   PORT_NAME,
 } from "../../packages/extension-sdk/src/protocol.mts"
 import type { Capability, EditorCommitOperation, EditorOperation, Port } from "../../packages/extension-sdk/src/protocol.mts"
@@ -63,13 +69,16 @@ test("public Agent descriptor stays independent from the template UI", () => {
       "page.type",
       "page.keypress",
       "page.navigate",
+      "page.wait",
+      "tabs.read",
+      "tabs.control",
       "editor.state.read",
       "editor.selection.read",
       "editor.content.read",
       "editor.content.insert",
       "editor.content.replace",
     ],
-    transports: ["chrome-port"],
+    transports: ["chrome-port", "native-messaging"],
     authorization: "document-scoped",
   })
   assert.equal(Object.isFrozen(browserAgentDescriptor.capabilities), true)
@@ -299,6 +308,10 @@ test("Agent tool adapters share one bounded browser control catalog", async () =
     "browser_page_type",
     "browser_page_keypress",
     "browser_page_navigate",
+    "browser_page_wait",
+    "browser_tabs_list",
+    "browser_tabs_focus",
+    "browser_tabs_open",
     "browser_editor_state_read",
     "browser_editor_selection_read",
     "browser_editor_content_read",
@@ -1890,4 +1903,548 @@ test("pending editor write approval includes both bounded preview and full text 
       }),
     { code: "PROTOCOL" },
   )
+})
+
+test("Phase 1 tool adapters and Chrome decoders enforce snapshot, ref targeting, and wait boundaries", async () => {
+  const request: Parameters<typeof invokeBrowserAgentTool>[0] = async (method, params) => ({ method, params })
+  const envelope = { v: 1, kind: "request", id: "id", deadline: Date.now() + 1_000 }
+  const target = { snapshotId: "snap_0001", ref: "e12" }
+
+  const valid = [
+    { tool: "browser_page_observe", method: "page.observe", input: { includeSnapshot: true, maxElements: 40 } },
+    { tool: "browser_page_observe", method: "page.observe", input: { includeScreenshot: false, includeSnapshot: true } },
+    { tool: "browser_page_click", method: "page.click", input: { target } },
+    { tool: "browser_page_click", method: "page.click", input: { target, confirm: true } },
+    { tool: "browser_page_type", method: "page.type", input: { text: "hello", target, replace: true, confirm: true } },
+    {
+      tool: "browser_page_wait",
+      method: "page.wait",
+      input: { kind: "text", text: "Saved", present: true, timeoutMs: 2_000 },
+    },
+    {
+      tool: "browser_page_wait",
+      method: "page.wait",
+      input: { kind: "ref", snapshotId: "snap_0001", ref: "e3", state: "detached", timeoutMs: 100 },
+    },
+    {
+      tool: "browser_page_wait",
+      method: "page.wait",
+      input: { kind: "ref", snapshotId: "snap_0001", ref: "e3", state: "enabled" },
+    },
+  ] as const
+
+  for (const { tool, method, input } of valid) {
+    assert.deepEqual(await invokeBrowserAgentTool(request, tool, input), { method, params: input })
+    assert.equal(decodeIncoming({ ...envelope, method, params: input }).kind, "request")
+    if (method === "page.click" || method === "page.type") {
+      const action = { action: method.slice("page.".length), ...input }
+      assert.deepEqual(decodeAction(action), action)
+    }
+  }
+
+  let calls = 0
+  const neverRequest = async () => {
+    calls++
+  }
+  const invalid = [
+    {
+      tool: "browser_page_observe",
+      method: "page.observe",
+      inputs: [{ maxElements: 0 }, { maxElements: 121 }, { maxElements: 1.5 }, { includeSnapshot: "yes" }],
+    },
+    {
+      tool: "browser_page_click",
+      method: "page.click",
+      inputs: [
+        {},
+        { x: 10 },
+        { x: 10, y: 20, target },
+        { target: { snapshotId: "snap_0001", ref: "e0" } },
+        { target: { snapshotId: "snap_0001", ref: "button1" } },
+        { target: { snapshotId: "short", ref: "e1" } },
+        { target: { snapshotId: "bad id 123", ref: "e1" } },
+      ],
+    },
+    {
+      tool: "browser_page_type",
+      method: "page.type",
+      inputs: [
+        { text: "hello", target: { snapshotId: "snap_0001", ref: "e0" } },
+        { text: "hello", target, confirm: "true" },
+      ],
+    },
+    {
+      tool: "browser_page_wait",
+      method: "page.wait",
+      inputs: [
+        {},
+        { kind: "text", text: "   " },
+        { kind: "text", text: "a\u0000b" },
+        { kind: "text", text: "x".repeat(201) },
+        { kind: "text", text: "ok", timeoutMs: 99 },
+        { kind: "text", text: "ok", timeoutMs: 5_001 },
+        { kind: "ref", snapshotId: "snap_0001", ref: "e1", state: "visible" },
+        { kind: "ref", snapshotId: "snap_0001", ref: "bad", state: "detached" },
+        { kind: "unknown" },
+      ],
+    },
+  ] as const
+
+  for (const { tool, method, inputs } of invalid) {
+    for (const input of inputs) {
+      await assert.rejects(invokeBrowserAgentTool(neverRequest, tool, input as Record<string, unknown>), {
+        code: "INVALID_INPUT",
+      })
+      assert.throws(() => decodeIncoming({ ...envelope, method, params: input }), { code: "PROTOCOL" })
+      if (method === "page.click" || method === "page.type")
+        assert.throws(() => decodeAction({ action: method.slice("page.".length), ...input }), { code: "PROTOCOL" })
+    }
+  }
+  assert.equal(calls, 0)
+})
+
+test("page privacy policy collects bounded interactive snapshots and suppresses sensitive elements and text", () => {
+  type FakeNode = PageElementLike & {
+    parentElement: FakeNode | null
+    children: FakeNode[]
+    querySelector(selector: string): FakeNode | null
+    querySelectorAll(selector: string): FakeNode[]
+  }
+  type FakeNodeOptions = {
+    attrs?: Record<string, string>
+    type?: string
+    name?: string
+    id?: string
+    autocomplete?: string
+    textContent?: string
+    value?: string
+    disabled?: boolean
+    checked?: boolean
+    rect?: { left: number; top: number; width: number; height: number }
+    children?: FakeNode[]
+    shadowChildren?: FakeNode[]
+  }
+  const matchesFake = (node: PageElementLike, selector: string): boolean => {
+    const tag = node.tagName.toLowerCase()
+    return selector.split(",").some((raw) => {
+      const part = raw.trim()
+      if (part === "*") return true
+      if (part === tag) return true
+      if (part.startsWith("input") && tag === "input") return true
+      if (part === "[data-browser-client-sensitive]" && node.hasAttribute("data-browser-client-sensitive")) return true
+      if (part === "[data-browser-client-high-impact]" && node.hasAttribute("data-browser-client-high-impact")) return true
+      return false
+    })
+  }
+  const makeNode = (tagName: string, opts: FakeNodeOptions = {}): FakeNode => {
+    const attrs = { ...(opts.attrs ?? {}) }
+    if (opts.type !== undefined) attrs.type = opts.type
+    if (opts.id !== undefined) attrs.id = opts.id
+    if (opts.name !== undefined) attrs.name = opts.name
+    if (opts.autocomplete !== undefined) attrs.autocomplete = opts.autocomplete
+    const children = opts.children ?? []
+    const self: FakeNode = {
+      tagName,
+      type: opts.type,
+      name: opts.name,
+      id: opts.id,
+      autocomplete: opts.autocomplete,
+      textContent: opts.textContent ?? "",
+      value: opts.value,
+      disabled: opts.disabled,
+      checked: opts.checked,
+      parentElement: null,
+      children,
+      hasAttribute: (n) => Object.hasOwn(attrs, n),
+      getAttribute: (n) => (Object.hasOwn(attrs, n) ? attrs[n] : null),
+      getBoundingClientRect: () => opts.rect ?? { left: 10, top: 20, width: 120, height: 32 },
+      closest(selector) {
+        let current: FakeNode | null = self
+        while (current) {
+          if (matchesFake(current, selector)) return current
+          current = current.parentElement
+        }
+        return null
+      },
+      querySelectorAll(selector: string) {
+        const out: FakeNode[] = []
+        const walk = (nodes: FakeNode[]) => {
+          for (const node of nodes) {
+            if (matchesFake(node, selector)) out.push(node)
+            if (node.children.length) walk(node.children)
+          }
+        }
+        walk(children)
+        return out
+      },
+      querySelector(selector: string) {
+        return self.querySelectorAll(selector)[0] ?? null
+      },
+    }
+    for (const child of children) {
+      child.parentElement = self
+    }
+    if (opts.shadowChildren) {
+      const shadowRoot = {
+        host: self,
+        querySelector: (sel: string) => opts.shadowChildren!.find((n) => matchesFake(n, sel)) ?? null,
+        querySelectorAll: (sel: string) => opts.shadowChildren!.filter((n) => matchesFake(n, sel)),
+      }
+      ;(self as FakeNode & { shadowRoot?: typeof shadowRoot }).shadowRoot = shadowRoot
+    }
+    return self
+  }
+
+  const publicBtn = makeNode("button", { textContent: "Continue" })
+  const publishBtn = makeNode("button", { textContent: "Publish now" })
+  const textInput = makeNode("input", {
+    type: "text",
+    attrs: { "aria-label": "Search query" },
+    value: "private-draft-value",
+  })
+  const passwordInput = makeNode("input", { type: "password", attrs: { "aria-label": "Password" }, value: "s3cr3t" })
+  const shadowSecret = makeNode("input", { type: "text", autocomplete: "one-time-code" })
+  const shadowHost = makeNode("div", { shadowChildren: [shadowSecret] })
+  const hiddenBtn = makeNode("button", { textContent: "Hidden", rect: { left: 0, top: 0, width: 0, height: 0 } })
+  const disabledCheck = makeNode("input", { type: "checkbox", attrs: { "aria-label": "Agree" }, disabled: true, checked: true })
+  const sensitiveSpan = makeNode("span", {
+    attrs: { "data-browser-client-sensitive": "" },
+    textContent: "TOP-SECRET-TOKEN",
+  })
+  const containerWithSecret = makeNode("div", {
+    textContent: "Public prefix TOP-SECRET-TOKEN",
+    children: [sensitiveSpan],
+  })
+  const publicParagraph = makeNode("p", { textContent: "Workflow completed cleanly" })
+  const body = makeNode("body", {
+    children: [
+      publicBtn,
+      publishBtn,
+      textInput,
+      passwordInput,
+      shadowHost,
+      hiddenBtn,
+      disabledCheck,
+      containerWithSecret,
+      publicParagraph,
+    ],
+  })
+  const doc: PageDocumentLike = {
+    activeElement: textInput,
+    querySelector: (sel) => body.querySelector(sel),
+    querySelectorAll: (sel) => body.querySelectorAll(sel),
+  }
+
+  const policy = createPagePrivacyPolicy()
+  const { snapshot, refs } = policy.collectInteractiveSnapshot(doc, {
+    snapshotId: "snap_0001",
+    maxElements: 10,
+    viewport: { width: 1280, height: 720 },
+  })
+  assert.equal(snapshot.snapshotId, "snap_0001")
+  assert.equal(snapshot.truncated, false)
+  assert.equal(snapshot.suppressedCount, 2) // passwordInput + shadowSecret
+  assert.deepEqual(
+    snapshot.elements.map((item) => ({
+      ref: item.ref,
+      role: item.role,
+      name: item.name,
+      focused: item.focused,
+      disabled: item.disabled,
+      checked: item.checked,
+      requiresConfirmation: item.requiresConfirmation,
+    })),
+    [
+      {
+        ref: "e1",
+        role: "button",
+        name: "Continue",
+        focused: undefined,
+        disabled: undefined,
+        checked: undefined,
+        requiresConfirmation: undefined,
+      },
+      {
+        ref: "e2",
+        role: "button",
+        name: "Publish now",
+        focused: undefined,
+        disabled: undefined,
+        checked: undefined,
+        requiresConfirmation: true,
+      },
+      {
+        ref: "e3",
+        role: "textbox",
+        name: "Search query",
+        focused: true,
+        disabled: undefined,
+        checked: undefined,
+        requiresConfirmation: undefined,
+      },
+      {
+        ref: "e4",
+        role: "checkbox",
+        name: "Agree",
+        focused: undefined,
+        disabled: true,
+        checked: true,
+        requiresConfirmation: undefined,
+      },
+    ],
+  )
+  // Input value must never leak into accessible name.
+  assert.equal(snapshot.elements[2].name.includes("private-draft-value"), false)
+  assert.equal(refs.get("e1"), publicBtn)
+  assert.equal(refs.get("e3"), textInput)
+
+  // maxElements truncation is deterministic.
+  const bounded = policy.collectInteractiveSnapshot(doc, { snapshotId: "snap_0002", maxElements: 2 })
+  assert.equal(bounded.snapshot.elements.length, 2)
+  assert.equal(bounded.snapshot.truncated, true)
+
+  // Visible text matching works on public nodes and refuses sensitive nodes/subtrees.
+  assert.equal(policy.hasVisibleNonSensitiveText(doc, "Workflow completed"), true)
+  assert.equal(policy.hasVisibleNonSensitiveText(doc, "TOP-SECRET-TOKEN"), false)
+
+  // Sensitive document fails closed for both snapshot and text wait.
+  const sensitiveDocPolicy = createPagePrivacyPolicy({ isSensitiveDocument: () => true })
+  const closedSnap = sensitiveDocPolicy.collectInteractiveSnapshot(doc, { snapshotId: "snap_closed" })
+  assert.equal(closedSnap.snapshot.elements.length, 0)
+  assert.equal(closedSnap.refs.size, 0)
+  assert.equal(sensitiveDocPolicy.hasVisibleNonSensitiveText(doc, "Workflow completed"), false)
+})
+
+test("Phase 2 tool adapters and Chrome decoders enforce multi-tab and dynamic origin boundaries", async () => {
+  const request: Parameters<typeof invokeBrowserAgentTool>[0] = async (method, params) => ({ method, params })
+  const envelope = { v: 1, kind: "request", id: "id", deadline: Date.now() + 1_000 }
+
+  assert.deepEqual(await invokeBrowserAgentTool(request, "browser_tabs_list", {}), { method: "tabs.list", params: {} })
+  assert.deepEqual(await invokeBrowserAgentTool(request, "browser_tabs_focus", { tabId: 42 }), {
+    method: "tabs.focus",
+    params: { tabId: 42 },
+  })
+  assert.deepEqual(
+    await invokeBrowserAgentTool(request, "browser_tabs_open", {
+      url: "https://example.test/docs",
+      active: false,
+      confirm: true,
+    }),
+    { method: "tabs.open", params: { url: "https://example.test/docs", active: false, confirm: true } },
+  )
+  assert.equal(decodeIncoming({ ...envelope, method: "tabs.list", params: {} }).kind, "request")
+  assert.equal(decodeIncoming({ ...envelope, method: "tabs.focus", params: { tabId: 42 } }).kind, "request")
+  assert.equal(
+    decodeIncoming({ ...envelope, method: "tabs.open", params: { url: "https://example.test/docs", confirm: true } }).kind,
+    "request",
+  )
+  assert.equal(decodeIncoming({ ...envelope, method: "sites.list", params: {} }).kind, "request")
+  assert.equal(
+    decodeIncoming({ ...envelope, method: "sites.allow", params: { origin: "https://example.test" } }).kind,
+    "request",
+  )
+  assert.equal(
+    decodeIncoming({ ...envelope, method: "sites.revoke", params: { origin: "http://127.0.0.1:4173" } }).kind,
+    "request",
+  )
+
+  assert.equal(isBrowserDynamicOrigin("https://example.test"), true)
+  assert.equal(isBrowserDynamicOrigin("https://app.example.test:8443"), true)
+  assert.equal(isBrowserDynamicOrigin("http://127.0.0.1:4173"), true)
+  assert.equal(isBrowserDynamicOrigin("http://localhost:8080"), true)
+  assert.equal(browserOriginMatchPattern("https://app.example.test:8443"), "https://app.example.test/*")
+  for (const badOrigin of [
+    "http://example.test",
+    "https://example.test/path",
+    "https://user@example.test",
+    "javascript:alert(1)",
+    "chrome://extensions",
+  ]) {
+    assert.equal(isBrowserDynamicOrigin(badOrigin), false)
+    assert.throws(() => decodeIncoming({ ...envelope, method: "sites.allow", params: { origin: badOrigin } }), {
+      code: "PROTOCOL",
+    })
+  }
+
+  let calls = 0
+  const neverRequest = async () => {
+    calls++
+  }
+  await assert.rejects(invokeBrowserAgentTool(neverRequest, "browser_tabs_list", { tabId: 1 }), { code: "INVALID_INPUT" })
+  await assert.rejects(invokeBrowserAgentTool(neverRequest, "browser_tabs_focus", { tabId: -1 }), { code: "INVALID_INPUT" })
+  await assert.rejects(invokeBrowserAgentTool(neverRequest, "browser_tabs_focus", { tabId: 1.5 }), { code: "INVALID_INPUT" })
+  await assert.rejects(invokeBrowserAgentTool(neverRequest, "browser_tabs_open", { url: "https://example.test/" }), {
+    code: "INVALID_INPUT",
+    message: "Opening a tab requires confirm=true",
+  })
+  await assert.rejects(
+    invokeBrowserAgentTool(neverRequest, "browser_tabs_open", { url: "javascript:alert(1)", confirm: true }),
+    { code: "INVALID_INPUT" },
+  )
+  assert.throws(() => decodeIncoming({ ...envelope, method: "tabs.focus", params: { tabId: -1 } }), { code: "PROTOCOL" })
+  assert.throws(
+    () => decodeIncoming({ ...envelope, method: "tabs.open", params: { url: "file:///etc/passwd", confirm: true } }),
+    { code: "PROTOCOL" },
+  )
+  assert.equal(calls, 0)
+})
+
+test("Phase 3 Native Messaging framing, stream Port, and MCP JSON-RPC server enforce strict bounds", async (t) => {
+  // 1. Native host name validation and transport guard.
+  assert.equal(isBrowserNativeHostName("com.example.browser_agent"), true)
+  assert.equal(isBrowserNativeHostName("Invalid-Host!"), false)
+  assert.equal(isBrowserNativeHostName("..leading"), false)
+  assert.throws(() => nativeMessagingTransport("Bad Host"), { code: "CONFIGURATION" })
+
+  // 2. Native Messaging 4-byte LE framing across fragmented and concatenated UTF-8 chunks.
+  const first = { v: 1, kind: "result", id: "m1", value: { title: "你好世界 🚀" } }
+  const second = { v: 1, kind: "result", id: "m2", value: { ok: true } }
+  const frameA = encodeNativeMessageFrame(first)
+  const frameB = encodeNativeMessageFrame(second)
+  const combined = new Uint8Array(frameA.byteLength + frameB.byteLength)
+  combined.set(frameA, 0)
+  combined.set(frameB, frameA.byteLength)
+
+  const decoded: unknown[] = []
+  const errors: BridgeError[] = []
+  const decoder = createNativeMessageDecoder((msg) => decoded.push(msg), { onError: (err) => errors.push(err) })
+  // Feed byte-by-byte to exercise partial header and payload reassembly.
+  for (let i = 0; i < combined.byteLength; i++) decoder.push(combined.subarray(i, i + 1))
+  assert.deepEqual(decoded, [first, second])
+  assert.equal(errors.length, 0)
+
+  // Oversize and zero-length frames fail closed.
+  const badLen = new Uint8Array(4)
+  new DataView(badLen.buffer).setUint32(0, 0, true)
+  decoder.push(badLen)
+  assert.equal(errors.at(-1)?.code, "PAYLOAD_TOO_LARGE")
+
+  const oversizeDecoderErrors: BridgeError[] = []
+  const oversizeDecoder = createNativeMessageDecoder(() => {}, {
+    maxBytes: 64,
+    onError: (err) => oversizeDecoderErrors.push(err),
+  })
+  const overHeader = new Uint8Array(4)
+  new DataView(overHeader.buffer).setUint32(0, 65, true)
+  oversizeDecoder.push(overHeader)
+  assert.equal(oversizeDecoderErrors[0]?.code, "PAYLOAD_TOO_LARGE")
+  assert.throws(() => encodeNativeMessageFrame({ text: "x".repeat(200) }, 64), { code: "PAYLOAD_TOO_LARGE" })
+
+  // 3. Stream-backed Native Host Port <-> broker.attachNative <-> MCP JSON-RPC 2.0 server round-trip.
+  const broker = createBroker({
+    instance: extensionId,
+    policy: { extensionId, origins: [origin], incognito: false },
+    nativeCapabilities: ["workspace.read", "tabs.read"],
+    loadGrants: async () => undefined,
+    saveGrants: async () => undefined,
+    workspace: async () => "Native Host Workspace",
+    setWorkspace: async () => undefined,
+    activeTab: async () => 7,
+    authorizeOrigin: async (target) => target === origin,
+    preparePage: async () => "document-one",
+    listTabs: async () => [{ tabId: 7, url: `${origin}/workspace`, title: "Home", active: true }],
+  })
+  t.after(() => broker.close())
+
+  const brokerRx = new Set<(chunk: Uint8Array) => void>()
+  const hostRx = new Set<(chunk: Uint8Array) => void>()
+  const brokerClose = new Set<() => void>()
+  const hostClose = new Set<() => void>()
+  const brokerPort = createNativeHostPort({
+    write: (frame) => {
+      queueMicrotask(() => {
+        for (const fn of hostRx) fn(frame)
+      })
+    },
+    onData: (fn) => {
+      brokerRx.add(fn)
+      return () => brokerRx.delete(fn)
+    },
+    onClose: (fn) => {
+      brokerClose.add(fn)
+      return () => brokerClose.delete(fn)
+    },
+    close: () => {
+      queueMicrotask(() => {
+        for (const fn of hostClose) fn()
+      })
+    },
+  })
+  const hostPort = createNativeHostPort({
+    write: (frame) => {
+      queueMicrotask(() => {
+        for (const fn of brokerRx) fn(frame)
+      })
+    },
+    onData: (fn) => {
+      hostRx.add(fn)
+      return () => hostRx.delete(fn)
+    },
+    onClose: (fn) => {
+      hostClose.add(fn)
+      return () => hostClose.delete(fn)
+    },
+    close: () => {
+      queueMicrotask(() => {
+        for (const fn of brokerClose) fn()
+      })
+    },
+  })
+  broker.attachNative(brokerPort, "com.example.local_mcp")
+  const hostClient = createClient({ connect: () => hostPort, timeoutMs: 1_000 })
+  t.after(() => hostClient.close())
+
+  const mcpServer = createMcpBrowserAgentServer((method, params, opts) => hostClient.request(method, params as never, opts), {
+    name: "test-mcp-bridge",
+    version: "1.0.0",
+  })
+
+  const initResp = await mcpServer.handleMessage({ jsonrpc: "2.0", id: 1, method: "initialize" })
+  assert.equal((initResp?.result?.serverInfo as { name: string }).name, "test-mcp-bridge")
+  assert.equal(await mcpServer.handleMessage({ jsonrpc: "2.0", method: "notifications/initialized" }), null)
+  assert.deepEqual(await mcpServer.handleMessage({ jsonrpc: "2.0", id: "p1", method: "ping" }), {
+    jsonrpc: "2.0",
+    id: "p1",
+    result: {},
+  })
+
+  const listResp = await mcpServer.handleMessage({ jsonrpc: "2.0", id: 2, method: "tools/list" })
+  assert.equal((listResp?.result?.tools as unknown[]).length, 18)
+
+  const wsResp = await mcpServer.handleMessage({
+    jsonrpc: "2.0",
+    id: 3,
+    method: "tools/call",
+    params: { name: "browser_workspace_get", arguments: {} },
+  })
+  assert.equal(wsResp?.result?.isError, false)
+  assert.deepEqual(JSON.parse((wsResp?.result?.content as Array<{ text: string }>)[0].text), {
+    name: "Native Host Workspace",
+  })
+
+  const tabsResp = await mcpServer.handleMessage({
+    jsonrpc: "2.0",
+    id: 4,
+    method: "tools/call",
+    params: { name: "browser_tabs_list", arguments: {} },
+  })
+  assert.equal(tabsResp?.result?.isError, false)
+  assert.deepEqual(JSON.parse((tabsResp?.result?.content as Array<{ text: string }>)[0].text), {
+    tabs: [{ tabId: 7, origin, title: "Home", active: true }],
+    truncated: false,
+  })
+
+  const badInputResp = await mcpServer.handleMessage({
+    jsonrpc: "2.0",
+    id: 5,
+    method: "tools/call",
+    params: { name: "browser_tabs_open", arguments: { url: "https://example.test/" } },
+  })
+  assert.equal(badInputResp?.result?.isError, true)
+  assert.equal(JSON.parse((badInputResp?.result?.content as Array<{ text: string }>)[0].text).code, "INVALID_INPUT")
+
+  const unknownMethod = await mcpServer.handleMessage({ jsonrpc: "2.0", id: 6, method: "resources/list" })
+  assert.equal(unknownMethod?.error?.code, -32601)
+  const invalidReq = await mcpServer.handleMessage("not-an-object")
+  assert.equal(invalidReq?.error?.code, -32600)
 })

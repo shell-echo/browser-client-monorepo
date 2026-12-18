@@ -341,7 +341,9 @@ try {
       const allowedFixturePaths = [
         "/",
         "/editor",
+        "/agent",
         "/fixture.js",
+        "/agent-fixture.js",
         "/sdk/client.mts",
         "/sdk/protocol.mts",
         "/sdk/browser-agent.mts",

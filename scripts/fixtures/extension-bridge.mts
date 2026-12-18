@@ -12,6 +12,24 @@ const editorHtml = `<!doctype html>
 <label for="editor">Draft</label>
 <textarea id="editor" data-browser-client-editor="plain-text-fixture">Alpha beta gamma</textarea>
 </main><script type="module" src="/fixture.js"></script></body></html>`
+const agentHtml = `<!doctype html>
+<html lang="en"><head><meta charset="utf-8"><title>Agent primitives fixture</title></head>
+<body><main><h1>Agent primitives fixture</h1>
+<label for="query">Query</label><input id="query" type="text" value="">
+<label for="secret">Secret</label><input id="secret" type="password" value="hidden-secret">
+<button id="trigger" type="button">Run workflow</button>
+<button id="ephemeral" type="button">Temporary step</button>
+<button id="publish" type="button">Publish</button>
+<p id="status">Idle</p>
+<div data-browser-client-sensitive>Vault token 998877</div>
+</main><script type="module" src="/fixture.js"></script><script type="module" src="/agent-fixture.js"></script></body></html>`
+const agentScript = `document.getElementById("trigger")?.addEventListener("click", () => {
+  setTimeout(() => {
+    const status = document.getElementById("status")
+    if (status) status.textContent = "Async action complete"
+    document.getElementById("ephemeral")?.remove()
+  }, 80)
+})`
 const fixture = `import { createClient, chromeTransport } from "/sdk/client.mts";
 window.__bridgeTest = {
   client: null, access: [], values: [],
@@ -36,14 +54,14 @@ const server = createServer((request, response) => {
     const path = new URL(request.url ?? "/", `http://127.0.0.1:${port}`).pathname
     response.setHeader("Cache-Control", "no-store")
     response.setHeader("Content-Security-Policy", "default-src 'self'; script-src 'self'; object-src 'none'")
-    if (path === "/" || path === "/editor") {
+    if (path === "/" || path === "/editor" || path === "/agent") {
       response.setHeader("Content-Type", "text/html; charset=utf-8")
-      response.end(path === "/editor" ? editorHtml : html)
+      response.end(path === "/editor" ? editorHtml : path === "/agent" ? agentHtml : html)
       return
     }
-    if (path === "/fixture.js") {
+    if (path === "/fixture.js" || path === "/agent-fixture.js") {
       response.setHeader("Content-Type", "text/javascript; charset=utf-8")
-      response.end(fixture)
+      response.end(path === "/agent-fixture.js" ? agentScript : fixture)
       return
     }
     if (path === "/favicon.ico") {

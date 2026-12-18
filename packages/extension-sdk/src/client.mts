@@ -7,14 +7,16 @@ export type {
   EditorWriteInput,
   EditorWriteResult,
 } from "@browser-client/browser-agent"
-import { validEditorWriteInput } from "@browser-client/browser-agent"
+import { isBrowserNativeHostName, validEditorWriteInput } from "@browser-client/browser-agent"
 import {
   boundedJson,
   BridgeError,
+  createNativeMessageDecoder,
   decodeResult,
   decodeSnapshot,
   editorMethod,
   editorWriteMethod,
+  encodeNativeMessageFrame,
   identifier,
   PORT_NAME,
   record,
@@ -25,11 +27,28 @@ import type { Json, Method, Methods, Port, Topic } from "./protocol.mts"
 export { BridgeError } from "./protocol.mts"
 export type {
   AccessRequest,
+  BrowserControlPauseResult,
+  BrowserControlRevokeAllResult,
+  BrowserControlState,
+  BrowserElementTarget,
+  BrowserSessionActivity,
+  BrowserSiteAllowResult,
+  BrowserSiteOriginsResult,
+  BrowserSiteRevokeResult,
+  BrowserTabFocusResult,
+  BrowserTabOpenResult,
+  BrowserTabsListResult,
+  BrowserTabSummary,
+  BrowserWaitCondition,
+  BrowserWaitResult,
   Capability,
+  InteractiveElementSnapshot,
   PageAction,
   PageActionResult,
   PageInfo,
+  PageInteractiveSnapshot,
   PageObservation,
+  PageObserveOptions,
   PageScreenshot,
   PageViewport,
 } from "./protocol.mts"
@@ -90,6 +109,7 @@ const DIAGNOSTIC_ERROR_CODES = new Set([
   "EDITOR_NOT_READY",
   "EDITOR_RESULT_UNKNOWN",
   "EDITOR_WRITE_DECLINED",
+  "ELEMENT_STALE",
   "EXPIRED",
   "FORBIDDEN",
   "INTERNAL",
@@ -100,6 +120,7 @@ const DIAGNOSTIC_ERROR_CODES = new Set([
   "NO_TEXT_TARGET",
   "PAGE_CHANGED",
   "PAGE_UNAVAILABLE",
+  "PAUSED",
   "PAYLOAD_TOO_LARGE",
   "PROTOCOL",
   "RATE_LIMITED",
@@ -431,7 +452,7 @@ export function createClient(options: ClientOptions) {
           info.version !== VERSION ||
           !identifier(info.epoch) ||
           typeof info.instance !== "string" ||
-          !["ui", "web"].includes(String(info.context))
+          !["ui", "web", "native"].includes(String(info.context))
         )
           throw new BridgeError("PROTOCOL", "Extension protocol negotiation failed")
         if (!port || getState() === "closed") throw new BridgeError("DISCONNECTED", "Extension disconnected during negotiation")
@@ -657,5 +678,112 @@ export function chromeTransport(extensionId?: string): () => Port {
       }
     })
     return port
+  }
+}
+
+/**
+ * Connect from a Chrome extension background / page to a registered Chrome
+ * Native Messaging host (requires explicit `"nativeMessaging"` permission and
+ * host manifest configured by the downstream extension).
+ */
+export function nativeMessagingTransport(hostName: string): () => Port {
+  if (!isBrowserNativeHostName(hostName)) throw new BridgeError("CONFIGURATION", "Enter a valid Native Messaging host name")
+  return () => {
+    const runtime = (
+      globalThis as unknown as { chrome?: { runtime?: { connectNative?: (name: string) => Port; lastError?: unknown } } }
+    ).chrome?.runtime
+    if (!runtime?.connectNative) throw new BridgeError("UNAVAILABLE", "Chrome Native Messaging is unavailable in this context")
+    const port = runtime.connectNative(hostName)
+    port.onDisconnect.addListener(() => {
+      try {
+        void runtime.lastError
+      } catch {
+        /* Host exited or extension reloaded. */
+      }
+    })
+    return port
+  }
+}
+
+export interface NativeHostStreamIo {
+  write(frame: Uint8Array): void
+  onData(listener: (chunk: Uint8Array) => void): () => void
+  onClose?(listener: () => void): () => void
+  close?(): void
+  maxBytes?: number
+}
+
+/**
+ * Wrap any raw byte stream (such as a Native Messaging host's stdin/stdout) as
+ * a bounded `Port` compatible with `createClient` and `broker.attachNative`.
+ */
+export function createNativeHostPort(io: NativeHostStreamIo): Port {
+  const messageListeners = new Set<(message: unknown) => void>()
+  const disconnectListeners = new Set<() => void>()
+  let closed = false
+
+  function closePort() {
+    if (closed) return
+    closed = true
+    stopData()
+    stopClose?.()
+    try {
+      io.close?.()
+    } catch {
+      /* Ignore stream close errors. */
+    }
+    for (const listener of [...disconnectListeners]) {
+      try {
+        listener()
+      } catch {
+        /* Listener errors cannot break teardown. */
+      }
+    }
+  }
+
+  const decoder = createNativeMessageDecoder(
+    (message) => {
+      if (closed) return
+      for (const listener of [...messageListeners]) {
+        try {
+          listener(message)
+        } catch {
+          /* Listener errors cannot break framing. */
+        }
+      }
+    },
+    {
+      maxBytes: io.maxBytes,
+      onError: () => closePort(),
+    },
+  )
+
+  const stopData = io.onData((chunk) => decoder.push(chunk))
+  const stopClose = io.onClose?.(() => closePort())
+
+  return {
+    postMessage(message) {
+      if (closed) throw new BridgeError("DISCONNECTED", "Native host port is closed")
+      io.write(encodeNativeMessageFrame(message, io.maxBytes))
+    },
+    disconnect() {
+      closePort()
+    },
+    onMessage: {
+      addListener(listener) {
+        messageListeners.add(listener)
+      },
+      removeListener(listener) {
+        messageListeners.delete(listener)
+      },
+    },
+    onDisconnect: {
+      addListener(listener) {
+        disconnectListeners.add(listener)
+      },
+      removeListener(listener) {
+        disconnectListeners.delete(listener)
+      },
+    },
   }
 }

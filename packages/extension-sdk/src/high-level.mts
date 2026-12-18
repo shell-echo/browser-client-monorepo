@@ -9,7 +9,7 @@ import type {
 import { BridgeError, createClient } from "./client.mts"
 import type { BridgeClient, ClientOptions } from "./client.mts"
 import { editorMethod, editorWriteMethod } from "./protocol.mts"
-import type { Capability, Json, Method } from "./protocol.mts"
+import type { Capability, Json, Method, Methods } from "./protocol.mts"
 
 export type BridgeErrorCategory =
   | "authorization"
@@ -36,8 +36,25 @@ export interface ClassifiedBridgeError {
   requiresApproval: boolean
 }
 
-const SIDE_EFFECT_PAGE_METHODS = new Set<Method>(["page.click", "page.scroll", "page.type", "page.keypress", "page.navigate"])
-const MUTATING_CONTROL_METHODS = new Set<Method>(["workspace.set", "access.decide", "access.revoke", "editor.write.decide"])
+const SIDE_EFFECT_PAGE_METHODS = new Set<Method>([
+  "page.click",
+  "page.scroll",
+  "page.type",
+  "page.keypress",
+  "page.navigate",
+  "tabs.focus",
+  "tabs.open",
+])
+const MUTATING_CONTROL_METHODS = new Set<Method>([
+  "workspace.set",
+  "access.decide",
+  "access.revoke",
+  "editor.write.decide",
+  "sites.allow",
+  "sites.revoke",
+  "control.pause",
+  "control.revokeAll",
+])
 const AMBIGUOUS_OUTCOME_CODES = new Set(["EDITOR_RESULT_UNKNOWN", "TIMEOUT", "CANCELLED", "DISCONNECTED", "CLOSED", "PROTOCOL"])
 const MAX_TIMEOUT_MS = 2_147_483_647
 
@@ -102,6 +119,7 @@ export function classifyBridgeError(error: unknown, context: BridgeErrorContext 
     case "NOT_AUTHORIZED":
     case "FORBIDDEN":
     case "EXPIRED":
+    case "PAUSED":
       return {
         category: "authorization",
         code,
@@ -124,6 +142,7 @@ export function classifyBridgeError(error: unknown, context: BridgeErrorContext 
     case "SELECTION_CONFLICT":
     case "DOCUMENT_CHANGED":
     case "PAGE_CHANGED":
+    case "ELEMENT_STALE":
     case "DUPLICATE":
       return {
         category: "conflict",
@@ -440,26 +459,65 @@ export function createBrowserAgentClient(source: ClientOptions | BridgeClient) {
     },
 
     page: {
-      read(params: { tabId?: number } = {}, options?: RequestCallOptions) {
+      read(params: Methods["page.read"]["params"] = {}, options?: RequestCallOptions) {
         return raw.request("page.read", params, options)
       },
-      observe(params: { tabId?: number; includeScreenshot?: boolean } = {}, options?: RequestCallOptions) {
+      observe(params: Methods["page.observe"]["params"] = {}, options?: RequestCallOptions) {
         return raw.request("page.observe", params, options)
       },
-      click(params: { x: number; y: number; confirm?: boolean }, options?: RequestCallOptions) {
+      click(params: Methods["page.click"]["params"], options?: RequestCallOptions) {
         return raw.request("page.click", params, options)
       },
-      scroll(params: { deltaX: number; deltaY: number }, options?: RequestCallOptions) {
+      scroll(params: Methods["page.scroll"]["params"], options?: RequestCallOptions) {
         return raw.request("page.scroll", params, options)
       },
-      type(params: { text: string; replace?: boolean }, options?: RequestCallOptions) {
+      type(params: Methods["page.type"]["params"], options?: RequestCallOptions) {
         return raw.request("page.type", params, options)
       },
-      keypress(params: { key: string; confirm?: boolean }, options?: RequestCallOptions) {
+      keypress(params: Methods["page.keypress"]["params"], options?: RequestCallOptions) {
         return raw.request("page.keypress", params, options)
       },
-      navigate(params: { url: string; confirm: true }, options?: RequestCallOptions) {
+      navigate(params: Methods["page.navigate"]["params"], options?: RequestCallOptions) {
         return raw.request("page.navigate", params, options)
+      },
+      wait(params: Methods["page.wait"]["params"], options?: RequestCallOptions) {
+        return raw.request("page.wait", params, options)
+      },
+    },
+
+    tabs: {
+      list(options?: RequestCallOptions) {
+        return raw.request("tabs.list", {}, options)
+      },
+      focus(params: Methods["tabs.focus"]["params"], options?: RequestCallOptions) {
+        return raw.request("tabs.focus", params, options)
+      },
+      open(params: Methods["tabs.open"]["params"], options?: RequestCallOptions) {
+        return raw.request("tabs.open", params, options)
+      },
+    },
+
+    sites: {
+      list(options?: RequestCallOptions) {
+        return raw.request("sites.list", {}, options)
+      },
+      allow(origin: string, options?: RequestCallOptions) {
+        return raw.request("sites.allow", { origin }, options)
+      },
+      revoke(origin: string, options?: RequestCallOptions) {
+        return raw.request("sites.revoke", { origin }, options)
+      },
+    },
+
+    control: {
+      state(options?: RequestCallOptions) {
+        return raw.request("control.state", {}, options)
+      },
+      pause(paused: boolean, options?: RequestCallOptions) {
+        return raw.request("control.pause", { paused }, options)
+      },
+      revokeAll(options?: RequestCallOptions) {
+        return raw.request("control.revokeAll", {}, options)
       },
     },
 

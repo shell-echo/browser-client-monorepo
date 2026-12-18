@@ -199,6 +199,216 @@ export async function verifyExtensionBridge({
     await disposablePopup.locator("[data-extension-id]").waitFor()
     await disposablePopup.close()
     assert.deepEqual(await site.evaluate(() => window.__bridgeTest!.client!.request("workspace.get", {})), { name: updated })
+
+    // Verify Phase 1 Agent primitives (interactive snapshot, ref targeting, ELEMENT_STALE, and page.wait) in real Chromium.
+    const agentSite = await context.newPage()
+    try {
+      await agentSite.goto(`${fixtureOrigin}/agent`)
+      await until(() => agentSite.evaluate(() => Boolean(window.__bridgeTest)), "Agent primitives fixture ready")
+      await agentSite.evaluate((id) => window.__bridgeTest!.connect(id), extensionId)
+      await agentSite.evaluate(() =>
+        window.__bridgeTest!.client!.request("access.request", {
+          capabilities: ["page.observe", "page.click", "page.type", "page.wait", "tabs.read", "tabs.control"],
+        }),
+      )
+      await options.getByRole("button", { name: "Allow this page", exact: true }).click()
+      await until(
+        () => agentSite.evaluate(() => window.__bridgeTest!.access.includes("tabs.control")),
+        "Agent primitives approval",
+      )
+      const observed = await agentSite.evaluate(() =>
+        window.__bridgeTest!.client!.request("page.observe", { includeScreenshot: false, includeSnapshot: true }),
+      )
+      assert(observed.snapshot, "Expected interactive snapshot in real Chromium")
+      assert(observed.snapshot.suppressedCount >= 1, "Password input must be suppressed from snapshot")
+      assert(
+        !observed.snapshot.elements.some((item) => item.name === "Secret"),
+        "Sensitive password input must never appear in snapshot elements",
+      )
+      const snapshotId = observed.snapshot.snapshotId
+      const queryEl = observed.snapshot.elements.find((item) => item.name === "Query" && item.role === "textbox")
+      const triggerEl = observed.snapshot.elements.find((item) => item.name === "Run workflow" && item.role === "button")
+      const ephemeralEl = observed.snapshot.elements.find((item) => item.name === "Temporary step" && item.role === "button")
+      const publishEl = observed.snapshot.elements.find((item) => item.name === "Publish" && item.role === "button")
+      assert(queryEl && triggerEl && ephemeralEl && publishEl, "Expected all fixture controls in interactive snapshot")
+      assert.equal(publishEl.requiresConfirmation, true, "Publish button must flag requiresConfirmation")
+
+      const typed = await agentSite.evaluate(
+        ({ id, ref }) =>
+          window.__bridgeTest!.client!.request("page.type", {
+            target: { snapshotId: id, ref },
+            text: "Real ref typing",
+            replace: true,
+          }),
+        { id: snapshotId, ref: queryEl.ref },
+      )
+      assert.equal(typed.accepted, true)
+      assert.equal(typed.ref, queryEl.ref)
+      assert.equal(await agentSite.locator("#query").inputValue(), "Real ref typing")
+
+      assert.equal(
+        await agentSite.evaluate(
+          async ({ id, ref }) => {
+            try {
+              await window.__bridgeTest!.client!.request("page.click", { target: { snapshotId: id, ref } })
+              return "UNEXPECTED_SUCCESS"
+            } catch (error) {
+              return (error as { code: string }).code
+            }
+          },
+          { id: snapshotId, ref: publishEl.ref },
+        ),
+        "CONFIRMATION_REQUIRED",
+        "High-impact ref click must require confirm=true",
+      )
+
+      const clicked = await agentSite.evaluate(
+        ({ id, ref }) => window.__bridgeTest!.client!.request("page.click", { target: { snapshotId: id, ref } }),
+        { id: snapshotId, ref: triggerEl.ref },
+      )
+      assert.equal(clicked.accepted, true)
+      assert.equal(clicked.ref, triggerEl.ref)
+
+      const waitedText = await agentSite.evaluate(() =>
+        window.__bridgeTest!.client!.request("page.wait", { kind: "text", text: "Async action complete", timeoutMs: 2_000 }),
+      )
+      assert.equal(waitedText.matched, true)
+
+      assert.equal(
+        await agentSite.evaluate(async () => {
+          try {
+            await window.__bridgeTest!.client!.request("page.wait", {
+              kind: "text",
+              text: "Vault token 998877",
+              timeoutMs: 150,
+            })
+            return "UNEXPECTED_SUCCESS"
+          } catch (error) {
+            return (error as { code: string }).code
+          }
+        }),
+        "TIMEOUT",
+        "page.wait must never match text inside sensitive subtrees",
+      )
+
+      const waitedDetached = await agentSite.evaluate(
+        ({ id, ref }) =>
+          window.__bridgeTest!.client!.request("page.wait", {
+            kind: "ref",
+            snapshotId: id,
+            ref,
+            state: "detached",
+            timeoutMs: 1_000,
+          }),
+        { id: snapshotId, ref: ephemeralEl.ref },
+      )
+      assert.equal(waitedDetached.matched, true)
+
+      assert.equal(
+        await agentSite.evaluate(
+          async ({ id, ref }) => {
+            try {
+              await window.__bridgeTest!.client!.request("page.click", { target: { snapshotId: id, ref } })
+              return "UNEXPECTED_SUCCESS"
+            } catch (error) {
+              return (error as { code: string }).code
+            }
+          },
+          { id: snapshotId, ref: ephemeralEl.ref },
+        ),
+        "ELEMENT_STALE",
+        "Clicking a detached snapshot ref must fail with ELEMENT_STALE",
+      )
+
+      // Verify Phase 2 controlled multi-tab & site-permission isolation in real Chromium.
+      assert.equal(
+        await agentSite.evaluate(async () => {
+          try {
+            await window.__bridgeTest!.client!.request("sites.list", {})
+            return "UNEXPECTED_SUCCESS"
+          } catch (error) {
+            return (error as { code: string }).code
+          }
+        }),
+        "FORBIDDEN",
+        "Web clients must not access trusted UI site permission controls",
+      )
+      assert.equal(
+        await agentSite.evaluate(async () => {
+          try {
+            await window.__bridgeTest!.client!.request("tabs.open", { url: "https://example.com/", confirm: true })
+            return "UNEXPECTED_SUCCESS"
+          } catch (error) {
+            return (error as { code: string }).code
+          }
+        }),
+        "FORBIDDEN",
+        "Web clients must not open cross-origin tabs",
+      )
+      const listedTabs = await agentSite.evaluate(() => window.__bridgeTest!.client!.request("tabs.list", {}))
+      assert(listedTabs.tabs.length >= 1, "Expected at least one same-origin fixture tab")
+      assert(
+        listedTabs.tabs.every((tab) => tab.origin === fixtureOrigin),
+        "Web tabs.list must only return tabs on the approved origin",
+      )
+      const opened = await agentSite.evaluate(
+        (url) => window.__bridgeTest!.client!.request("tabs.open", { url, active: false, confirm: true }),
+        `${fixtureOrigin}/agent`,
+      )
+      assert.equal(opened.accepted, true)
+      assert.equal(opened.origin, fixtureOrigin)
+      try {
+        const focused = await agentSite.evaluate(
+          (tabId) => window.__bridgeTest!.client!.request("tabs.focus", { tabId }),
+          opened.tabId,
+        )
+        assert.equal(focused.accepted, true)
+        assert.equal(focused.tabId, opened.tabId)
+        await options.getByRole("button", { name: "Refresh authorized tabs", exact: true }).click()
+        await options.getByRole("region", { name: "Authorized tabs" }).waitFor()
+
+        // Verify Phase 3 Active session controls (Pause / Resume / Revoke all) in real Chromium.
+        await options.getByRole("button", { name: "Pause agent", exact: true }).click()
+        await options.getByRole("button", { name: "Resume agent", exact: true }).waitFor()
+        assert.equal(
+          await agentSite.evaluate(async () => {
+            try {
+              await window.__bridgeTest!.client!.request("page.observe", { includeScreenshot: false })
+              return "UNEXPECTED_SUCCESS"
+            } catch (error) {
+              return (error as { code: string }).code
+            }
+          }),
+          "PAUSED",
+          "Pausing agent in extension UI must block active web SDK calls with PAUSED",
+        )
+        await options.getByRole("button", { name: "Resume agent", exact: true }).click()
+        await options.getByRole("button", { name: "Pause agent", exact: true }).waitFor()
+        const resumed = await agentSite.evaluate(() =>
+          window.__bridgeTest!.client!.request("page.observe", { includeScreenshot: false }),
+        )
+        assert.equal(resumed.page.title, "Agent primitives fixture")
+
+        await options.getByRole("button", { name: "Revoke all", exact: true }).click()
+        await until(
+          async () =>
+            await agentSite.evaluate(async () => {
+              try {
+                await window.__bridgeTest!.client!.request("page.observe", { includeScreenshot: false })
+                return false
+              } catch (error) {
+                const code = (error as { code?: string }).code
+                return code === "NOT_AUTHORIZED" || code === "DISCONNECTED"
+              }
+            }),
+          "Revoke all ends active agent grants",
+        )
+      } finally {
+        await options.evaluate((tabId) => chrome.tabs.remove(tabId).catch(() => undefined), opened.tabId)
+      }
+    } finally {
+      await agentSite.close()
+    }
   } finally {
     await site.close()
     await panel.close()

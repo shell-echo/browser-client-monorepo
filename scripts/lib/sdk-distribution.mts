@@ -464,10 +464,10 @@ import { createPagePrivacyPolicy } from "@browser-client/extension-sdk/page-poli
 import { createMemoryBridgeHarness } from "@browser-client/extension-sdk/testing"
 
 assert.equal(browserAgentDescriptor.apiVersion, ${browserAgentDescriptor.apiVersion})
-assert.equal(browserAgentCapabilities.length, 13)
+assert.equal(browserAgentCapabilities.length, 16)
 assert.equal(editorLimits.inputChars, 4096)
-assert.equal(createMcpBrowserAgentTools().length, 14)
-assert.equal(createOpenAiBrowserAgentTools().length, 14)
+assert.equal(createMcpBrowserAgentTools().length, 18)
+assert.equal(createOpenAiBrowserAgentTools().length, 18)
 assert.equal(typeof createClient, "function")
 assert.equal(VERSION, ${PROTOCOL_VERSION})
 assert.equal(typeof createBroker, "function")

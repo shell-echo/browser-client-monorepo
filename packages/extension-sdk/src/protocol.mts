@@ -1,8 +1,18 @@
 import {
   browserAgentCapabilities,
+  browserNativeLimits,
+  browserSnapshotLimits,
+  browserTabsLimits,
   isBrowserClickCoordinate,
+  isBrowserDynamicOrigin,
+  isBrowserElementRef,
+  isBrowserElementTarget,
   isBrowserKey,
+  isBrowserMaxElements,
   isBrowserNavigationUrl,
+  isBrowserSnapshotId,
+  isBrowserTabId,
+  isBrowserWaitCondition,
 } from "@browser-client/browser-agent"
 import {
   editorDigest,
@@ -17,6 +27,21 @@ import {
   validEditorWriteInput,
 } from "@browser-client/browser-agent"
 import type {
+  BrowserAgentCapability,
+  BrowserControlPauseResult,
+  BrowserControlRevokeAllResult,
+  BrowserControlState,
+  BrowserElementTarget,
+  BrowserSessionActivity,
+  BrowserSiteAllowResult,
+  BrowserSiteOriginsResult,
+  BrowserSiteRevokeResult,
+  BrowserTabFocusResult,
+  BrowserTabOpenResult,
+  BrowserTabsListResult,
+  BrowserTabSummary,
+  BrowserWaitCondition,
+  BrowserWaitResult,
   EditorContent,
   EditorAdapterDescriptor,
   EditorReference,
@@ -25,8 +50,9 @@ import type {
   EditorWriteApproval,
   EditorWriteInput,
   EditorWriteResult,
+  InteractiveElementSnapshot,
+  PageInteractiveSnapshot,
 } from "@browser-client/browser-agent"
-import type { BrowserAgentCapability } from "@browser-client/browser-agent"
 
 export const VERSION = 1
 export const PORT_NAME = "browser-client/v1"
@@ -69,17 +95,23 @@ export interface PageScreenshot {
   pixelRatio: number
   mimeType: "image/jpeg" | "image/png"
 }
+export interface PageObserveOptions {
+  includeSnapshot?: boolean
+  maxElements?: number
+}
 export interface PageObservation {
   page: PageInfo
   viewport: PageViewport
   sensitiveFields: boolean
   screenshot?: PageScreenshot
   screenshotSuppressedReason?: "sensitive-fields" | "unavailable" | "too-large"
+  snapshot?: PageInteractiveSnapshot
 }
 export type PageAction =
   | { action: "click"; x: number; y: number; confirm?: boolean }
+  | { action: "click"; target: BrowserElementTarget; confirm?: boolean }
   | { action: "scroll"; deltaX: number; deltaY: number }
-  | { action: "type"; text: string; replace?: boolean }
+  | { action: "type"; text: string; replace?: boolean; target?: BrowserElementTarget; confirm?: boolean }
   | { action: "keypress"; key: string; confirm?: boolean }
 export interface PageActionResult {
   accepted: true
@@ -87,6 +119,25 @@ export interface PageActionResult {
   url?: string
   scrollX?: number
   scrollY?: number
+  ref?: string
+}
+export type {
+  BrowserControlPauseResult,
+  BrowserControlRevokeAllResult,
+  BrowserControlState,
+  BrowserElementTarget,
+  BrowserSessionActivity,
+  BrowserSiteAllowResult,
+  BrowserSiteOriginsResult,
+  BrowserSiteRevokeResult,
+  BrowserTabFocusResult,
+  BrowserTabOpenResult,
+  BrowserTabsListResult,
+  BrowserTabSummary,
+  BrowserWaitCondition,
+  BrowserWaitResult,
+  InteractiveElementSnapshot,
+  PageInteractiveSnapshot,
 }
 export interface AccessRequest {
   id: string
@@ -163,12 +214,31 @@ export interface Methods {
   "workspace.get": { params: Record<string, never>; result: { name: string } }
   "workspace.set": { params: { name: string }; result: { name: string } }
   "page.read": { params: { tabId?: number }; result: PageInfo }
-  "page.observe": { params: { tabId?: number; includeScreenshot?: boolean }; result: PageObservation }
-  "page.click": { params: { x: number; y: number; confirm?: boolean }; result: PageActionResult }
+  "page.observe": {
+    params: { tabId?: number; includeScreenshot?: boolean; includeSnapshot?: boolean; maxElements?: number }
+    result: PageObservation
+  }
+  "page.click": {
+    params: { x: number; y: number; confirm?: boolean } | { target: BrowserElementTarget; confirm?: boolean }
+    result: PageActionResult
+  }
   "page.scroll": { params: { deltaX: number; deltaY: number }; result: PageActionResult }
-  "page.type": { params: { text: string; replace?: boolean }; result: PageActionResult }
+  "page.type": {
+    params: { text: string; replace?: boolean; target?: BrowserElementTarget; confirm?: boolean }
+    result: PageActionResult
+  }
   "page.keypress": { params: { key: string; confirm?: boolean }; result: PageActionResult }
   "page.navigate": { params: { url: string; confirm?: boolean }; result: PageActionResult }
+  "page.wait": { params: BrowserWaitCondition; result: BrowserWaitResult }
+  "tabs.list": { params: Record<string, never>; result: BrowserTabsListResult }
+  "tabs.focus": { params: { tabId: number }; result: BrowserTabFocusResult }
+  "tabs.open": { params: { url: string; active?: boolean; confirm?: boolean }; result: BrowserTabOpenResult }
+  "sites.list": { params: Record<string, never>; result: BrowserSiteOriginsResult }
+  "sites.allow": { params: { origin: string }; result: BrowserSiteAllowResult }
+  "sites.revoke": { params: { origin: string }; result: BrowserSiteRevokeResult }
+  "control.state": { params: Record<string, never>; result: BrowserControlState }
+  "control.pause": { params: { paused: boolean }; result: BrowserControlPauseResult }
+  "control.revokeAll": { params: Record<string, never>; result: BrowserControlRevokeAllResult }
   "editor.state.read": { params: { reference?: EditorReference }; result: EditorState }
   "editor.selection.read": { params: { reference: EditorReference }; result: EditorSelection }
   "editor.content.read": { params: { reference: EditorReference }; result: EditorContent }
@@ -191,8 +261,10 @@ export type Outgoing =
   | { v: 1; kind: "result"; id: string; value: Json }
   | { v: 1; kind: "error"; id: string; code: string; message: string }
   | { v: 1; kind: "event"; topic: Topic; epoch: string; revision: number; value: Json }
-  | { v: 1; kind: "agent.read" | "agent.observe"; id: string }
+  | { v: 1; kind: "agent.read"; id: string }
+  | { v: 1; kind: "agent.observe"; id: string; includeSnapshot?: boolean; maxElements?: number }
   | { v: 1; kind: "agent.action"; id: string; action: PageAction }
+  | { v: 1; kind: "agent.wait"; id: string; condition: BrowserWaitCondition }
   | { v: 1; kind: "agent.cancel"; id: string }
   | { v: 1; kind: "agent.editor.identity"; id: string }
   | { v: 1; kind: "agent.editor.commit"; id: string; operation: EditorCommitOperation }
@@ -200,7 +272,7 @@ export type Outgoing =
       v: 1
       kind: "agent.result"
       id: string
-      value: PageInfo | PageObservation | PageActionResult | EditorIdentity | EditorWriteResult | null
+      value: PageInfo | PageObservation | PageActionResult | BrowserWaitResult | EditorIdentity | EditorWriteResult | null
     }
   | { v: 1; kind: "agent.error"; id: string; code: string; message: string }
 
@@ -285,6 +357,10 @@ export function decodeIncoming(value: unknown): Incoming {
     case "access.pending":
     case "access.grants":
     case "editor.write.pending":
+    case "tabs.list":
+    case "sites.list":
+    case "control.state":
+    case "control.revokeAll":
       valid = empty()
       break
     case "editor.state.read":
@@ -306,17 +382,23 @@ export function decodeIncoming(value: unknown): Incoming {
       break
     case "page.observe":
       valid =
-        exact(p, ["tabId", "includeScreenshot"]) &&
+        exact(p, ["tabId", "includeScreenshot", "includeSnapshot", "maxElements"]) &&
         (p.tabId === undefined || (Number.isSafeInteger(p.tabId) && Number(p.tabId) >= 0)) &&
-        (p.includeScreenshot === undefined || typeof p.includeScreenshot === "boolean")
+        (p.includeScreenshot === undefined || typeof p.includeScreenshot === "boolean") &&
+        (p.includeSnapshot === undefined || typeof p.includeSnapshot === "boolean") &&
+        (p.maxElements === undefined || isBrowserMaxElements(p.maxElements))
       break
-    case "page.click":
+    case "page.click": {
+      const hasCoords = p.x !== undefined || p.y !== undefined
+      const hasTarget = p.target !== undefined
+      const validCoords = hasCoords && !hasTarget && isBrowserClickCoordinate(p.x) && isBrowserClickCoordinate(p.y)
+      const validTarget = hasTarget && !hasCoords && isBrowserElementTarget(p.target)
       valid =
-        exact(p, ["x", "y", "confirm"]) &&
-        isBrowserClickCoordinate(p.x) &&
-        isBrowserClickCoordinate(p.y) &&
+        exact(p, ["x", "y", "target", "confirm"]) &&
+        (validCoords || validTarget) &&
         (p.confirm === undefined || typeof p.confirm === "boolean")
       break
+    }
     case "page.scroll":
       valid =
         exact(p, ["deltaX", "deltaY"]) &&
@@ -328,10 +410,12 @@ export function decodeIncoming(value: unknown): Incoming {
       break
     case "page.type":
       valid =
-        exact(p, ["text", "replace"]) &&
+        exact(p, ["text", "replace", "target", "confirm"]) &&
         typeof p.text === "string" &&
         p.text.length <= 4_096 &&
-        (p.replace === undefined || typeof p.replace === "boolean")
+        (p.replace === undefined || typeof p.replace === "boolean") &&
+        (p.target === undefined || isBrowserElementTarget(p.target)) &&
+        (p.confirm === undefined || typeof p.confirm === "boolean")
       break
     case "page.keypress":
       valid = exact(p, ["key", "confirm"]) && isBrowserKey(p.key) && (p.confirm === undefined || typeof p.confirm === "boolean")
@@ -341,6 +425,26 @@ export function decodeIncoming(value: unknown): Incoming {
         exact(p, ["url", "confirm"]) &&
         isBrowserNavigationUrl(p.url) &&
         (p.confirm === undefined || typeof p.confirm === "boolean")
+      break
+    case "page.wait":
+      valid = isBrowserWaitCondition(p)
+      break
+    case "tabs.focus":
+      valid = exact(p, ["tabId"]) && isBrowserTabId(p.tabId)
+      break
+    case "tabs.open":
+      valid =
+        exact(p, ["url", "active", "confirm"]) &&
+        isBrowserNavigationUrl(p.url) &&
+        (p.active === undefined || typeof p.active === "boolean") &&
+        (p.confirm === undefined || typeof p.confirm === "boolean")
+      break
+    case "sites.allow":
+    case "sites.revoke":
+      valid = exact(p, ["origin"]) && isBrowserDynamicOrigin(p.origin)
+      break
+    case "control.pause":
+      valid = exact(p, ["paused"]) && typeof p.paused === "boolean"
       break
     case "access.request":
       valid =
@@ -419,11 +523,64 @@ function decodeScreenshot(value: unknown): PageScreenshot {
     fail("PROTOCOL", "Invalid screenshot response")
   return value as unknown as PageScreenshot
 }
+function decodeInteractiveElement(value: unknown): InteractiveElementSnapshot {
+  if (
+    !record(value) ||
+    !exact(value, ["ref", "role", "name", "bounds", "disabled", "checked", "focused", "requiresConfirmation"]) ||
+    !isBrowserElementRef(value.ref) ||
+    typeof value.role !== "string" ||
+    value.role.length === 0 ||
+    value.role.length > browserSnapshotLimits.maxRoleLength ||
+    typeof value.name !== "string" ||
+    value.name.length > browserSnapshotLimits.maxNameLength ||
+    !record(value.bounds) ||
+    !exact(value.bounds, ["x", "y", "width", "height"]) ||
+    !Number.isFinite(value.bounds.x) ||
+    !Number.isFinite(value.bounds.y) ||
+    !Number.isFinite(value.bounds.width) ||
+    !Number.isFinite(value.bounds.height) ||
+    Number(value.bounds.width) < 0 ||
+    Number(value.bounds.height) < 0 ||
+    (value.disabled !== undefined && typeof value.disabled !== "boolean") ||
+    (value.checked !== undefined && typeof value.checked !== "boolean") ||
+    (value.focused !== undefined && typeof value.focused !== "boolean") ||
+    (value.requiresConfirmation !== undefined && typeof value.requiresConfirmation !== "boolean")
+  )
+    fail("PROTOCOL", "Invalid interactive element snapshot")
+  return value as unknown as InteractiveElementSnapshot
+}
+function decodeInteractiveSnapshot(value: unknown): PageInteractiveSnapshot {
+  if (
+    !record(value) ||
+    !exact(value, ["snapshotId", "truncated", "suppressedCount", "elements"]) ||
+    !isBrowserSnapshotId(value.snapshotId) ||
+    typeof value.truncated !== "boolean" ||
+    !Number.isSafeInteger(value.suppressedCount) ||
+    Number(value.suppressedCount) < 0 ||
+    Number(value.suppressedCount) > 100_000 ||
+    !Array.isArray(value.elements) ||
+    value.elements.length > browserSnapshotLimits.maxElements
+  )
+    fail("PROTOCOL", "Invalid interactive snapshot response")
+  const seenRefs = new Set<string>()
+  const elements = value.elements.map((entry) => {
+    const item = decodeInteractiveElement(entry)
+    if (seenRefs.has(item.ref)) fail("PROTOCOL", "Duplicate element ref in snapshot")
+    seenRefs.add(item.ref)
+    return item
+  })
+  return {
+    snapshotId: value.snapshotId,
+    truncated: value.truncated,
+    suppressedCount: value.suppressedCount as number,
+    elements,
+  }
+}
 export function decodeObservation(value: unknown): PageObservation {
   if (
     !record(value) ||
     !boundedJson(value) ||
-    !exact(value, ["page", "viewport", "sensitiveFields", "screenshot", "screenshotSuppressedReason"])
+    !exact(value, ["page", "viewport", "sensitiveFields", "screenshot", "screenshotSuppressedReason", "snapshot"])
   )
     fail("PROTOCOL", "Invalid page observation")
   const page = decodePage(value.page)
@@ -435,20 +592,25 @@ export function decodeObservation(value: unknown): PageObservation {
     !["sensitive-fields", "unavailable", "too-large"].includes(String(value.screenshotSuppressedReason))
   )
     fail("PROTOCOL", "Invalid screenshot suppression reason")
-  return { ...value, page, viewport } as PageObservation
+  const snapshot = value.snapshot !== undefined ? decodeInteractiveSnapshot(value.snapshot) : undefined
+  return { ...value, page, viewport, ...(snapshot !== undefined ? { snapshot } : {}) } as PageObservation
 }
 export function decodeAction(value: unknown): PageAction {
   if (!record(value) || !boundedJson(value) || typeof value.action !== "string") fail("PROTOCOL", "Invalid page action")
   switch (value.action) {
-    case "click":
+    case "click": {
+      const hasCoords = value.x !== undefined || value.y !== undefined
+      const hasTarget = value.target !== undefined
+      const validCoords = hasCoords && !hasTarget && isBrowserClickCoordinate(value.x) && isBrowserClickCoordinate(value.y)
+      const validTarget = hasTarget && !hasCoords && isBrowserElementTarget(value.target)
       if (
-        !exact(value, ["action", "x", "y", "confirm"]) ||
-        !isBrowserClickCoordinate(value.x) ||
-        !isBrowserClickCoordinate(value.y) ||
+        !exact(value, ["action", "x", "y", "target", "confirm"]) ||
+        (!validCoords && !validTarget) ||
         (value.confirm !== undefined && typeof value.confirm !== "boolean")
       )
         fail("PROTOCOL", "Invalid click action")
       return value as PageAction
+    }
     case "scroll":
       if (
         !exact(value, ["action", "deltaX", "deltaY"]) ||
@@ -462,10 +624,12 @@ export function decodeAction(value: unknown): PageAction {
       return value as PageAction
     case "type":
       if (
-        !exact(value, ["action", "text", "replace"]) ||
+        !exact(value, ["action", "text", "replace", "target", "confirm"]) ||
         typeof value.text !== "string" ||
         value.text.length > 4_096 ||
-        (value.replace !== undefined && typeof value.replace !== "boolean")
+        (value.replace !== undefined && typeof value.replace !== "boolean") ||
+        (value.target !== undefined && !isBrowserElementTarget(value.target)) ||
+        (value.confirm !== undefined && typeof value.confirm !== "boolean")
       )
         fail("PROTOCOL", "Invalid type action")
       return value as PageAction
@@ -485,15 +649,33 @@ export function decodeActionResult(value: unknown): PageActionResult {
   if (
     !record(value) ||
     !boundedJson(value) ||
-    !exact(value, ["accepted", "action", "url", "scrollX", "scrollY"]) ||
+    !exact(value, ["accepted", "action", "url", "scrollX", "scrollY", "ref"]) ||
     value.accepted !== true ||
     !["click", "scroll", "type", "keypress", "navigate"].includes(String(value.action)) ||
     (value.url !== undefined && (typeof value.url !== "string" || value.url.length > 2_048)) ||
     (value.scrollX !== undefined && !Number.isFinite(value.scrollX)) ||
-    (value.scrollY !== undefined && !Number.isFinite(value.scrollY))
+    (value.scrollY !== undefined && !Number.isFinite(value.scrollY)) ||
+    (value.ref !== undefined && !isBrowserElementRef(value.ref))
   )
     fail("PROTOCOL", "Invalid action result")
   return value as unknown as PageActionResult
+}
+export function decodeWaitCondition(value: unknown): BrowserWaitCondition {
+  if (!boundedJson(value) || !isBrowserWaitCondition(value)) fail("PROTOCOL", "Invalid wait condition")
+  return value
+}
+export function decodeWaitResult(value: unknown): BrowserWaitResult {
+  if (
+    !record(value) ||
+    !boundedJson(value) ||
+    !exact(value, ["matched", "elapsedMs"]) ||
+    value.matched !== true ||
+    !Number.isSafeInteger(value.elapsedMs) ||
+    Number(value.elapsedMs) < 0 ||
+    Number(value.elapsedMs) > 60_000
+  )
+    fail("PROTOCOL", "Invalid wait result")
+  return value as unknown as BrowserWaitResult
 }
 
 function validCapabilities(value: unknown) {
@@ -676,7 +858,7 @@ export function decodeResult(method: Method, value: unknown): unknown {
         identifier(value.epoch) &&
         typeof value.instance === "string" &&
         value.instance.length <= 128 &&
-        ["ui", "web"].includes(String(value.context))
+        ["ui", "web", "native"].includes(String(value.context))
       break
     case "workspace.get":
     case "workspace.set":
@@ -692,6 +874,90 @@ export function decodeResult(method: Method, value: unknown): unknown {
     case "page.keypress":
     case "page.navigate":
       return decodeActionResult(value)
+    case "page.wait":
+      return decodeWaitResult(value)
+    case "tabs.list":
+      valid =
+        exact(value, ["tabs", "truncated"]) &&
+        typeof value.truncated === "boolean" &&
+        Array.isArray(value.tabs) &&
+        value.tabs.length <= browserTabsLimits.maxListedTabs &&
+        value.tabs.every(
+          (item) =>
+            record(item) &&
+            exact(item, ["tabId", "origin", "title", "active", "windowId"]) &&
+            isBrowserTabId(item.tabId) &&
+            editorOrigin(item.origin) &&
+            typeof item.title === "string" &&
+            item.title.length <= browserTabsLimits.maxTitleLength &&
+            typeof item.active === "boolean" &&
+            (item.windowId === undefined || isBrowserTabId(item.windowId)),
+        )
+      break
+    case "tabs.focus":
+    case "tabs.open":
+      valid =
+        exact(value, ["accepted", "tabId", "origin"]) &&
+        value.accepted === true &&
+        isBrowserTabId(value.tabId) &&
+        editorOrigin(value.origin)
+      break
+    case "sites.list":
+      valid =
+        exact(value, ["staticOrigins", "dynamicOrigins"]) &&
+        Array.isArray(value.staticOrigins) &&
+        value.staticOrigins.length <= 64 &&
+        value.staticOrigins.every(editorOrigin) &&
+        Array.isArray(value.dynamicOrigins) &&
+        value.dynamicOrigins.length <= browserTabsLimits.maxDynamicOrigins &&
+        value.dynamicOrigins.every(isBrowserDynamicOrigin)
+      break
+    case "sites.allow":
+      valid = exact(value, ["origin", "added"]) && isBrowserDynamicOrigin(value.origin) && typeof value.added === "boolean"
+      break
+    case "sites.revoke":
+      valid = exact(value, ["origin", "removed"]) && isBrowserDynamicOrigin(value.origin) && typeof value.removed === "boolean"
+      break
+    case "control.state":
+      valid =
+        exact(value, ["paused", "activeSessions", "activeGrants", "pendingRequests", "lastActivity"]) &&
+        typeof value.paused === "boolean" &&
+        record(value.activeSessions) &&
+        exact(value.activeSessions, ["web", "native", "ui"]) &&
+        Number.isSafeInteger(value.activeSessions.web) &&
+        Number(value.activeSessions.web) >= 0 &&
+        Number.isSafeInteger(value.activeSessions.native) &&
+        Number(value.activeSessions.native) >= 0 &&
+        Number.isSafeInteger(value.activeSessions.ui) &&
+        Number(value.activeSessions.ui) >= 0 &&
+        Number.isSafeInteger(value.activeGrants) &&
+        Number(value.activeGrants) >= 0 &&
+        Number.isSafeInteger(value.pendingRequests) &&
+        Number(value.pendingRequests) >= 0 &&
+        (value.lastActivity === undefined ||
+          (record(value.lastActivity) &&
+            exact(value.lastActivity, ["method", "context", "outcome", "code", "at"]) &&
+            typeof value.lastActivity.method === "string" &&
+            value.lastActivity.method.length > 0 &&
+            value.lastActivity.method.length <= 64 &&
+            ["ui", "web", "native"].includes(String(value.lastActivity.context)) &&
+            ["ok", "error"].includes(String(value.lastActivity.outcome)) &&
+            (value.lastActivity.code === undefined ||
+              (typeof value.lastActivity.code === "string" && /^[A-Z0-9_]{1,48}$/.test(value.lastActivity.code))) &&
+            Number.isSafeInteger(value.lastActivity.at) &&
+            Number(value.lastActivity.at) >= 0))
+      break
+    case "control.pause":
+      valid = exact(value, ["paused"]) && typeof value.paused === "boolean"
+      break
+    case "control.revokeAll":
+      valid =
+        exact(value, ["revokedGrants", "disconnectedSessions"]) &&
+        Number.isSafeInteger(value.revokedGrants) &&
+        Number(value.revokedGrants) >= 0 &&
+        Number.isSafeInteger(value.disconnectedSessions) &&
+        Number(value.disconnectedSessions) >= 0
+      break
     case "access.request":
       valid = exact(value, ["id", "status"]) && identifier(value.id) && ["pending", "granted"].includes(String(value.status))
       break
@@ -746,4 +1012,90 @@ export function decodeSnapshot(name: Topic, value: unknown): Json {
   )
     return value as Json
   fail("PROTOCOL", "Invalid access snapshot")
+}
+
+const nativeTextEncoder = new TextEncoder()
+const nativeTextDecoder = new TextDecoder("utf-8", { fatal: true })
+
+/**
+ * Encode a bounded JSON bridge message using Chrome Native Messaging framing
+ * (4-byte unsigned little-endian length prefix + UTF-8 JSON bytes).
+ */
+export function encodeNativeMessageFrame(message: unknown, maxBytes: number = browserNativeLimits.maxFrameBytes): Uint8Array {
+  const cap = Math.min(Math.max(1, Math.trunc(maxBytes)), MAX_BYTES)
+  if (!boundedJson(message)) fail("PAYLOAD_TOO_LARGE", "Native message exceeds bridge JSON limits")
+  const payload = nativeTextEncoder.encode(JSON.stringify(message))
+  if (payload.byteLength === 0 || payload.byteLength > cap) fail("PAYLOAD_TOO_LARGE", "Native message exceeds frame byte limit")
+  const frame = new Uint8Array(4 + payload.byteLength)
+  new DataView(frame.buffer, frame.byteOffset, 4).setUint32(0, payload.byteLength, true)
+  frame.set(payload, 4)
+  return frame
+}
+
+export interface NativeMessageDecoderOptions {
+  maxBytes?: number
+  onError?: (error: BridgeError) => void
+}
+
+/**
+ * Stateful streaming decoder for Chrome Native Messaging 4-byte LE framed JSON.
+ * Handles arbitrary chunk boundaries and fails closed on oversize or malformed frames.
+ */
+export function createNativeMessageDecoder(onMessage: (value: unknown) => void, options: NativeMessageDecoderOptions = {}) {
+  const maxBytes = Math.min(Math.max(1, Math.trunc(options.maxBytes ?? browserNativeLimits.maxFrameBytes)), MAX_BYTES)
+  let buffer = new Uint8Array(0)
+  let failed = false
+
+  function abort(code: string, message: string) {
+    failed = true
+    buffer = new Uint8Array(0)
+    const err = new BridgeError(code, message)
+    if (options.onError) options.onError(err)
+    else throw err
+  }
+
+  return {
+    push(chunk: Uint8Array) {
+      if (failed || chunk.byteLength === 0) return
+      if (buffer.byteLength + chunk.byteLength > maxBytes + 4) {
+        // Only reject immediately if we already exceed max frame + header when a single frame can't complete.
+        // Check progressively by appending only up to a safe 2x window so back-to-back valid frames work.
+        if (buffer.byteLength + chunk.byteLength > (maxBytes + 4) * 4) {
+          abort("PAYLOAD_TOO_LARGE", "Native messaging receive buffer exceeded")
+          return
+        }
+      }
+      const combined = new Uint8Array(buffer.byteLength + chunk.byteLength)
+      combined.set(buffer, 0)
+      combined.set(chunk, buffer.byteLength)
+      buffer = combined
+
+      while (!failed && buffer.byteLength >= 4) {
+        const length = new DataView(buffer.buffer, buffer.byteOffset, 4).getUint32(0, true)
+        if (length === 0 || length > maxBytes) {
+          abort("PAYLOAD_TOO_LARGE", "Native message frame length is out of bounds")
+          return
+        }
+        if (buffer.byteLength < 4 + length) return
+        const body = buffer.subarray(4, 4 + length)
+        buffer = buffer.slice(4 + length)
+        let parsed: unknown
+        try {
+          parsed = JSON.parse(nativeTextDecoder.decode(body))
+        } catch {
+          abort("PROTOCOL", "Native message frame is not valid UTF-8 JSON")
+          return
+        }
+        if (!boundedJson(parsed)) {
+          abort("PAYLOAD_TOO_LARGE", "Native message payload exceeds bridge limits")
+          return
+        }
+        onMessage(parsed)
+      }
+    },
+    reset() {
+      failed = false
+      buffer = new Uint8Array(0)
+    },
+  }
 }

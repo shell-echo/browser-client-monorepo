@@ -1,14 +1,20 @@
-import { useEffect, useRef, useState } from "react"
+import { useEffect, useRef, useState, type FormEvent } from "react"
+import { browserOriginMatchPattern, isBrowserDynamicOrigin } from "@browser-client/browser-agent"
 import {
   chromeTransport,
   createClient,
   type AccessRequest,
   type BridgeClient,
+  type BrowserControlState,
+  type BrowserTabSummary,
   type EditorWriteApproval,
   type PageInfo,
 } from "@browser-client/extension-sdk"
+import { Badge } from "@browser-client/ui/components/badge"
 import { Button } from "@browser-client/ui/components/button"
 import { Card, CardContent, CardHeader } from "@browser-client/ui/components/card"
+import { Input } from "@browser-client/ui/components/input"
+import { Label } from "@browser-client/ui/components/label"
 import { ThemeSwitcher } from "@browser-client/ui/components/theme-switcher"
 import { isExtensionContext } from "../lib/settings"
 
@@ -20,6 +26,11 @@ export function ConnectionPanel() {
   const [expandedWrites, setExpandedWrites] = useState<Record<string, boolean>>({})
   const [writeDetails, setWriteDetails] = useState<Record<string, string>>({})
   const [grants, setGrants] = useState<AccessRequest[]>([])
+  const [staticOrigins, setStaticOrigins] = useState<string[]>([])
+  const [dynamicOrigins, setDynamicOrigins] = useState<string[]>([])
+  const [siteInput, setSiteInput] = useState("")
+  const [authorizedTabs, setAuthorizedTabs] = useState<BrowserTabSummary[] | null>(null)
+  const [controlState, setControlState] = useState<BrowserControlState | null>(null)
   const [workspace, setWorkspace] = useState("")
   const [page, setPage] = useState<PageInfo | null>(null)
   const [error, setError] = useState("")
@@ -32,6 +43,8 @@ export function ConnectionPanel() {
     let grantCount = 0
     let grantRevision = -1
     let hasWrites = false
+    let hasSites = false
+    let hasControlState = false
     let refreshing = false
     let pendingSnapshot: { pending: number; grants: number; grantRevision?: number } | null = null
     const sdk = createClient({ connect: chromeTransport(), reconnect: true })
@@ -47,7 +60,9 @@ export function ConnectionPanel() {
         const revisionChanged = snapshot.grantRevision !== undefined && snapshot.grantRevision !== grantRevision
         const needGrants = snapshot.grants > 0 && (hasRequests || snapshot.grants !== grantCount || revisionChanged)
         const needWrites = snapshot.grants > 0 || hasWrites
-        const [pending, approved, pendingWrites] = await Promise.all([
+        const needSites = !hasSites
+        const needControl = !hasControlState || revisionChanged
+        const [pending, approved, pendingWrites, siteList, sessionControl] = await Promise.all([
           needRequests ? sdk.request("access.pending", {}) : Promise.resolve({ requests: [] as AccessRequest[] }),
           needGrants
             ? sdk.request("access.grants", {})
@@ -55,6 +70,8 @@ export function ConnectionPanel() {
               ? Promise.resolve({ grants: [] as AccessRequest[] })
               : Promise.resolve(null),
           needWrites ? sdk.request("editor.write.pending", {}) : Promise.resolve({ writes: [] as EditorWriteApproval[] }),
+          needSites ? sdk.request("sites.list", {}) : Promise.resolve(null),
+          needControl ? sdk.request("control.state", {}) : Promise.resolve(null),
         ])
         if (current && generation === generationRef.current) {
           hasRequests = pending.requests.length > 0
@@ -64,6 +81,15 @@ export function ConnectionPanel() {
             setGrants(approved.grants)
           }
           if (snapshot.grantRevision !== undefined) grantRevision = snapshot.grantRevision
+          if (siteList) {
+            hasSites = true
+            setStaticOrigins(siteList.staticOrigins)
+            setDynamicOrigins(siteList.dynamicOrigins)
+          }
+          if (sessionControl) {
+            hasControlState = true
+            setControlState(sessionControl)
+          }
           hasWrites = pendingWrites.writes.length > 0
           setWrites(pendingWrites.writes)
           const activeWriteIds = new Set(pendingWrites.writes.map((item) => item.id))
@@ -98,9 +124,15 @@ export function ConnectionPanel() {
         grantCount = 0
         grantRevision = -1
         hasWrites = false
+        hasSites = false
+        hasControlState = false
         if (current) {
           setRequests([])
           setGrants([])
+          setStaticOrigins([])
+          setDynamicOrigins([])
+          setAuthorizedTabs(null)
+          setControlState(null)
           setWrites([])
           setExpandedWrites({})
           setWriteDetails({})
@@ -153,6 +185,36 @@ export function ConnectionPanel() {
       if (client.current === sdk) setBusy(false)
     }
   }
+  async function authorizeSite(event: FormEvent<HTMLFormElement>) {
+    event.preventDefault()
+    const trimmed = siteInput.trim()
+    let normalized = ""
+    try {
+      normalized = new URL(trimmed).origin
+    } catch {
+      setError("Enter a valid HTTPS or localhost origin (for example https://example.com)")
+      return
+    }
+    if (!isBrowserDynamicOrigin(normalized)) {
+      setError("Dynamic site authorization supports HTTPS origins and localhost HTTP origins only")
+      return
+    }
+    const pattern = browserOriginMatchPattern(normalized)
+    await act(async (sdk, isCurrent) => {
+      const granted = await chrome.permissions.request({ origins: [pattern] })
+      if (!granted) {
+        if (isCurrent()) setError("Browser site permission request was declined")
+        return
+      }
+      await sdk.request("sites.allow", { origin: normalized })
+      const updated = await sdk.request("sites.list", {})
+      if (isCurrent()) {
+        setStaticOrigins(updated.staticOrigins)
+        setDynamicOrigins(updated.dynamicOrigins)
+        setSiteInput("")
+      }
+    })
+  }
   return (
     <Card id="connections">
       <CardHeader>
@@ -174,6 +236,69 @@ export function ConnectionPanel() {
               Approve only a website you recognize. Access belongs to this page and expires within one hour. Navigation ends
               access.
             </p>
+            <section className="space-y-2 rounded-lg border bg-muted/20 p-3" aria-label="Active session controls">
+              <div className="flex items-center justify-between gap-2">
+                <h3 className="text-xs font-medium text-foreground">Active session controls</h3>
+                <Badge variant={controlState?.paused ? "destructive" : "outline"}>
+                  {controlState?.paused ? "Paused" : "Active"}
+                </Badge>
+              </div>
+              <p className="text-xs text-muted-foreground">
+                {controlState
+                  ? `${controlState.activeSessions.web} web · ${controlState.activeSessions.native} native · ${controlState.activeGrants} grants`
+                  : "Connecting to extension broker…"}
+              </p>
+              {controlState?.lastActivity && (
+                <p className="text-xs text-muted-foreground">
+                  Last activity: <code>{controlState.lastActivity.method}</code> · {controlState.lastActivity.context} ·{" "}
+                  {controlState.lastActivity.outcome}
+                  {controlState.lastActivity.code ? ` (${controlState.lastActivity.code})` : ""}
+                </p>
+              )}
+              <div className="flex flex-wrap gap-2">
+                <Button
+                  size="sm"
+                  variant={controlState?.paused ? "default" : "outline"}
+                  disabled={busy || !controlState}
+                  onClick={() =>
+                    void act(async (sdk, isCurrent) => {
+                      await sdk.request("control.pause", { paused: !controlState?.paused })
+                      const nextState = await sdk.request("control.state", {})
+                      if (isCurrent()) setControlState(nextState)
+                    })
+                  }
+                >
+                  {controlState?.paused ? "Resume agent" : "Pause agent"}
+                </Button>
+                <Button
+                  size="sm"
+                  variant="outline"
+                  disabled={busy || !controlState}
+                  onClick={() =>
+                    void act(async (sdk, isCurrent) => {
+                      await sdk.request("control.revokeAll", {})
+                      const nextState = await sdk.request("control.state", {})
+                      if (isCurrent()) setControlState(nextState)
+                    })
+                  }
+                >
+                  Revoke all
+                </Button>
+                <Button
+                  size="sm"
+                  variant="ghost"
+                  disabled={busy || !controlState}
+                  onClick={() =>
+                    void act(async (sdk, isCurrent) => {
+                      const nextState = await sdk.request("control.state", {})
+                      if (isCurrent()) setControlState(nextState)
+                    })
+                  }
+                >
+                  Refresh status
+                </Button>
+              </div>
+            </section>
             {requests.length === 0 && <p>No pending access requests.</p>}
             {requests.map((request) => (
               <div key={request.id} className="space-y-2 rounded-lg border p-3">
@@ -304,18 +429,121 @@ export function ConnectionPanel() {
                 </Button>
               </div>
             ))}
-            <Button
-              variant="outline"
-              disabled={busy}
-              onClick={() =>
-                void act(async (sdk, isCurrent) => {
-                  const value = await sdk.request("page.read", {})
-                  if (isCurrent()) setPage(value)
-                })
-              }
-            >
-              Read selected page
-            </Button>
+            <div className="flex flex-wrap gap-2">
+              <Button
+                variant="outline"
+                disabled={busy}
+                onClick={() =>
+                  void act(async (sdk, isCurrent) => {
+                    const value = await sdk.request("page.read", {})
+                    if (isCurrent()) setPage(value)
+                  })
+                }
+              >
+                Read selected page
+              </Button>
+              <Button
+                variant="outline"
+                disabled={busy}
+                onClick={() =>
+                  void act(async (sdk, isCurrent) => {
+                    const result = await sdk.request("tabs.list", {})
+                    if (isCurrent()) setAuthorizedTabs(result.tabs)
+                  })
+                }
+              >
+                Refresh authorized tabs
+              </Button>
+            </div>
+            {authorizedTabs && (
+              <section className="space-y-2 rounded-lg border p-3" aria-label="Authorized tabs">
+                <h3 className="text-xs font-medium text-foreground">Authorized tabs ({authorizedTabs.length})</h3>
+                {authorizedTabs.length === 0 ? (
+                  <p className="text-xs text-muted-foreground">No open tabs match the authorized site list.</p>
+                ) : (
+                  <ul className="space-y-1.5">
+                    {authorizedTabs.map((tab) => (
+                      <li key={tab.tabId} className="flex items-center justify-between gap-2 text-xs">
+                        <span className="min-w-0 truncate">
+                          <span className="font-medium text-foreground">{tab.title || tab.origin}</span>
+                          <span className="text-muted-foreground">
+                            {" "}
+                            · {tab.origin}
+                            {tab.active ? " · active" : ""}
+                          </span>
+                        </span>
+                        <Button
+                          size="sm"
+                          variant="outline"
+                          disabled={busy || tab.active}
+                          onClick={() =>
+                            void act(async (sdk, isCurrent) => {
+                              await sdk.request("tabs.focus", { tabId: tab.tabId })
+                              const refreshed = await sdk.request("tabs.list", {})
+                              if (isCurrent()) setAuthorizedTabs(refreshed.tabs)
+                            })
+                          }
+                        >
+                          Focus
+                        </Button>
+                      </li>
+                    ))}
+                  </ul>
+                )}
+              </section>
+            )}
+            <section className="space-y-3 rounded-lg border p-3" aria-label="Authorized site origins">
+              <h3 className="text-xs font-medium text-foreground">Authorized site origins</h3>
+              {staticOrigins.length > 0 && (
+                <p className="text-xs break-all text-muted-foreground">Policy defaults: {staticOrigins.join(", ")}</p>
+              )}
+              {dynamicOrigins.length > 0 ? (
+                <ul className="space-y-1.5">
+                  {dynamicOrigins.map((origin) => (
+                    <li key={origin} className="flex items-center justify-between gap-2 text-xs">
+                      <code className="min-w-0 break-all">{origin}</code>
+                      <Button
+                        size="sm"
+                        variant="outline"
+                        disabled={busy}
+                        onClick={() =>
+                          void act(async (sdk, isCurrent) => {
+                            await sdk.request("sites.revoke", { origin })
+                            const updated = await sdk.request("sites.list", {})
+                            if (isCurrent()) {
+                              setStaticOrigins(updated.staticOrigins)
+                              setDynamicOrigins(updated.dynamicOrigins)
+                            }
+                          })
+                        }
+                      >
+                        Revoke site
+                      </Button>
+                    </li>
+                  ))}
+                </ul>
+              ) : (
+                <p className="text-xs text-muted-foreground">No optional site permissions granted.</p>
+              )}
+              <form onSubmit={(event) => void authorizeSite(event)} className="space-y-2">
+                <Label htmlFor="dynamic-site-origin" className="text-xs">
+                  Add site origin (optional host permission)
+                </Label>
+                <div className="flex gap-2">
+                  <Input
+                    id="dynamic-site-origin"
+                    value={siteInput}
+                    onChange={(event) => setSiteInput(event.target.value)}
+                    placeholder="https://example.com"
+                    autoComplete="off"
+                    spellCheck={false}
+                  />
+                  <Button size="sm" type="submit" disabled={busy || !siteInput.trim()}>
+                    Authorize site
+                  </Button>
+                </div>
+              </form>
+            </section>
             {page && (
               <dl className="space-y-2 break-words">
                 <dt className="font-medium">Page title</dt>

@@ -8,11 +8,14 @@ import {
   decodeEditorResult,
   decodeObservation,
   decodePage,
+  decodeWaitCondition,
+  decodeWaitResult,
   identifier,
   record,
   VERSION,
 } from "./protocol.mts"
-import type { EditorWriteResult } from "@browser-client/browser-agent"
+import { isBrowserMaxElements } from "@browser-client/browser-agent"
+import type { BrowserWaitCondition, BrowserWaitResult, EditorWriteResult } from "@browser-client/browser-agent"
 import type {
   EditorCommitOperation,
   EditorIdentity,
@@ -20,6 +23,7 @@ import type {
   PageActionResult,
   PageInfo,
   PageObservation,
+  PageObserveOptions,
   Port,
 } from "./protocol.mts"
 
@@ -27,8 +31,9 @@ export interface PageAgentHandlers {
   editorCommit?(operation: EditorCommitOperation): EditorWriteResult
   editorIdentity?(): EditorIdentity | null
   read(): PageInfo
-  observe?(signal?: AbortSignal): PageObservation | Promise<PageObservation>
+  observe?(signal?: AbortSignal, options?: PageObserveOptions): PageObservation | Promise<PageObservation>
   action?(action: PageAction, signal?: AbortSignal): PageActionResult | Promise<PageActionResult>
+  wait?(condition: BrowserWaitCondition, signal?: AbortSignal): BrowserWaitResult | Promise<BrowserWaitResult>
 }
 
 function asHandlers(value: PageAgentHandlers | (() => PageInfo)): PageAgentHandlers {
@@ -119,9 +124,53 @@ export function attachPageAgent(port: Port, value: PageAgentHandlers | (() => Pa
       return
     }
     if (value.kind === "agent.observe") {
-      if (!Object.keys(value).every((key) => ["v", "kind", "id"].includes(key)) || !handlers.observe) {
-        if (!handlers.observe) sendError(id, new BridgeError("UNSUPPORTED", "Page observation is unavailable"))
+      if (!handlers.observe) {
+        sendError(id, new BridgeError("UNSUPPORTED", "Page observation is unavailable"))
+        return
+      }
+      if (
+        !Object.keys(value).every((key) => ["v", "kind", "id", "includeSnapshot", "maxElements"].includes(key)) ||
+        (value.includeSnapshot !== undefined && typeof value.includeSnapshot !== "boolean") ||
+        (value.maxElements !== undefined && !isBrowserMaxElements(value.maxElements))
+      ) {
+        disconnect()
+        return
+      }
+      const observeOptions: PageObserveOptions | undefined =
+        value.includeSnapshot !== undefined || value.maxElements !== undefined
+          ? {
+              ...(typeof value.includeSnapshot === "boolean" ? { includeSnapshot: value.includeSnapshot } : {}),
+              ...(typeof value.maxElements === "number" ? { maxElements: value.maxElements } : {}),
+            }
+          : undefined
+      const controller = new AbortController()
+      pending.set(id, controller)
+      void Promise.resolve()
+        .then(() => {
+          if (controller.signal.aborted) throw new BridgeError("CANCELLED", "Request cancelled")
+          return handlers.observe!(controller.signal, observeOptions)
+        })
+        .then((observation) => {
+          if (controller.signal.aborted) return
+          port.postMessage({ v: VERSION, kind: "agent.result", id, value: decodeObservation(observation) })
+        })
+        .catch((reason) => {
+          if (!controller.signal.aborted) sendError(id, reason)
+        })
+        .finally(() => pending.delete(id))
+      return
+    }
+    if (value.kind === "agent.wait") {
+      if (!Object.keys(value).every((key) => ["v", "kind", "id", "condition"].includes(key)) || !handlers.wait) {
+        if (!handlers.wait) sendError(id, new BridgeError("UNSUPPORTED", "Page wait is unavailable"))
         else disconnect()
+        return
+      }
+      let condition: BrowserWaitCondition
+      try {
+        condition = decodeWaitCondition(value.condition)
+      } catch {
+        disconnect()
         return
       }
       const controller = new AbortController()
@@ -129,11 +178,11 @@ export function attachPageAgent(port: Port, value: PageAgentHandlers | (() => Pa
       void Promise.resolve()
         .then(() => {
           if (controller.signal.aborted) throw new BridgeError("CANCELLED", "Request cancelled")
-          return handlers.observe!(controller.signal)
+          return handlers.wait!(condition, controller.signal)
         })
-        .then((observation) => {
+        .then((result) => {
           if (controller.signal.aborted) return
-          port.postMessage({ v: VERSION, kind: "agent.result", id, value: decodeObservation(observation) })
+          port.postMessage({ v: VERSION, kind: "agent.result", id, value: decodeWaitResult(result) })
         })
         .catch((reason) => {
           if (!controller.signal.aborted) sendError(id, reason)

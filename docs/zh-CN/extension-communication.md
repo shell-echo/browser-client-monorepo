@@ -11,7 +11,7 @@
 3. 在扩展中核对来源、标签页和能力，选择 **Allow this page**。网站随后可以按次请求视口观察，并执行一个有界动作；文本不会自动持续上传。
 4. 修改工作区设置可看到订阅更新。在扩展中撤销、导航该文档或关闭标签页都会结束授权。**Disconnect** 仅关闭 SDK 连接，不等于撤销文档授权。
 
-弹出页的 **Open side panel** 在所选标签页旁打开同样的控制界面。**Read selected page** 需要用户主动触发，并依赖 Chrome `activeTab`；受限制的浏览器页面无法读取。控制层通过 `page.observe` 暴露视口元数据和压缩的可见标签页截图，并提供有界点击、滚动、输入、按键和确认后导航。不提供页面 HTML、cookie、任意脚本、调试器命令、网络代理或下载。检测到密码/支付类字段或 iframe 时抑制截图，SDK 不会持久化截图。动作坐标使用 CSS 视口像素。截图长边最多 1280 像素，并保留 100,000 字符的图片上限。返回的宽高是编码后图片尺寸，`pixelRatio` 是图片宽度与 CSS 视口宽度之比；图片坐标通过 `x * viewport.width / screenshot.width` 和 `y * viewport.height / screenshot.height` 换算。
+弹出页的 **Open side panel** 在所选标签页旁打开同样的控制界面。**Read selected page** 需要用户主动触发，并依赖 Chrome `activeTab`；受限制的浏览器页面无法读取。控制层通过 `page.observe` 暴露视口元数据、可选的有界交互元素快照（`includeSnapshot`，附带短 `ref` 句柄）和压缩的可见标签页截图，并提供有界点击/输入（支持坐标/聚焦或快照 `ref` 目标）、滚动、按键、声明式等待（`page.wait`）和确认后导航。不提供原始页面 HTML、cookie、任意脚本、调试器命令、网络代理或下载。敏感控件会从交互快照中省略、在 `page.wait` 文本匹配中 fail-closed，并在存在敏感字段或 iframe 时抑制截图；SDK 不会持久化截图。动作坐标使用 CSS 视口像素。截图长边最多 1280 像素，并保留 100,000 字符的图片上限。返回的宽高是编码后图片尺寸，`pixelRatio` 是图片宽度与 CSS 视口宽度之比；图片坐标通过 `x * viewport.width / screenshot.width` 和 `y * viewport.height / screenshot.height` 换算。
 
 ## 工作区设置
 
@@ -21,7 +21,7 @@
 
 ## 配置可信网站
 
-每个扩展的 `src/bridge-policy.ts` 管理自己的白名单，独立扩展种子也有自己的策略。默认只允许 `http://127.0.0.1:3000` 和 `http://localhost:3000`。自定义网站端口或生产 HTTPS 来源必须主动加入并重建扩展，不能自动信任全部注册实例或使用生产来源通配符。
+每个扩展的 `src/bridge-policy.ts` 管理自己的静态白名单，独立扩展种子也有自己的策略。默认只允许 `http://127.0.0.1:3000` 和 `http://localhost:3000`。需要网页通过 `externally_connectable` 主动连接时，自定义网站端口或生产 HTTPS 来源必须主动加入并重建扩展，不能自动信任全部注册实例或使用生产来源通配 `host_permissions`。同时，manifest 声明按需的 `optional_host_permissions`（`https://*/*`、`http://127.0.0.1/*`、`http://localhost/*`），允许用户在打包的扩展 **Connections** 界面显式按精确 origin 授权或撤销动态站点（`sites.list`、`sites.allow`、`sites.revoke`），全程无需添加静态宽泛主机权限或 Chrome `"tabs"` 权限。撤销动态站点时会移除其可选浏览器主机权限（若未与其他已允许 origin 共用模式）并立即吊销该站点的全部活跃文档授权。
 
 manifest 从策略生成 `externally_connectable.matches` 和初始 `content_scripts.matches`。Chrome 匹配模式通常比精确来源更宽，尤其是端口；路由器另外校验精确 `MessageSender.origin`、URL、顶层 frame、标签页、当前 document ID 和浏览器配置身份。匹配 manifest 本身不授予能力，浏览器权限和业务批准必须同时满足。内容脚本即使具有相同扩展 ID，也不能调用界面管理方法。
 
