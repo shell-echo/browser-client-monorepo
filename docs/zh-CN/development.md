@@ -75,13 +75,13 @@ reinit 保留这些源码、共享界面、后台路由和图标依赖。浏览�
 
 共享规则变化后执行 `pnpm check`。三种共享配置包均参与 Turbo `globalDependencies`，使相关缓存失效；根脚本使用共享 Node 预设，可单独运行 `pnpm lint:scripts`。
 
-应用 `.env*` 参与缓存输入，真实值不提交 Git。Turbo 识别 `NEXT_PUBLIC_*` / `VITE_*`，未来影响构建的服务端变量加入 `build.env`。`EXTENSION_DEV_PORT` 透传给扩展开发服务。
+应用 `.env*` 参与缓存输入，真实值不提交 Git。Turbo 识别 `NEXT_PUBLIC_*` / `VITE_*`，未来影响构建的服务端变量加入 `build.env`。`APP_INSTANCE_ID`、`APP_DEV_PORT` 与 `EXTENSION_DEV_PORT` 透传给 `dev` 开发服务。
 
 reinit 重新连接共享预设和包依赖。项目托管 TypeScript 选项与 Oxlint 规则优先于模板，差异会报告；新增上游选项、继承、环境类型和 lint 覆盖继续保留。集成位于 `scripts/lib/tooling.mts`。共享规则改配置包，框架适配改工程脚本，应用生成配置中的直接覆盖会被重建。
 
 ## 工程脚本
 
-入口、共享实现、回归测试和 `browser-tests.config.mts` 使用 `.mts`。Node.js 24 直接擦除可擦除的 TypeScript 类型运行，无需编译、loader 或生成 JavaScript。相对导入保留扩展名，类型使用 `import type`，不使用枚举、参数属性或仅 TypeScript 能解析的路径别名。
+入口、共享实现、回归测试和 `browser-tests.config.mts` 使用 `.mts`。Node.js 26 直接擦除可擦除的 TypeScript 类型运行，无需编译、loader 或生成 JavaScript。相对导入保留扩展名，类型使用 `import type`，不使用枚举、参数属性或仅 TypeScript 能解析的路径别名。
 
 共享 `@browser-client/typescript-config/node.json` 启用严格检查、NodeNext、`noEmit`、`erasableSyntaxOnly` 和 `verbatimModuleSyntax`。`scripts/tsconfig.json` 检查工程代码、测试与浏览器断言，并为 Playwright 回调提供 DOM / Chrome 类型。根编译器与 Node 类型使用独立的 `catalog:tooling`。
 
@@ -119,7 +119,7 @@ pnpm format:check    # 只检查；属于完整检查与 CI
 预设来自官方 `shadcn apply --preset b0`。Inter 通过共享包的 `@fontsource-variable/inter` 本地打包，所有客户端无需外部字体请求。执行 `pnpm exec shadcn preset resolve --json --cwd apps/admin` 可核对确实解析为 b0。reinit 保留共享源码，并从 `packages/ui/components.json` 重建应用配置。
 
 ```sh
-# 从网站解析，组件写入共享界面包
+# 在 @browser-client/ui 中执行，组件写入 packages/ui
 pnpm ui:add dialog
 
 # 页面区块在对应应用内添加
@@ -153,7 +153,7 @@ reinit 保留布局、入口、HTML、主题引导资源和共享组件。浏览
 
 `manifest.config.ts` 通过 CRXJS `defineManifest` 定义唯一 manifest。后台、弹出页、设置、侧边栏和隔离内容脚本入口分别是 `src/background.ts`、`index.html`、`options.html`、`sidepanel.html`、`src/content.ts`。CRXJS 根据 manifest 发现入口并生成资源路径，不在 `public/` 再放一份 manifest。
 
-弹出页和设置页支持 React Fast Refresh，包括共享组件和样式，普通组件编辑可保留 React 状态；后台或 manifest 变化可能重载扩展并重置状态。CRXJS 只向开发输出注入本机连接、权限和 CSP。默认端口 5174，可用 `EXTENSION_DEV_PORT=3202 pnpm dev:extension` 同步覆盖 HTTP 与 WebSocket，不要仅修改 `--port`。
+弹出页和设置页支持 React Fast Refresh，包括共享组件和样式，普通组件编辑可保留 React 状态；后台或 manifest 变化可能重载扩展并重置状态。CRXJS 只向开发输出注入本机连接、权限和 CSP。默认端口 5174，按实例覆盖使用 `APP_INSTANCE_ID=<id> APP_DEV_PORT=3202 pnpm app dev <id>`（旧写法 `EXTENSION_DEV_PORT=3202 pnpm dev:extension` 仅适用于单扩展默认组合），以同步覆盖 HTTP 与 WebSocket，不要仅修改 `--port`。
 
 执行 `pnpm --filter @browser-client/extension build` 生成生产 `apps/extension/dist`。生产不依赖开发服务，也不带 HMR 客户端；保留 `storage`、`activeTab`、`scripting`、`sidePanel`、严格 CSP 和明确来源白名单，由路由器再校验按文档授权。改策略前阅读[通信指南](extension-communication.md)。发布使用 `dist`，不能使用 `dist-dev`；生产重建后手动重载扩展。
 
@@ -167,7 +167,7 @@ reinit 保留布局、入口、HTML、主题引导资源和共享组件。浏览
 - [Vite WebSocket 配置](https://vite.dev/config/server-options.html#server-ws)
 - [shadcn/ui 单仓库](https://ui.shadcn.com/docs/monorepo)
 - [Chrome MV3 CSP](https://developer.chrome.com/docs/extensions/reference/manifest/content-security-policy)
-- [pnpm 11 配置变化](https://pnpm.io/blog/releases/11.0)
+- [pnpm 发布说明](https://pnpm.io/blog)
 - [pnpm catalogs](https://pnpm.io/catalogs)
 - [Playwright 扩展验证](https://playwright.dev/docs/chrome-extensions)
 - [TypeScript 配置继承](https://www.typescriptlang.org/tsconfig/extends.html)

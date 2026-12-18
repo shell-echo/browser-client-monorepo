@@ -7,7 +7,7 @@
 
 面向 **Next.js 网站、React 管理后台和 Chrome / Edge Manifest V3 扩展**的 TypeScript 单仓库起始项目。多个客户端共享 shadcn/ui 组件、带授权控制的扩展通信 SDK，以及可恢复的官方框架模板更新流程。
 
-[快速开始](#快速开始) · [实时演示](#实时演示) · [界面预览](#界面预览) · [浏览器 Agent 能力层](#浏览器-agent-能力层) · [应用组合](#应用组合) · [框架更新](#框架更新) · [文档](#文档)
+[快速开始](#快速开始) · [实时演示](#实时演示) · [界面预览](#界面预览) · [浏览器 Agent 能力层](#浏览器-agent-能力层) · [应用](#应用) · [框架更新](#框架更新) · [文档](#文档)
 
 ## 适合哪些需求
 
@@ -41,15 +41,22 @@
 
 ### 扩展
 
-| 工作区弹出页                                                                                    | 设置页                                                                                  |
-| ----------------------------------------------------------------------------------------------- | --------------------------------------------------------------------------------------- |
-| [![扩展工作区弹出页](docs/images/extension-workspace.png)](docs/images/extension-workspace.png) | [![扩展设置页](docs/images/extension-settings.png)](docs/images/extension-settings.png) |
+<table>
+  <tr>
+    <th width="36%">工作区弹出页</th>
+    <th width="64%">设置页</th>
+  </tr>
+  <tr>
+    <td valign="top" align="center"><a href="docs/images/extension-workspace.png"><img src="docs/images/extension-workspace.png" alt="扩展工作区弹出页" width="300" /></a></td>
+    <td valign="top"><a href="docs/images/extension-settings.png"><img src="docs/images/extension-settings.png" alt="扩展设置页" width="600" /></a></td>
+  </tr>
+</table>
 
 截图统一使用暗色主题。[完整图库与移动端布局](docs/zh-CN/previews.md)包含截图来源和尺寸说明。
 
 ## 快速开始
 
-使用 **Node.js 24 LTS** 和 **pnpm 11.25.0**，版本以[运行时配置](.tool-versions)和[根包配置](package.json)为准。已安装 mise 时，可执行 `mise install` 准备 Node。
+使用 **Node.js 26 LTS** 和 **pnpm 12.29.0**，版本以[运行时配置](.tool-versions)和[根包配置](package.json)为准。已安装 mise 时，可执行 `mise install` 准备 Node。
 
 ```sh
 git clone https://github.com/shell-echo/browser-client-monorepo.git
@@ -81,7 +88,7 @@ pnpm dev
 
 管理后台基于 shadcn 官方 [login-05](https://ui.shadcn.com/blocks/login#login-05) 和 [sidebar-08](https://ui.shadcn.com/blocks/sidebar#sidebar-08) 区块。登录操作是界面示例，尚未接入认证、受保护路由、后端或真实数据。生产托管需为 `/dashboard` 等地址配置单页应用回退。
 
-扩展在本地存储工作区偏好，并同步弹出页与设置页，处理读写失败。生产产物位于 **`apps/extension/dist`**。通信使用 `storage`、`activeTab`、`scripting`、`sidePanel`，保留严格 CSP、明确的网站白名单和隔离内容脚本。
+扩展在本地存储工作区偏好，并同步弹出页与设置页，处理读写失败。生产产物位于 **`apps/extension/dist`**。通信使用 `storage`、`activeTab`、`scripting`、`sidePanel`，保留严格 CSP、明确的网站白名单和隔离内容脚本。详见[通信与授权](docs/zh-CN/extension-communication.md)与[开发与生产配置](docs/zh-CN/development.md#浏览器扩展)。
 
 ## 浏览器 Agent 能力层
 

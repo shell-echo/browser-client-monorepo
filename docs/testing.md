@@ -74,16 +74,19 @@ The default browser regressions also cross the desktop breakpoint with Web navig
 
 Each `apps/<id>/browser-tests.config.mts` owns its instance's page titles, layouts, routes, background expectations, and application HMR edit. The root file provides optional overrides keyed by instance id. When replacing the demo pages with product screens, update this file with assertions for the actual business behavior. It is preserved across reinit, copied into browser verification workspaces, and loaded after installing the candidate's dependencies.
 
-| Configuration                  | Contract                                                                                                                                   |
-| ------------------------------ | ------------------------------------------------------------------------------------------------------------------------------------------ |
-| `web.path`, `admin.path`       | A path on the local application's origin, such as `/workspace`; external URLs are rejected                                                 |
-| `web.verify`, `admin.verify`   | Required async business checks; receive `{ page, browser, pageFor, url, runDir, errors, passed }`                                          |
-| `admin.verifyRoutes`           | Required route / navigation assertions; receives `{ pageFor, url, runDir, errors, passed }`, where `url` is Admin's origin                 |
-| `extension.verifyPage`         | Required popup / options assertions; receives `{ page, kind }`                                                                             |
-| `extension.verifyBackground`   | Required background initialization assertions; receives `{ page, until }`                                                                  |
-| `extension.verifyInteractions` | Optional settings / business interactions in development and production; receives `{ popup, options, until, runDir, profile }`             |
-| `extension.verifyPreview`      | Optional ordinary browser UI preview assertions; receives `{ page, until, runDir }`                                                        |
-| `extension.hmr`                | `{ file, update(source), verify({ page, popup }) }`; selects an extension source file, produces a real change, and waits for its UI update |
+| Configuration                                        | Contract                                                                                                                                   |
+| ---------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------ |
+| `web.path`, `admin.path`                             | A path on the local application's origin, such as `/workspace`; external URLs are rejected                                                 |
+| `web.accessibilityPaths`, `admin.accessibilityPaths` | Optional local paths included in automated accessibility checks                                                                            |
+| `web.verify`, `admin.verify`                         | Required async business checks; receive `{ page, browser, pageFor, url, runDir, errors, passed }`                                          |
+| `admin.verifyRoutes`                                 | Required route / navigation assertions; receives `{ pageFor, url, runDir, errors, passed }`, where `url` is Admin's origin                 |
+| `extension.verifyPage`                               | Required popup / options assertions; receives `{ page, kind }`                                                                             |
+| `extension.verifyBackground`                         | Required background initialization assertions; receives `{ page, until }`                                                                  |
+| `extension.verifyInteractions`                       | Optional settings / business interactions in development and production; receives `{ popup, options, until, runDir, profile }`             |
+| `extension.verifyConnections`                        | Optional communication / authorization checks in development and production                                                                |
+| `extension.communicationOrigin`                      | Optional exact local origin used during extension communication verification                                                               |
+| `extension.verifyPreview`                            | Optional ordinary browser UI preview assertions; receives `{ page, until, runDir }`                                                        |
+| `extension.hmr`                                      | `{ file, update(source), verify({ page, popup }) }`; selects an extension source file, produces a real change, and waits for its UI update |
 
 The default hooks check the Web, Admin, and Extension templates. Missing required hooks, invalid optional hooks / paths, and unchanged HMR edits fail instead of silently skipping checks. Do not replace hooks with no-ops: replace the starter assertions with meaningful business assertions. The configured Web / Admin pages and extension pages must expose the shared theme switcher. Keep the interaction and preview hooks while using the built-in extension settings templates.
 
@@ -91,7 +94,7 @@ The runners always retain theme and persistence tests, shared UI / CSS HMR, Reac
 
 ### Real reinit acceptance
 
-The **Reinit acceptance** workflow is manual (`workflow_dispatch`), separate from ordinary CI. After this workflow reaches the default branch, select it in GitHub Actions and choose **Run workflow**. It executes the same `pnpm test:reinit` command available locally; it does not commit, push, or publish anything.
+The **Reinit acceptance** workflow is manual (`workflow_dispatch`), separate from ordinary CI. After this workflow reaches the default branch, select it in GitHub Actions and choose **Run workflow** with either `reinit` (`pnpm test:reinit`) or `compositions` (`pnpm test:apps`); it does not commit, push, or publish anything.
 
 The command copies the current source into `.reinit/verification/reinit-*/workspace`, installs the current lockfile offline, adds untracked business / environment preservation probes, and runs the real `reinit --apply` with official generators and online dependency resolution. It then runs `reinit --apply --offline` and checks that generator versions and dependency decisions match the online result. Both runs include all existing candidate checks, browser gates, promotion, and final-location checks. Source snapshots verify business files, shared components, editor settings, and custom browser hooks remain unchanged. Finally, a real CLI rejection of an ESLint 9 offline receipt must preserve the temporary project's source, manifests, and lockfile. The user's original source is fingerprinted separately and must remain unchanged.
 
@@ -125,7 +128,7 @@ Application-specific unit regressions live with their instance, so removing a cl
 
 Cleanup regressions use disposable flat and multi-instance report trees. They verify retention windows, removal of expired copies / profiles, preservation of every report / log / screenshot and unlisted directory, and protection for failed, missing, malformed, mismatched, linked or locked instance data. Theme synchronization regressions cover empty, Web-only and multiple Vite compositions, seed creation, repeated synchronization, and preservation of updated seed assets through the same source-integration helper used by app add. Custom or linked destinations fail before any asset is updated. These fixtures run in `pnpm test`; they do not generate official templates, start Chromium, or clean real maintenance data.
 
-The [Security audit workflow](../.github/workflows/security-audit.yml) runs weekly and on manual dispatch. [Dependabot](../.github/dependabot.yml) maintains GitHub Actions versions. See [Dependency security](security.md#scheduled-checks) for their schedules and scope; npm dependency upgrades remain part of reinit.
+The [Security audit workflow](../.github/workflows/security-audit.yml) runs weekly and on manual dispatch. The [SDK Release workflow](../.github/workflows/sdk-release.yml) runs `pnpm check`, `pnpm audit:security`, and `pnpm sdk:pack` on `sdk-v*` tags (and manual dispatch) and publishes immutable GitHub Release tarballs from a separate job that does not check out repository code; see [Downstream upgrades](upgrading.md). [Dependabot](../.github/dependabot.yml) maintains pinned GitHub Actions versions. See [Dependency security](security.md#scheduled-checks) for their schedules and scope; npm dependency upgrades remain part of reinit.
 
 ## Extension communication acceptance
 

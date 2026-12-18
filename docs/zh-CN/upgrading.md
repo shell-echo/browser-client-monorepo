@@ -38,7 +38,7 @@
 
 ### 2. 在 pnpm 中绑定双包（防止回退到外部 registry）
 
-打包后的 `@browser-client/extension-sdk` 会在 `dependencies` 中把 `@browser-client/browser-agent` 固定为精确版本号（`X.Y.Z`）。在 pnpm 11 下不经过私有或公共 registry、直接使用本地 `.tgz` 时，必须在下游工作区根目录的 `pnpm-workspace.yaml` 中通过 `overrides` 将传递依赖也绑定到已校验的本地 `.tgz`，避免 pnpm 尝试从外部 npm registry 拉取：
+打包后的 `@browser-client/extension-sdk` 会在 `dependencies` 中把 `@browser-client/browser-agent` 固定为精确版本号（`X.Y.Z`）。在 pnpm 下不经过私有或公共 registry、直接使用本地 `.tgz` 时，必须在下游工作区根目录的 `pnpm-workspace.yaml` 中通过 `overrides` 将传递依赖也绑定到已校验的本地 `.tgz`，避免 pnpm 尝试从外部 npm registry 拉取（若下游为多包 monorepo，子包 `package.json` 使用相对自身的路径如 `file:../../vendor/...`，根目录 `overrides` 保持相对工作区根目录的路径）：
 
 ```json
 {

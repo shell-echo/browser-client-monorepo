@@ -59,7 +59,7 @@ pnpm app restore ARCHIVE_ID --apply --offline
 
 预览只读且不访问包注册表。实际添加会在隔离目录生成最新稳定版官方框架模板，并接入 `templates/<type>` 中独立的页面、资源和实例测试，不以既有业务应用作为原型。共享组件、b0、Inter 和工程预设继续位于 `packages/`。
 
-创建 Web 实例时，只有注册表中已有 Extension 实例才会加入 `/extension` 演示、导航入口、SDK 依赖和对应的无障碍检查。若从默认仓库搭建一个全新的 Web 和 Admin 组合，可移除默认 Extension，用新建的 Web 实例替换默认演示网站，并保留 Admin。共享包和 Extension 种子可供以后使用。
+创建 Web 实例时，只有注册表中已有 Extension 实例才会从条件叠加层 `templates/web-extension-demo/` 加入 `/extension` 演示、导航入口、SDK 依赖和对应的无障碍检查。若从默认仓库搭建一个全新的 Web 和 Admin 组合，可移除默认 Extension，用新建的 Web 实例替换默认演示网站，并保留 Admin。共享包和 Extension 种子可供以后使用。
 
 添加操作保留现有兼容的锁定依赖。如果最新框架无法使用该基线，会在替换前停止；先完成并验证完整 reinit 后再重试。新实例需要在线官方模板；已有实例的离线 reinit 则依赖版本记录、包缓存和 Chromium 缓存。
 

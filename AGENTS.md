@@ -8,8 +8,8 @@
 - `apps/<id>`：每个实例拥有独立目录、`@browser-client/<id>` 包名及 `app-identity.json`；目录和记录必须与注册表、`template-versions.json` 一致。默认实例名为 `web`、`admin`、`extension`。
 - Web 实例：Next.js App Router；路由在 `src/app/`，静态资源在 `public/`。
 - Admin 实例：Vite + React；源码在 `src/`，静态资源在 `public/`。
-- Extension 实例：Vite + React + CRXJS，面向 Chrome / Edge Manifest V3。`manifest.config.ts` 是唯一 manifest 源码；`index.html` / `src/main.tsx` 为 popup，`options.html` 也加载同一 React 入口，后台为 `src/background.ts`。
-- `templates/<type>`：独立的新实例种子，包含业务起始页、静态资源及实例测试。新增实例不复制现有业务应用。实例机制详见 `docs/applications.md`。
+- Extension 实例：Vite + React + CRXJS，面向 Chrome / Edge Manifest V3。`manifest.config.ts` 是唯一 manifest 源码；`index.html` / `src/main.tsx` 为 popup，`options.html` 与 `sidepanel.html` 也加载同一 React 入口，后台为 `src/background.ts` / `src/bridge-background.ts`，站点白名单在 `src/bridge-policy.ts`，隔离页面代理为 `src/content.ts`。
+- `templates/<type>`：独立的新实例种子，包含业务起始页、静态资源及实例测试；另含条件叠加层 `templates/web-extension-demo/`（仅在注册表存在 Extension 实例时叠加到新建 Web 实例）。新增实例不复制现有业务应用。实例机制详见 `docs/applications.md`。
 - `packages/browser-agent`：与模板和业务无关的 Browser Agent 公开能力契约、受控编辑器契约及 MCP / OpenAI / LangChain 工具定义。
 - `packages/extension-sdk`：Chrome / Edge MV3 原生 Port 客户端、Service Worker 路由器与隔离页面 Agent 实现；生产模板的编辑器适配器注册表默认保持为空。
 - **基础设施边界原则**：基础项目定义通用能力、协议、约束和扩展机制，下游项目决定具体网站、编辑器 API、业务语义和编排方式。评估新增需求是否应进入本仓库时，须同时满足三点：（1）可被多个互不相关的下游项目复用；（2）可脱离具体网站、产品和业务领域独立定义与验证；（3）可通过公开契约和通用测试夹具完成验收。
@@ -18,11 +18,11 @@
 - `packages/eslint-config`：共享 ESLint 基础和 Node 脚本预设。
 - `packages/oxlint-config`：共享 React / Fast Refresh 规则。
 - `scripts/`：实例管理、模板重建、恢复、备份清理和浏览器验收；入口及公共实现使用 `.mts`，公共实现位于 `scripts/lib/`，共享 Node 测试位于 `scripts/tests/*.test.mts`。应用专属测试位于实例的 `tests/*.test.mts`；浏览器断言和 HMR 钩子位于实例的 `browser-tests.config.mts`，根级同名文件按实例 ID 提供覆盖。
-- 根工程配置：`package.json`、`pnpm-workspace.yaml`、`pnpm-lock.yaml`、`turbo.json`、`eslint.config.mjs`、`template-versions.json`；CI 位于 `.github/workflows/ci.yml`。
+- 根工程配置：`package.json`、`pnpm-workspace.yaml`、`pnpm-lock.yaml`、`turbo.json`、`eslint.config.mjs`、`template-versions.json`；工作流位于 `.github/workflows/{ci,reinit-acceptance,security-audit,sdk-release}.yml`。
 
 ## 工具与常用命令
 
-使用 Node.js 24 LTS 和 `package.json#packageManager` 指定的 pnpm（当前 11.25.0）。`.node-version` 约定 Node 24，`.tool-versions` 固定 mise / asdf 的项目版本。所有命令从仓库根目录运行。
+使用 Node.js 26 LTS 和 `package.json#packageManager` 指定的 pnpm（当前 12.29.0）。`.node-version` 约定 Node 26，`.tool-versions` 固定 mise / asdf 的项目版本。所有命令从仓库根目录运行。
 
 ```sh
 pnpm install --frozen-lockfile
@@ -41,6 +41,10 @@ pnpm typecheck:scripts
 pnpm test
 pnpm check
 pnpm test:browser           # 串行验收所有注册实例
+pnpm test:accessibility     # 验证真实无障碍扫描引擎
+pnpm extension:package <id> # 校验并打包指定扩展生产 ZIP
+pnpm sdk:pack               # 打包、校验并离线验证版本化 SDK tarballs
+pnpm theme:sync             # 同步主题初始化静态资源
 pnpm verify:low check       # 本机低优先级、低并发完整检查
 pnpm ui:add dialog          # 示例：将基础组件添加到共享 UI
 ```
@@ -58,7 +62,7 @@ pnpm ui:add dialog          # 示例：将基础组件添加到共享 UI
 - 公共依赖在 `pnpm-workspace.yaml` 的 `catalog` 维护；Next.js / Vite 的 TypeScript 与 Node 类型分别使用 `catalog:next` / `catalog:vite`，根工程脚本使用独立的 `catalog:tooling`。框架、插件及 CRXJS 在应用声明版本。使用唯一根锁文件，依赖修改后同步锁文件。
 - Admin 和共享 UI 的 `lucide-react` 统一使用 catalog；Admin 内置 `react-router` 按 `scripts/lib/updates.mts` 中的 `^8.0.0` 集成范围参与所有联网 reinit 的兼容升级。其他应用专属依赖默认保留锁定版本，新增托管范围须验证真实调用。
 - Git 忽略规则仅在仓库 / 工作区边界排除构建目录和缓存，业务路径中的同名目录保持可提交；应用规则通过 `scripts/lib/gitignore.mts` 在 reinit 时重新适配。真实 `.env*` 保持私有，允许提交脱敏的 `.env.example` / `.env.*.example`。
-- 使用 `.tsx` 编写 React 组件、`.ts` 编写应用工具；Node 工程脚本、回归测试和浏览器验收配置使用 `.mts`。Node.js 24 原生擦除类型后执行，无需额外编译或 loader；相对导入保留显式扩展名，类型使用 `import type`。不要使用枚举、参数属性或依赖 TypeScript 路径别名的运行时导入。ESLint 配置保留 JavaScript。遵循所在文件及官方模板的现有格式，采用两空格缩进，避免无关的全仓格式改写。
+- 使用 `.tsx` 编写 React 组件、`.ts` 编写应用工具；Node 工程脚本、回归测试和浏览器验收配置使用 `.mts`。Node.js 26 原生擦除类型后执行，无需额外编译或 loader；相对导入保留显式扩展名，类型使用 `import type`。不要使用枚举、参数属性或依赖 TypeScript 路径别名的运行时导入。ESLint 配置保留 JavaScript。遵循所在文件及官方模板的现有格式，采用两空格缩进，避免无关的全仓格式改写。
 - 工程脚本使用共享 `@browser-client/typescript-config/node.json`；`scripts/tsconfig.json` 对脚本、测试及 `browser-tests.config.mts` 执行严格、无产物的类型检查。直接运行 `.mts` 不会进行类型检查；保留外部输入、依赖记录、路径及恢复状态的运行时校验和有效测试断言。
 - Next.js 自动生成的实例 `AGENTS.md` 是受版本管理的开发文档，保留官方托管块及已有自定义说明。Next.js 模板生成阶段使用 `--no-agents-md` / `--no-agent-feedback`，既有实例说明在 reinit 时保留；`next dev` 检测到 AI 代理后仍可能生成或更新官方说明，应核对实际差异后提交。Prettier 忽略这些文件，以保护说明内容。
 - 应用 `.env*` 已纳入构建缓存输入。环境文件放在对应应用目录；新增影响构建的服务端变量时，将变量名加入 `turbo.json` 的 `build.env` 并记录用途。实际环境值和 `.reinit/` 私有现场不提交 Git；可提交脱敏的环境示例。
@@ -72,7 +76,7 @@ pnpm ui:add dialog          # 示例：将基础组件添加到共享 UI
 - 浏览器验收在 `.reinit/verification/` 的副本和隔离 profile 中运行，覆盖后台初始化、popup / options、storage、页面及共享 UI / 样式热更新、React 状态保留和独立生产加载。报告与日志保留；`pnpm check` 本身不启动浏览器。
 - 自动浏览器验收使用 Playwright Chromium；Chrome / Edge 扩展管理界面及商店发布仍需在对应浏览器中验收。Extension 的生产产物位于该实例的 `dist`，开发产物位于 `dist-dev`。浏览器覆盖必须与注册实例一致，不允许缺失、重复、跳过或混用旧源码报告；空组合明确报告不适用。
 - 保留测试对数据迁移、失败恢复及进程退出的有效断言；区分实际通过、未执行与受阻，不通过跳过检查或弱化断言隐藏问题。
-- CI 对 push / pull request 执行冻结安装、`pnpm check`、安全审计和按注册表执行的完整浏览器验收，手动触发也执行。`Reinit acceptance` 手动工作流可选 `reinit` 或 `compositions`，分别对应 `pnpm test:reinit` / `pnpm test:apps`；这些是真实、耗时的隔离验收，按修改影响选择，不因文档或无关局部修改默认重跑。CI 不包含发布步骤。
+- CI 对 push / pull request 执行冻结安装、`pnpm check`、安全审计和按注册表执行的完整浏览器验收，手动触发也执行。`Reinit acceptance` 手动工作流可选 `reinit` 或 `compositions`，分别对应 `pnpm test:reinit` / `pnpm test:apps`；这些是真实、耗时的隔离验收，按修改影响选择，不因文档或无关局部修改默认重跑。常规 `ci.yml` 不包含发布步骤；版本化 SDK tarball 由标签（`sdk-v*`）触发的 `.github/workflows/sdk-release.yml` 独立打包、校验并发布不可变 GitHub Release（详见 `docs/zh-CN/upgrading.md`）。
 - 本机负载高时使用 `pnpm verify:low <task>`，保持重型任务串行；按源码、依赖和验证范围复用仍有效的证据，保留报告，不弱化断言或把中断前的局部结果当成整套通过。
 - 每周安全审计通过 `.github/workflows/security-audit.yml` 在默认分支运行冻结安装及 `pnpm audit:security`；Dependabot 仅维护 GitHub Actions 依赖，npm 版本继续使用本项目的兼容升级策略。
 

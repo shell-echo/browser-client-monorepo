@@ -57,7 +57,7 @@ All previews use dark mode. [See the full screenshot gallery and mobile layouts]
 
 ## Quick start
 
-Use **Node.js 24 LTS** and **pnpm 11.25.0**, pinned in [the runtime configuration](.tool-versions) and [package manifest](package.json). With mise installed, run `mise install` to provision Node.
+Use **Node.js 26 LTS** and **pnpm 12.29.0**, pinned in [the runtime configuration](.tool-versions) and [package manifest](package.json). With mise installed, run `mise install` to provision Node.
 
 ```sh
 git clone https://github.com/shell-echo/browser-client-monorepo.git
@@ -184,7 +184,7 @@ Run commands from the repository root. The single `pnpm-lock.yaml` and workspace
 | `pnpm extension:package <id>`       | Validate a built Extension and create a private production ZIP and receipt              |
 | `pnpm sdk:pack`                     | Build, pack, checksum, and verify offline pnpm installation of the SDK tarballs         |
 | `pnpm test:reinit`                  | Slower real online / offline rebuild acceptance in an isolated copy                     |
-| `pnpm audit:security`               | Audit locked dependencies and verify the local security patch                           |
+| `pnpm audit:security`               | Audit locked dependencies and verify the local security patches                         |
 
 Before the first browser test, run `pnpm exec playwright install chromium`; Linux CI also installs browser system dependencies. `pnpm check` does not launch browsers. [Test coverage, setup, and reports](docs/testing.md).
 
@@ -201,7 +201,7 @@ Before the first browser test, run `pnpm exec playwright install chromium`; Linu
 | [Downstream upgrades](docs/upgrading.md)                   | Versioned SDK tarballs, SHA-256 verification, pnpm overrides, and derivative upgrades         |
 | [Testing and CI](docs/testing.md)                          | Browser assertions, regression suites, real reinit acceptance, reports, and workflows         |
 | [Deployment and delivery](docs/deployment.md)              | Web hosting, Admin routing, environment inputs and per-instance Extension ZIPs                |
-| [Dependency security](docs/security.md)                    | Audits, the current patch, and scheduled checks                                               |
+| [Dependency security](docs/security.md)                    | Audits, local patches, and scheduled checks                                                   |
 | [Screenshot gallery](docs/previews.md)                     | Dark / mobile previews and screenshot capture notes                                           |
 
 Every guide is also available in [Simplified Chinese](docs/zh-CN/README.md). Keep each page in one language and update both versions when commands or behavior change. Product UI labels and code identifiers retain their original spelling.

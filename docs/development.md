@@ -79,13 +79,13 @@ Shared ESLint excludes build output only at the consuming configuration's root a
 
 Run `pnpm check` after changing shared rules. All three configuration packages are included in Turbo's `globalDependencies`, invalidating affected checks and build caches. Root scripts and the root ESLint configuration use the shared `node` preset; run `pnpm lint:scripts` independently when needed.
 
-Each application's `.env*` files are build cache inputs. Store them in the corresponding application and keep real values out of Git. Turbo recognizes `NEXT_PUBLIC_*` / `VITE_*`; add future build-affecting server variables to `build.env`. `EXTENSION_DEV_PORT` is passed through to the extension service started by `pnpm dev`.
+Each application's `.env*` files are build cache inputs. Store them in the corresponding application and keep real values out of Git. Turbo recognizes `NEXT_PUBLIC_*` / `VITE_*`; add future build-affecting server variables to `build.env`. `APP_INSTANCE_ID`, `APP_DEV_PORT`, and `EXTENSION_DEV_PORT` are passed through to `dev` tasks started by `pnpm dev`.
 
 `reinit` reconnects the shared presets and their package dependencies. Project-managed TypeScript options and Oxlint rules take precedence over template defaults; differences are reported. New upstream options, additional inheritance, environment types, and lint overrides are preserved. Integration lives in `scripts/lib/tooling.mts`. Edit shared rules in configuration packages and framework adapters in scripts to retain changes across reinit. Direct application overrides remain temporary because framework configuration is regenerated.
 
 ## Engineering scripts
 
-Engineering entry points, shared implementations, regression tests, and `browser-tests.config.mts` use TypeScript ES modules (`.mts`). Node.js 24 runs their erasable type syntax directly; no script compilation, custom loader, or generated JavaScript is required. Keep relative import extensions explicit and use `import type` for types. Runtime-transforming syntax such as enums and parameter properties, and TypeScript-only path aliases, are unsupported by this execution model.
+Engineering entry points, shared implementations, regression tests, and `browser-tests.config.mts` use TypeScript ES modules (`.mts`). Node.js 26 runs their erasable type syntax directly; no script compilation, custom loader, or generated JavaScript is required. Keep relative import extensions explicit and use `import type` for types. Runtime-transforming syntax such as enums and parameter properties, and TypeScript-only path aliases, are unsupported by this execution model.
 
 The shared `@browser-client/typescript-config/node.json` preset enables strict checking, NodeNext resolution, `noEmit`, `erasableSyntaxOnly`, and `verbatimModuleSyntax`. `scripts/tsconfig.json` includes engineering modules, test helpers, regression tests, and browser assertions, adding DOM / Chrome types for Playwright callbacks. Root TypeScript and Node types use `catalog:tooling`, independently of the Next.js and Vite toolchains.
 
@@ -123,7 +123,7 @@ Uses the official [shadcn preset `b0`](https://ui.shadcn.com/create?preset=b0): 
 Preset CSS and primitives are generated with the official `shadcn apply --preset b0` command. Inter is bundled through `@fontsource-variable/inter` in the shared UI package, so Web, Admin, popup, and options use the same font without Google Fonts or other external font requests. Shared components retain their Next.js client boundaries and responsive drawer behavior. Run `pnpm exec shadcn preset resolve --json --cwd apps/admin` to verify the project resolves to `b0` without fallbacks. Reinit preserves this shared source and regenerates application shadcn configuration from `packages/ui/components.json`.
 
 ```sh
-# Resolve from Web; shared primitives are written to packages/ui
+# Run in @browser-client/ui; shared primitives are written to packages/ui
 pnpm ui:add dialog
 
 # Add page blocks from the corresponding application
@@ -157,7 +157,7 @@ Web applies its theme before hydration and uses `suppressHydrationWarning` on `h
 
 `manifest.config.ts`, using CRXJS `defineManifest`, is the only manifest source. `src/background.ts`, `index.html`, `options.html`, `sidepanel.html`, and `src/content.ts` are the background, popup, options, side-panel, and isolated content-agent entries. CRXJS discovers entries and generates resource paths from the manifest; do not add another manifest under `public/`.
 
-Popup / options support React Fast Refresh, including shared UI components and styles. Ordinary component edits can retain React state. Background or manifest changes may reload the extension and reset state. CRXJS injects localhost development connections, permissions, and CSP into development output only. The default port is 5174. Override it with `EXTENSION_DEV_PORT=3202 pnpm dev:extension` to keep HTTP and WebSocket ports synchronized; do not override only `--port`.
+Popup / options support React Fast Refresh, including shared UI components and styles. Ordinary component edits can retain React state. Background or manifest changes may reload the extension and reset state. CRXJS injects localhost development connections, permissions, and CSP into development output only. The default port is 5174. Override it per instance with `APP_INSTANCE_ID=<id> APP_DEV_PORT=3202 pnpm app dev <id>` (the legacy `EXTENSION_DEV_PORT=3202 pnpm dev:extension` shorthand applies only when a single Extension instance is registered) to keep HTTP and WebSocket ports synchronized; do not override only `--port`.
 
 Build production output with `pnpm --filter @browser-client/extension build` and load or package `apps/extension/dist`. Production is independent of the development server and has no HMR client. Unified communication retains `storage`, `activeTab`, `scripting`, and `sidePanel`, strict CSP, and the explicitly configured website host/content-script allowlist; the broker separately enforces document-scoped consent. See the [communication guide](extension-communication.md) before changing that policy. **Publish `dist`, not `dist-dev`.** Reload the extension manually after rebuilding production output.
 
@@ -171,7 +171,7 @@ Build production output with `pnpm --filter @browser-client/extension build` and
 - [Vite WebSocket configuration](https://vite.dev/config/server-options.html#server-ws)
 - [shadcn/ui monorepo](https://ui.shadcn.com/docs/monorepo)
 - [Chrome Manifest V3 CSP](https://developer.chrome.com/docs/extensions/reference/manifest/content-security-policy)
-- [pnpm 11 configuration changes](https://pnpm.io/blog/releases/11.0)
+- [pnpm release notes](https://pnpm.io/blog)
 - [pnpm catalogs](https://pnpm.io/catalogs)
 - [Playwright Chrome extensions](https://playwright.dev/docs/chrome-extensions)
 - [TypeScript configuration inheritance](https://www.typescriptlang.org/tsconfig/extends.html)

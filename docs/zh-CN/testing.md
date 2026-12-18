@@ -70,16 +70,19 @@ pnpm verify:low --guard --resume=guard-1793010000000-1234abcd
 
 每个 `apps/<id>/browser-tests.config.mts` 管理自身页面标题、布局、路由、后台预期和热更新修改。根配置按实例 ID 覆盖。用业务页面替换演示时同步更新实际断言；配置会跨 reinit 保留，并在候选安装后加载。
 
-| 配置                           | 契约                                                                              |
-| ------------------------------ | --------------------------------------------------------------------------------- |
-| `web.path`、`admin.path`       | 本地应用来源内路径，例如 `/workspace`，拒绝外部 URL                               |
-| `web.verify`、`admin.verify`   | 必需异步业务检查，接收 `{ page, browser, pageFor, url, runDir, errors, passed }`  |
-| `admin.verifyRoutes`           | 必需路由检查，接收 `{ pageFor, url, runDir, errors, passed }`，`url` 为后台来源   |
-| `extension.verifyPage`         | 必需弹出页与设置断言，接收 `{ page, kind }`                                       |
-| `extension.verifyBackground`   | 必需后台初始化断言，接收 `{ page, until }`                                        |
-| `extension.verifyInteractions` | 可选开发与生产交互，接收 `{ popup, options, until, runDir, profile }`             |
-| `extension.verifyPreview`      | 可选普通网页预览断言，接收 `{ page, until, runDir }`                              |
-| `extension.hmr`                | `{ file, update(source), verify({ page, popup }) }`，真实修改源文件并等待界面更新 |
+| 配置                                                 | 契约                                                                              |
+| ---------------------------------------------------- | --------------------------------------------------------------------------------- |
+| `web.path`、`admin.path`                             | 本地应用来源内路径，例如 `/workspace`，拒绝外部 URL                               |
+| `web.accessibilityPaths`、`admin.accessibilityPaths` | 可选，纳入自动化无障碍扫描的本地路径列表                                          |
+| `web.verify`、`admin.verify`                         | 必需异步业务检查，接收 `{ page, browser, pageFor, url, runDir, errors, passed }`  |
+| `admin.verifyRoutes`                                 | 必需路由检查，接收 `{ pageFor, url, runDir, errors, passed }`，`url` 为后台来源   |
+| `extension.verifyPage`                               | 必需弹出页与设置断言，接收 `{ page, kind }`                                       |
+| `extension.verifyBackground`                         | 必需后台初始化断言，接收 `{ page, until }`                                        |
+| `extension.verifyInteractions`                       | 可选开发与生产交互，接收 `{ popup, options, until, runDir, profile }`             |
+| `extension.verifyConnections`                        | 可选开发与生产通信与授权检查                                                      |
+| `extension.communicationOrigin`                      | 可选，扩展通信验收使用的精确本地来源                                              |
+| `extension.verifyPreview`                            | 可选普通网页预览断言，接收 `{ page, until, runDir }`                              |
+| `extension.hmr`                                      | `{ file, update(source), verify({ page, popup }) }`，真实修改源文件并等待界面更新 |
 
 缺必需钩子、无效可选钩子或路径、热更新未产生改动时都会失败，不静默跳过。不要用空函数替代业务断言。配置页面应保留共享主题切换；使用内置扩展设置模板时保留交互和预览钩子。
 
@@ -121,7 +124,7 @@ lint 回归要求业务目录中名为 `dist`、`dist-dev`、`.turbo`、`.reinit
 
 清理回归使用可丢弃的平铺与多实例报告树，验证保留窗口、过期副本和浏览器配置清理、全部报告/日志/截图保留，以及失败、缺失、畸形、漂移、链接或加锁数据保护。主题同步测试覆盖空组合、仅网站、多 Vite 实例、种子、重复同步和自定义或链接目标拒绝；这些单元夹具不生成官方模板、不启动 Chromium，也不清理真实维护数据。
 
-[安全工作流](../../.github/workflows/security-audit.yml)每周及手动运行，[Dependabot](../../.github/dependabot.yml)维护 GitHub Actions，具体范围见[依赖安全](security.md#定时检查)，npm 升级仍属于 reinit。
+[安全工作流](../../.github/workflows/security-audit.yml)每周及手动运行；[SDK 发布工作流](../../.github/workflows/sdk-release.yml)在 `sdk-v*` 标签推送或手动触发时执行 `pnpm check`、`pnpm audit:security` 与 `pnpm sdk:pack`，并由不检出源码的独立作业发布不可变 GitHub Release（详见[下游升级](upgrading.md)）。[Dependabot](../../.github/dependabot.yml)维护固定 SHA 的 GitHub Actions 版本，具体范围见[依赖安全](security.md#定时检查)，npm 升级仍属于 reinit。
 
 ## 扩展通信验收
 

@@ -61,7 +61,7 @@ pnpm app restore ARCHIVE_ID --apply --offline
 
 Maintenance previews are read-only and never contact the registry. Applying an addition generates official latest stable framework templates in isolation and integrates independent seeds from `templates/<type>`, including pages, assets and instance tests. Existing business applications are never prototypes. Shared shadcn/ui, b0, Inter and engineering presets remain in `packages/`.
 
-A new Web instance gets the `/extension` demo, its navigation entry, SDK dependencies and accessibility checks only when an Extension instance is registered at creation time. For a fresh Web and Admin composition from the default repository, remove the default Extension and replace the default showcase Web with a new Web instance, keeping Admin. The shared packages and Extension seed remain available for future use.
+A new Web instance gets the `/extension` demo, its navigation entry, SDK dependencies and accessibility checks from the conditional overlay seed `templates/web-extension-demo/` only when an Extension instance is registered at creation time. For a fresh Web and Admin composition from the default repository, remove the default Extension and replace the default showcase Web with a new Web instance, keeping Admin. The shared packages and Extension seed remain available for future use.
 
 Additions retain existing compatible locked dependencies. If the latest framework cannot use that baseline, the operation stops before replacement; run and validate a full reinit before retrying. New instances require online official templates. Offline reinit supports recorded instances with cached packages and Chromium.
 

@@ -38,7 +38,7 @@ Also inspect `release-manifest.json` to confirm `version`, `tag`, `gitSha`, `pro
 
 ### 2. Bind both packages in pnpm (preventing registry fallback)
 
-Inside the packed `@browser-client/extension-sdk` tarball, its dependency on `@browser-client/browser-agent` is pinned to the exact version (`X.Y.Z`) rather than a tarball path. When consuming dual tarballs without a registry in pnpm 11, bind `@browser-client/browser-agent` in your root `pnpm-workspace.yaml` `overrides` so pnpm resolves the transitive dependency to your verified local tarball instead of querying an external npm registry:
+Inside the packed `@browser-client/extension-sdk` tarball, its dependency on `@browser-client/browser-agent` is pinned to the exact version (`X.Y.Z`) rather than a tarball path. When consuming dual tarballs without a registry in pnpm, bind `@browser-client/browser-agent` in your root `pnpm-workspace.yaml` `overrides` so pnpm resolves the transitive dependency to your verified local tarball instead of querying an external npm registry (in a downstream monorepo, adjust sub-package `package.json` relative paths such as `file:../../vendor/...` while keeping the root `overrides` path relative to the workspace root):
 
 ```json
 {
