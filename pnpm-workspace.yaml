@@ -6,26 +6,26 @@ packages:
 catalog:
   react: 19.3.1
   react-dom: 19.3.1
-  "@types/react": 19.3.0
+  "@types/react": 19.3.4
   "@types/react-dom": 19.3.0
   tailwindcss: 4.3.3
-  "@tailwindcss/vite": 4.3.3
-  oxlint: 1.88.0
-  eslint: 10.12.0
+  "@tailwindcss/vite": 4.3.5
+  oxlint: 1.98.0
+  eslint: 10.17.0
   "@eslint/js": 10.0.1
-  shadcn: 4.22.1
-  lucide-react: 1.57.0
+  shadcn: 4.24.1
+  lucide-react: 1.94.0
 
 catalogs:
   tooling:
     typescript: 6.0.3
-    "@types/node": 24.19.2
+    "@types/node": 26.6.12
   next:
     typescript: 5.9.3
-    "@types/node": 24.19.2
+    "@types/node": 26.6.12
   vite:
-    typescript: 6.0.3
-    "@types/node": 24.19.2
+    typescript: 7.0.2
+    "@types/node": 26.6.12
 
 engineStrict: true
 strictPeerDependencies: true
@@ -37,29 +37,6 @@ allowBuilds:
   sharp: true
   unrs-resolver: true
 
-minimumReleaseAgeExclude:
-  - "@types/chrome@0.3.5"
-  - "@next/env@16.4.5"
-  - "@next/eslint-plugin-next@16.4.5"
-  - "@next/swc-darwin-arm64@16.4.5"
-  - "@next/swc-darwin-x64@16.4.5"
-  - "@next/swc-linux-arm64-gnu@16.4.5"
-  - "@next/swc-linux-arm64-musl@16.4.5"
-  - "@next/swc-linux-x64-gnu@16.4.5"
-  - "@next/swc-linux-x64-musl@16.4.5"
-  - "@next/swc-win32-arm64-msvc@16.4.5"
-  - "@next/swc-win32-x64-msvc@16.4.5"
-  - "@shadcn/registry@0.1.4"
-  - eslint-config-next@16.4.5
-  - lucide-react@1.57.0
-  - next@16.4.5
-  - playwright-core@1.64.1
-  - playwright@1.64.1
-  - react-dom@19.3.1
-  - react@19.3.1
-  - shadcn@4.21.5
-  - es-module-lexer@3.0.4
-
 patchedDependencies:
   braces@3.0.3: patches/braces@3.0.3.patch
   deepmerge@4.3.1: patches/deepmerge@4.3.1.patch
@@ -68,18 +45,27 @@ patchedDependencies:
 # contain the fixes reported by the dependency audit. The minimatch selector
 # is limited to the v10 range; older v3 consumers retain their compatible API.
 overrides:
-  "@hono/node-server": 2.1.6
   "cross-spawn@^7.0.0": 7.1.2
   "css-what@^6.1.0": 8.1.0
-  hono: 4.13.16
   "minimatch@^10.2.4": 11.0.10
   "semver@^6.0.0": 6.3.2
   "semver@^7.0.0": 7.8.6
-
-# Next 16.4.5 adapts legacy rule contexts for ESLint 10. Keep exceptions scoped
-# to tested plugin versions; apps/web/tests/eslint.test.mts exercises them.
-peerDependencyRules:
-  allowedVersions:
-    eslint-plugin-react@7.37.5>eslint: ^10.0.0
-    eslint-plugin-import@2.32.0>eslint: ^10.0.0
-    eslint-plugin-jsx-a11y@6.10.2>eslint: ^10.0.0
+  "eslint-plugin-react@7.37.5>eslint:peer": "^10.0.0"
+  "eslint-plugin-import@2.32.0>eslint:peer": "^10.0.0"
+  "eslint-plugin-jsx-a11y@6.10.2>eslint:peer": "^10.0.0"
+minimumReleaseAgeExclude:
+  - "@next/env@16.5.3"
+  - "@next/eslint-plugin-next@16.5.3"
+  - "@next/swc-darwin-arm64@16.5.3"
+  - "@next/swc-darwin-x64@16.5.3"
+  - "@next/swc-linux-arm64-gnu@16.5.3"
+  - "@next/swc-linux-arm64-musl@16.5.3"
+  - "@next/swc-linux-x64-gnu@16.5.3"
+  - "@next/swc-linux-x64-musl@16.5.3"
+  - "@next/swc-win32-arm64-msvc@16.5.3"
+  - "@next/swc-win32-x64-msvc@16.5.3"
+  - eslint-config-next@16.5.3
+  - lucide-react@1.94.0
+  - next@16.5.3
+  - playwright-core@1.66.1
+  - playwright@1.66.1

@@ -26,6 +26,20 @@ export default defineConfig(({ command, mode }) => ({
         }
       },
     },
+    {
+      name: "browser-client:crx-worker-url",
+      apply: "serve",
+      transform(code, id) {
+        if (id.split("?")[0] !== "/@crx/client-worker") return
+        // Chromium 160+ enforces the WHATWG URL rule that mutating url.protocol
+        // from chrome-extension: to http:/https: is a no-op.
+        const rewritten = code.replace(
+          /const url = new URL\(req\.url\);\s*const requestHeaders = new Headers\(req\.headers\);\s*url\.protocol = ("https?"|'https?') \+ ":";\s*url\.host = "localhost";\s*url\.port = ("[^"]+"|'[^']+');/,
+          "const parsedUrl = new URL(req.url);\n  const url = new URL(`${parsedUrl.pathname}${parsedUrl.search}`, `${$1}://localhost:${$2}`);\n  const requestHeaders = new Headers(req.headers);",
+        )
+        return rewritten === code ? undefined : { code: rewritten, map: null }
+      },
+    },
     react(),
     tailwindcss(),
     ...(mode === "preview-ui" ? [] : [crx({ manifest })]),

@@ -101,7 +101,7 @@ test("the viewport encoder bounds the long edge, returns encoded dimensions and 
     (key) => [key, Object.getOwnPropertyDescriptor(globalThis, key)] as const,
   )
   let closed = false
-  let canvas: { width: number; height: number } | undefined
+  const canvases: Array<{ width: number; height: number }> = []
   Object.assign(globalThis, {
     createImageBitmap: async () => ({
       width: 2940,
@@ -116,7 +116,7 @@ test("the viewport encoder bounds the long edge, returns encoded dimensions and 
       constructor(width: number, height: number) {
         this.width = width
         this.height = height
-        canvas = this
+        canvases.push(this)
       }
       getContext() {
         return {
@@ -141,5 +141,6 @@ test("the viewport encoder bounds the long edge, returns encoded dimensions and 
   assert.equal(result.height, 727)
   assert(result.dataUrl.length <= MAX_SCREENSHOT_CHARS)
   assert.equal(closed, true)
+  const canvas = canvases.at(-1)
   assert.deepEqual([canvas?.width, canvas?.height], [0, 0])
 })
