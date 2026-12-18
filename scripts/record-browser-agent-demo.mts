@@ -39,7 +39,7 @@ const state = {
   revision: 0,
   live: false,
   hideIntro: false,
-  chapter: "01 / TEMPLATE + CAPABILITY",
+  chapter: "Architecture",
   title: "Your agent. Our browser tools.",
   subtitle: "Keep your agent and business UI. Reuse the extension's authorized execution boundary.",
   badge: "Real Chrome",
@@ -47,7 +47,7 @@ const state = {
   goal: "",
   decision: "",
   result: "Production MV3 extension · isolated profile",
-  boundary: "This take is driven by the current Codex Agent reading actual images. No external model API is simulated.",
+  boundary: "Driven by an external Agent reading actual SDK images. No external model API is simulated.",
   denied: false,
   frame: null as Frame | null,
   events: [] as Event[],
@@ -169,7 +169,8 @@ const report: Record<string, unknown> = {
   goal,
   headless: true,
   isolatedProfile: true,
-  decisionMode: "External image-driven Agent/operator files; this take is driven by Codex, not a simulated external API",
+  decisionMode:
+    "External image-driven Agent/operator files reading actual extension screenshots; no external model API is simulated",
 }
 const now = () => Date.now() / 1000
 async function update(value: Partial<typeof state>) {
@@ -277,6 +278,14 @@ async function call(name: string, input: Record<string, unknown>, publish = true
       frame: { ...value.screenshot, id: latestFrame },
       result: `Chrome screenshot received · scrollY ${value.viewport.scrollY}`,
     })
+    await site!.screenshot({
+      path: join(directory, `snap-target-${latestFrame}.png`),
+      clip: { x: 0, y: 0, width: 900, height: 900 },
+    })
+    await consolePage?.screenshot({
+      path: join(directory, `snap-console-${latestFrame}.png`),
+      clip: { x: 0, y: 0, width: 540, height: 900 },
+    })
     receipt.response = { ok: true, result: { ...value, screenshot: { ...value.screenshot, dataUrl: `[${latestFrame}.jpg]` } } }
   } else if (!response.ok) await update({ denied: true, result: `${response.code} · ${response.message}` })
   else {
@@ -356,7 +365,7 @@ try {
   await pair("Template, capability contract and concrete runtime", 6)
   await update({
     hideIntro: true,
-    chapter: "02 / CONNECT YOUR OWN AGENT",
+    chapter: "SDK integration",
     title: "A small SDK integration.",
     subtitle: "Connect, ask for exact-page approval, then give the returned image to your agent.",
     code: connectionCode,
@@ -386,9 +395,9 @@ try {
   await calibrateNativeCapture(cdp)
   await update({
     live: true,
-    chapter: "03 / THE USER TASK",
+    chapter: "User task",
     title: "Read. Decide. Act. Verify.",
-    subtitle: "The current Codex Agent receives real images and chooses each next tool call.",
+    subtitle: "The Agent receives real extension screenshots and chooses each next tool call.",
     goal,
     code: 'client.request("page.observe", {\n  includeScreenshot: true\n})',
     result: "Acquiring the first real Chrome frame…",
@@ -455,7 +464,7 @@ try {
     assert(command.input && typeof command.input === "object" && !Array.isArray(command.input))
     await invokeBrowserAgentTool(async () => null, command.tool!, command.input)
     await update({
-      chapter: "04 / IMAGE-DRIVEN AGENT LOOP",
+      chapter: "Agent loop",
       title: `Agent decision ${sequence}`,
       decision: command.decision,
       code: `${command.tool}(\n  ${JSON.stringify(command.input)}\n)`,
@@ -506,13 +515,18 @@ try {
     }),
   )
   await update({
-    chapter: "05 / VERIFIED OUTCOME",
+    chapter: "Verified outcome",
     title: "The image confirms the result.",
     subtitle: "The Ready release was selected. Its name, version and check count are saved and visible in Activity.",
     result: "Verified in a fresh extension screenshot.",
     code: "observe → choose one action → observe again",
   })
   await pair("Visually verified saved release note", 5)
+  await site.screenshot({ path: join(directory, "poster-target-activity.png"), clip: { x: 0, y: 0, width: 900, height: 900 } })
+  await consolePage.screenshot({
+    path: join(directory, "poster-console-activity.png"),
+    clip: { x: 0, y: 0, width: 540, height: 900 },
+  })
   await full(options, optionsStarted, "User revokes the real document grant", 3.5, async () => {
     await delay(1200)
     await options.getByRole("button", { name: "Revoke access", exact: true }).click()
@@ -522,7 +536,7 @@ try {
   await update({
     badge: "Revoked",
     frame: null,
-    chapter: "06 / ACCESS IS REVOCABLE",
+    chapter: "Revocable access",
     title: "The next tool call is denied.",
     subtitle: "The exact document grant is gone. A new observation cannot return page pixels.",
     decision: "",
@@ -539,7 +553,7 @@ try {
     decision: "",
     code: "",
     denied: false,
-    chapter: "07 / BUILD ON THE TEMPLATE",
+    chapter: "Composable starter",
     title: "Keep the tools. Make it yours.",
     subtitle: "Web, Admin and MV3 templates share the UI and engineering foundation. The capability contract stays separate.",
     result: "This video demonstrates one real browser task; it is not a full security certification.",

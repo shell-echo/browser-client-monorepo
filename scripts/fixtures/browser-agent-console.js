@@ -10,6 +10,12 @@ async function refresh() {
   document.body.classList.toggle("live", state.live)
   for (const name of ["chapter", "title", "subtitle", "badge", "code", "goal", "decision", "result", "boundary"])
     el(name).textContent = state[name] ?? ""
+  const badgeText = String(state.badge ?? "").toLowerCase()
+  el("badge").className = badgeText.includes("approved")
+    ? "badge badge-default"
+    : badgeText.includes("revoked") || badgeText.includes("no page")
+      ? "badge badge-destructive"
+      : "badge badge-secondary"
   el("intro").hidden = Boolean(state.live || state.hideIntro)
   el("code-section").hidden = !state.code
   el("goal-section").hidden = !state.goal

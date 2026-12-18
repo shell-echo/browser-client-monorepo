@@ -18,6 +18,11 @@ el("create").addEventListener("click", () => {
   el("draft-result").querySelector("span").textContent = "✓"
   el("activity-result").textContent = input.value
   el("activity-detail").textContent = "Draft saved by the page click handler · no external submission."
+  const activityBadge = el("activity-badge")
+  if (activityBadge) {
+    activityBadge.textContent = "Saved"
+    activityBadge.className = "badge badge-default"
+  }
 })
 Object.assign(window, {
   browserAgentDemo: {

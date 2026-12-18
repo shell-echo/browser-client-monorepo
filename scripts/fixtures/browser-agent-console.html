@@ -2,42 +2,66 @@
 <html lang="en">
   <head>
     <meta charset="utf-8" />
-    <title>Browser Agent · live integration</title>
+    <title>Browser Agent · Live console</title>
     <link rel="stylesheet" href="/theme.css" />
     <link rel="stylesheet" href="/console.css" />
   </head>
   <body>
-    <header>
-      <span class="brand">b.</span>
-      <div><b>Browser Agent</b><small>LIVE INTEGRATION CONSOLE</small></div>
-      <span id="badge">Setup</span>
+    <header class="console-header">
+      <div class="head-title">
+        <b>Browser Agent</b>
+        <span>Live console</span>
+      </div>
+      <span id="badge" class="badge badge-secondary">Setup</span>
     </header>
     <main>
-      <div class="eyebrow" id="chapter">01 / THE INTEGRATION</div>
-      <h1 id="title">Your agent. Our browser tools.</h1>
-      <p id="subtitle">An optional capability layer built on the browser-client template.</p>
-      <div id="intro">
-        <div class="layer">
-          <b>@browser-client/browser-agent</b><span>Tool contracts · MCP / OpenAI / LangChain adapters</span>
-        </div>
-        <div class="layer">
-          <b>@browser-client/extension-sdk</b><span>Native Port · MV3 authorization · isolated execution</span>
-        </div>
-        <div class="layer"><b>Your application</b><span>Replace the template UI. Keep the browser tools.</span></div>
+      <div class="section-head">
+        <span id="chapter" class="badge badge-outline">Architecture</span>
+        <h1 id="title">Your agent. Our browser tools.</h1>
+        <p id="subtitle">An optional capability layer built on the browser-client template.</p>
       </div>
-      <section id="code-section">
-        <div class="label" id="code-label">MINIMAL SDK CONNECTION</div>
+      <div id="intro" class="stack">
+        <div class="card">
+          <div class="card-header">
+            <div class="card-title mono">@browser-client/browser-agent</div>
+            <p class="card-description">Tool contracts · MCP / OpenAI / LangChain adapters</p>
+          </div>
+        </div>
+        <div class="card">
+          <div class="card-header">
+            <div class="card-title mono">@browser-client/extension-sdk</div>
+            <p class="card-description">Native Port · MV3 authorization · isolated execution</p>
+          </div>
+        </div>
+        <div class="card">
+          <div class="card-header">
+            <div class="card-title">Your application</div>
+            <p class="card-description">Replace the template UI. Keep the browser tools.</p>
+          </div>
+        </div>
+      </div>
+      <section id="code-section" class="card">
+        <div class="card-header card-header-tight">
+          <span class="card-kicker" id="code-label">SDK call</span>
+        </div>
         <pre id="code"></pre>
       </section>
-      <section id="goal-section" hidden>
-        <div class="label">USER TASK</div>
-        <p id="goal"></p>
+      <section id="goal-section" class="card" hidden>
+        <div class="card-header">
+          <span class="card-kicker">Task</span>
+          <p id="goal" class="goal-text"></p>
+        </div>
       </section>
-      <section id="frame-section" hidden>
-        <div class="label"><span>ACTUAL EXTENSION SCREENSHOT</span><span id="geometry"></span></div>
-        <img id="frame" alt="Actual Chrome screenshot returned to the Agent" />
+      <section id="frame-section" class="card" hidden>
+        <div class="card-header card-header-row card-header-tight">
+          <span class="card-kicker">Extension screenshot</span>
+          <span class="mono muted-xs" id="geometry"></span>
+        </div>
+        <div class="frame-stage">
+          <img id="frame" alt="Actual Chrome screenshot returned to the Agent" />
+        </div>
       </section>
-      <div id="decision" hidden></div>
+      <div id="decision" class="decision-card" hidden></div>
       <div id="result" role="status">Waiting for the integration to start.</div>
       <ol id="events"></ol>
     </main>

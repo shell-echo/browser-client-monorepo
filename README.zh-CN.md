@@ -71,9 +71,11 @@ pnpm dev
 
 ## 实时演示
 
-[![Agent 看图驱动真实 Chrome 扩展](docs/browser-agent-demo-poster.png)](docs/zh-CN/demo.md)
+[![采用 shadcn/ui 暗色风格的真实 Chrome MV3 扩展演示：左侧为示例工作区，右侧为 Browser Agent 实时控制台](docs/browser-agent-demo-poster.png)](docs/zh-CN/demo.md)
 
-执行 `pnpm dev` 后打开 **http://127.0.0.1:3000/extension**，即可运行真实的浏览器 Agent 流程。演示页会连接 unpacked MV3 扩展，请求精确来源授权，通过 `browser_page_observe` 获取可见标签页截图，在 Chrome 中执行有界点击、滚动和输入，并支持再次观察结果。能力包还提供相同的 observe → action → observe 循环，以及按键和确认后导航工具，供 Agent 集成使用。[能力契约](docs/zh-CN/browser-agent.md)和[真实扩展视频和演示指南](docs/zh-CN/demo.md)包含说明。
+> **真实 MV3 扩展录制（1:16 · 1440×900 MP4）** — [观看视频与演示指南](docs/zh-CN/demo.md) · [浏览器 Agent 能力契约](docs/zh-CN/browser-agent.md)
+
+执行 `pnpm dev` 后打开 **http://127.0.0.1:3000/extension** 即可在本地体验同一闭环：通过原生 Port 连接 unpacked MV3 扩展，请求精确来源授权，调用 `browser_page_observe` 获取可见标签页截图，执行有界点击、滚动与输入，并实时验证撤权与导航失效边界。
 
 ## 应用
 

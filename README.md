@@ -72,9 +72,11 @@ For an ordinary browser preview of extension UI, stop the extension dev service 
 
 ## Live demo
 
-[![Image-driven Agent using the real Chrome extension](docs/browser-agent-demo-poster.png)](docs/demo.md)
+[![Real Chrome MV3 extension demo styled with shadcn/ui dark components showing the example workspace alongside the Browser Agent live console](docs/browser-agent-demo-poster.png)](docs/demo.md)
 
-Open **http://127.0.0.1:3000/extension** after starting `pnpm dev` to run the real Browser Agent flow. The page connects to the unpacked MV3 extension, requests exact-origin access, receives a visible-tab screenshot through `browser_page_observe`, executes bounded click/scroll/type actions in Chrome, and lets you observe revocation and navigation boundaries. The capability package also exposes the same observe → action → observe loop, plus keypress and confirmed navigation tools, for Agent integrations. See the [real extension video and demo guide](docs/demo.md) and [capability contract](docs/browser-agent.md).
+> **Real MV3 extension recording (1:16 · 1440×900 MP4)** — [Watch video & demo guide](docs/demo.md) · [Browser Agent capability contract](docs/browser-agent.md)
+
+Start `pnpm dev` and open **http://127.0.0.1:3000/extension** to try the same flow locally: connect to the unpacked MV3 extension over a native Port, request exact-origin approval, capture visible-tab screenshots with `browser_page_observe`, execute bounded click / scroll / type actions, and verify revocation and navigation boundaries.
 
 ## Applications
 
