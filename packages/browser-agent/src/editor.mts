@@ -192,32 +192,88 @@ export function editorVersion(value: unknown): value is number {
   return typeof value === "number" && Number.isSafeInteger(value) && value > 0
 }
 
-const VALID_PORT = "(?:[1-9][0-9]{0,3}|[1-5][0-9]{4}|6[0-4][0-9]{3}|65[0-4][0-9]{2}|655[0-2][0-9]|6553[0-5])"
+const HTTP_PORT =
+  "(?:[1-9]|[1-79][0-9]|8[1-9]|[1-9][0-9]{2,3}|[1-5][0-9]{4}|6[0-4][0-9]{3}|65[0-4][0-9]{2}|655[0-2][0-9]|6553[0-5])"
+const HTTPS_PORT =
+  "(?:[1-9]|[1-9][0-9]|[1-35-9][0-9]{2}|4[0-35-9][0-9]|44[0-24-9]|[1-9][0-9]{3}|[1-5][0-9]{4}|6[0-4][0-9]{3}|65[0-4][0-9]{2}|655[0-2][0-9]|6553[0-5])"
 const IPV4_OCTET = "(?:25[0-5]|2[0-4][0-9]|1[0-9]{2}|[1-9]?[0-9])"
 const IPV4_HOST = `${IPV4_OCTET}(?:\\.${IPV4_OCTET}){3}`
 const DOMAIN_LABEL = "[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?"
 const ALPHA_TLD = "(?:[a-z](?:[a-z0-9-]{0,61}[a-z0-9])?|xn--[a-z0-9-]{1,59})"
 const DOMAIN_HOST = `(?:${DOMAIN_LABEL}\\.)*${ALPHA_TLD}`
-const HEXTET = "(?:0|[1-9a-f][0-9a-f]{0,3})"
 const NZ_HEXTET = "[1-9a-f][0-9a-f]{0,3}"
-// Exact canonical RFC 5952 subset with no competing 0:0 runs:
-// - 8 explicit hextets with no 0:0, OR
-// - "::" compressing >= 2 zeros (L + R <= 6), non-zero hextets adjacent to "::", and no 0:0 elsewhere.
-const IPV6_BODY = [
-  `${HEXTET}(?::${HEXTET}){7}`,
-  "::",
-  `::${NZ_HEXTET}(?::${HEXTET}){0,5}`,
-  `(?:${HEXTET}:){0,5}${NZ_HEXTET}::`,
-  `${NZ_HEXTET}::${NZ_HEXTET}(?::${HEXTET}){0,4}`,
-  `${HEXTET}:${NZ_HEXTET}::${NZ_HEXTET}(?::${HEXTET}){0,3}`,
-  `(?:${HEXTET}:){2}${NZ_HEXTET}::${NZ_HEXTET}(?::${HEXTET}){0,2}`,
-  `(?:${HEXTET}:){3}${NZ_HEXTET}::${NZ_HEXTET}(?::${HEXTET})?`,
-  `(?:${HEXTET}:){4}${NZ_HEXTET}::${NZ_HEXTET}`,
-].join("|")
-const CANONICAL_IPV6_HOST = `(?!.*(?:\\[|:)0:0(?::|\\]))\\[(?:${IPV6_BODY})\\]`
+
+const HEXTET = `(?:0|${NZ_HEXTET})`
+
+// Build a compact, exact, lookahead-free (RE2-compatible) RFC 5952 canonical IPv6 host pattern.
+function ipv6Run(len: number, maxZeros: number, requireFirstNz: boolean, requireLastNz: boolean): string {
+  if (len === 0) return ""
+  const maxPossibleZeros = len - (requireFirstNz ? 1 : 0) - (requireLastNz ? 1 : 0)
+  if (maxPossibleZeros <= maxZeros) {
+    if (len === 1) return requireFirstNz || requireLastNz ? NZ_HEXTET : HEXTET
+    const parts: string[] = []
+    if (requireFirstNz) parts.push(NZ_HEXTET)
+    const mid = len - (requireFirstNz ? 1 : 0) - (requireLastNz ? 1 : 0)
+    if (mid === 1) parts.push(HEXTET)
+    else if (mid > 1) parts.push(`${HEXTET}(?::${HEXTET}){${mid - 1}}`)
+    if (requireLastNz) parts.push(NZ_HEXTET)
+    return parts.join(":")
+  }
+  const memo = new Map<string, string>()
+  function build(pos: number, zeros: number): string {
+    if (pos === len) return ""
+    // Once remaining positions cannot possibly exceed maxZeros, collapse to HEXTET{rem}.
+    const rem = len - pos
+    const sep = pos === 0 ? "" : ":"
+    if (zeros + rem - (requireLastNz ? 1 : 0) <= maxZeros) {
+      return sep + ipv6Run(rem, maxZeros, pos === 0 && requireFirstNz, requireLastNz)
+    }
+    const key = `${pos}:${zeros}`
+    const cached = memo.get(key)
+    if (cached !== undefined) return cached
+    const canZero = zeros < maxZeros && !(pos === 0 && requireFirstNz) && !(pos === len - 1 && requireLastNz)
+    const nzTail = build(pos + 1, 0)
+    let result: string
+    if (canZero) {
+      const zeroTail = build(pos + 1, zeros + 1)
+      result = zeroTail === nzTail ? `${sep}${HEXTET}${nzTail}` : `${sep}(?:0${zeroTail}|${NZ_HEXTET}${nzTail})`
+    } else {
+      result = `${sep}${NZ_HEXTET}${nzTail}`
+    }
+    memo.set(key, result)
+    return result
+  }
+  return build(0, 0)
+}
+
+function buildCanonicalIpv6Body(): string {
+  const branches: string[] = [
+    // Uncompressed: 8 hextets with no 0:0 run (maxZeros = 1).
+    ipv6Run(8, 1, false, false),
+    // Compressed c in [4..8] zeros (L + R <= 4): neither side can contain >= 4 consecutive zeros.
+    "::",
+    `::${NZ_HEXTET}(?::${HEXTET}){0,3}`,
+    `(?:${HEXTET}:){0,3}${NZ_HEXTET}::`,
+    `${NZ_HEXTET}::${NZ_HEXTET}(?::${HEXTET}){0,2}`,
+    `${HEXTET}:${NZ_HEXTET}::${NZ_HEXTET}(?::${HEXTET})?`,
+    `${HEXTET}:${HEXTET}:${NZ_HEXTET}::${NZ_HEXTET}`,
+  ]
+  // Compressed c = 3 (L + R = 5) and c = 2 (L + R = 6):
+  // RFC 5952 §4.2.3: left side maxZeros = c - 1, right side maxZeros = c.
+  for (const c of [3, 2]) {
+    const rem = 8 - c
+    for (let left = 0; left <= rem; left++) {
+      const right = rem - left
+      branches.push(`${ipv6Run(left, c - 1, false, true)}::${ipv6Run(right, c, true, false)}`)
+    }
+  }
+  return branches.join("|")
+}
+
+const CANONICAL_IPV6_HOST = `\\[(?:${buildCanonicalIpv6Body()})\\]`
 const NORMALIZED_HOST = `(?:${IPV4_HOST}|${DOMAIN_HOST}|${CANONICAL_IPV6_HOST})`
 
-export const normalizedOriginPattern = `^(?:http://${NORMALIZED_HOST}(?::(?!80$)${VALID_PORT})?|https://${NORMALIZED_HOST}(?::(?!443$)${VALID_PORT})?)$`
+export const normalizedOriginPattern = `^(?:http://${NORMALIZED_HOST}(?::${HTTP_PORT})?|https://${NORMALIZED_HOST}(?::${HTTPS_PORT})?)$`
 const normalizedOriginRegex = new RegExp(normalizedOriginPattern)
 
 export function editorOrigin(value: unknown): value is string {

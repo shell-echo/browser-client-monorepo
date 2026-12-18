@@ -29,7 +29,7 @@ export interface BrowserAgentJsonSchema {
 export interface BrowserAgentToolDefinition {
   name: BrowserAgentToolName
   description: string
-  capability: BrowserAgentCapability
+  capability?: BrowserAgentCapability
   method:
     | "bridge.info"
     | "workspace.get"
@@ -80,7 +80,15 @@ export interface LangChainBrowserAgentTool {
   invoke(input: unknown, options?: BrowserAgentRequestOptions): Promise<unknown>
 }
 
-const emptySchema = Object.freeze({
+function deepFreeze<T>(value: T): T {
+  if (value && typeof value === "object") {
+    Object.freeze(value)
+    for (const child of Object.values(value as Record<string, unknown>)) deepFreeze(child)
+  }
+  return value
+}
+
+const emptySchema = deepFreeze({
   type: "object",
   properties: Object.freeze({}),
   additionalProperties: false,
@@ -147,26 +155,26 @@ const keypressSchema = Object.freeze({
   required: ["key"],
   additionalProperties: false,
 } satisfies BrowserAgentJsonSchema)
-const navigateSchema = Object.freeze({
+const navigateSchema = deepFreeze({
   type: "object",
-  properties: Object.freeze({
+  properties: {
     url: {
       type: "string",
       format: "uri",
       maxLength: browserActionLimits.navigationUrlLength,
-      pattern: "^[Hh][Tt][Tt][Pp][Ss]?://[^\\s@/?#]+(?:[/?#].*)?$",
-      description: "An HTTP or HTTPS URL without embedded credentials (up to 2048 UTF-16 code units).",
+      pattern: "^[Hh][Tt][Tt][Pp][Ss]?://[^\\s@\\\\/?#]+(?:[/?#][^\\s]*)?$",
+      description: "An HTTP or HTTPS URL without embedded credentials, whitespace, or port 0 (up to 2048 UTF-16 code units).",
     },
     confirm: {
       type: "boolean",
       const: true,
       description: "Navigation always requires explicit confirmation (must be true).",
     },
-  }),
+  },
   required: ["url", "confirm"],
   additionalProperties: false,
 } satisfies BrowserAgentJsonSchema)
-const referenceSchema = {
+const referenceSchema = deepFreeze({
   type: "object",
   properties: {
     adapterId: { type: "string", minLength: 1, maxLength: 80, pattern: "^[a-z][a-z0-9._-]{0,79}$" },
@@ -184,14 +192,14 @@ const referenceSchema = {
   },
   required: ["adapterId", "adapterVersion", "tabId", "documentId", "origin", "instanceId"],
   additionalProperties: false,
-} as const
-const editorReadSchema = Object.freeze({
+} as const)
+const editorReadSchema = deepFreeze({
   type: "object",
   properties: { reference: referenceSchema },
   required: ["reference"],
   additionalProperties: false,
 } satisfies BrowserAgentJsonSchema)
-const editorWriteSchema = Object.freeze({
+const editorWriteSchema = deepFreeze({
   type: "object",
   properties: {
     reference: referenceSchema,
@@ -221,14 +229,13 @@ const editorWriteSchema = Object.freeze({
   additionalProperties: false,
 } satisfies BrowserAgentJsonSchema)
 
-export const browserAgentToolDefinitions: readonly BrowserAgentToolDefinition[] = Object.freeze([
-  Object.freeze({
+export const browserAgentToolDefinitions: readonly BrowserAgentToolDefinition[] = deepFreeze([
+  {
     name: "browser_bridge_info",
     description: "Inspect the connected browser bridge version and execution context.",
-    capability: "workspace.read",
     method: "bridge.info",
     inputSchema: emptySchema,
-  }),
+  },
   Object.freeze({
     name: "browser_workspace_get",
     description: "Read the bounded workspace value from the approved browser extension.",
@@ -345,6 +352,9 @@ function objectInput(input: unknown): Record<string, unknown> {
   if (input === undefined) return {}
   if (input === null || typeof input !== "object" || Array.isArray(input))
     throw new BrowserAgentToolError("INVALID_INPUT", "Browser Agent tool input must be an object")
+  const proto = Object.getPrototypeOf(input)
+  if (proto !== Object.prototype && proto !== null)
+    throw new BrowserAgentToolError("INVALID_INPUT", "Browser Agent tool input must be a plain object")
   return input as Record<string, unknown>
 }
 function exact(input: Record<string, unknown>, allowed: readonly string[]) {
@@ -409,9 +419,8 @@ function validateInput(item: BrowserAgentToolDefinition, input: unknown): Record
       if (value.confirm !== true) throw new BrowserAgentToolError("INVALID_INPUT", "Navigation requires confirm=true")
       break
     case "browser_editor_state_read":
-      if (Object.keys(value).length === 0) break
-      // A subsequent state read accepts the same reference as other reads.
-      if (!exact(value, ["reference"]) || !validEditorReference(value.reference))
+      // A subsequent state read accepts the same reference as other reads; undefined is treated as omitted.
+      if (!exact(value, ["reference"]) || (value.reference !== undefined && !validEditorReference(value.reference)))
         throw new BrowserAgentToolError("INVALID_INPUT", "Invalid editor reference")
       break
     case "browser_editor_selection_read":
@@ -429,13 +438,17 @@ function validateInput(item: BrowserAgentToolDefinition, input: unknown): Record
 }
 
 export function createMcpBrowserAgentTools(): readonly McpBrowserAgentTool[] {
-  return browserAgentToolDefinitions.map(({ name, description, inputSchema }) => ({ name, description, inputSchema }))
+  return browserAgentToolDefinitions.map(({ name, description, inputSchema }) => ({
+    name,
+    description,
+    inputSchema: structuredClone(inputSchema),
+  }))
 }
 
 export function createOpenAiBrowserAgentTools(): readonly OpenAiBrowserAgentTool[] {
   return browserAgentToolDefinitions.map(({ name, description, inputSchema }) => ({
     type: "function",
-    function: { name, description, parameters: inputSchema },
+    function: { name, description, parameters: structuredClone(inputSchema) },
   }))
 }
 
@@ -443,8 +456,8 @@ export function createLangChainBrowserAgentTools(request: BrowserAgentRequest): 
   return browserAgentToolDefinitions.map((item) => ({
     name: item.name,
     description: item.description,
-    schema: item.inputSchema,
-    invoke(input, options) {
+    schema: structuredClone(item.inputSchema),
+    async invoke(input, options) {
       return request(item.method, validateInput(item, input), options)
     },
   }))

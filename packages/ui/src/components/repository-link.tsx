@@ -2,14 +2,22 @@ import { cn } from "../lib/utils"
 
 export const repositoryUrl = "https://github.com/shell-echo/browser-client-monorepo"
 
-export function RepositoryLink({ className }: { className?: string }) {
+export function RepositoryLink({
+  className,
+  href = repositoryUrl,
+  title = "shell-echo/browser-client-monorepo",
+}: {
+  className?: string
+  href?: string
+  title?: string
+}) {
   return (
     <a
-      href={repositoryUrl}
+      href={href}
       target="_blank"
       rel="noopener noreferrer"
       aria-label="GitHub repository (opens in a new tab)"
-      title="shell-echo/browser-client-monorepo"
+      title={title}
       className={cn(
         "inline-flex size-8 shrink-0 items-center justify-center rounded-lg text-muted-foreground transition-colors hover:bg-muted hover:text-foreground focus-visible:outline-2 focus-visible:outline-offset-4 focus-visible:outline-ring",
         className,

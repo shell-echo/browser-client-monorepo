@@ -76,7 +76,9 @@ type Pending = {
   abort?: () => void
 }
 const DIAGNOSTIC_ERROR_CODES = new Set([
+  "ACTION_FAILED",
   "ADAPTER_NOT_FOUND",
+  "ADAPTER_VERSION_UNSUPPORTED",
   "BUSY",
   "CANCELLED",
   "CLOSED",
@@ -84,22 +86,27 @@ const DIAGNOSTIC_ERROR_CODES = new Set([
   "CONFIRMATION_REQUIRED",
   "DISCONNECTED",
   "DOCUMENT_CHANGED",
+  "DUPLICATE",
   "EDITOR_NOT_READY",
   "EDITOR_RESULT_UNKNOWN",
   "EDITOR_WRITE_DECLINED",
   "EXPIRED",
   "FORBIDDEN",
+  "INTERNAL",
   "INVALID_INPUT",
   "NOT_AUTHORIZED",
   "NOT_EDITABLE",
   "NOT_FOUND",
   "NO_TEXT_TARGET",
+  "PAGE_CHANGED",
+  "PAGE_UNAVAILABLE",
   "PAYLOAD_TOO_LARGE",
   "PROTOCOL",
   "RATE_LIMITED",
   "REVISION_CONFLICT",
   "SELECTION_CONFLICT",
   "SENSITIVE_FIELD",
+  "TAB_NOT_ACTIVE",
   "TARGET_NOT_FOUND",
   "TIMEOUT",
   "UNAVAILABLE",
@@ -158,6 +165,7 @@ export function createClient(options: ClientOptions) {
   const pending = new Map<string, Pending>()
   const subscriptions = new Map<Topic, Set<(value: Json) => void>>()
   const revisions = new Map<Topic, { epoch: string; revision: number }>()
+  const lastSnapshots = new Map<Topic, Json>()
   const states = new Set<(value: ConnectionState) => void>()
   const unknownEditors = new Map<string, number>()
   function getState(): ConnectionState {
@@ -193,6 +201,21 @@ export function createClient(options: ClientOptions) {
       ? " Editor write outcome may be unknown. Reread before editing again."
       : ""
   }
+  function recordFailure(method: Method, error: unknown, startedAt: number) {
+    const code = error instanceof BridgeError ? error.code : undefined
+    failedRequests++
+    if (code === "TIMEOUT") timedOutRequests++
+    else if (code === "CANCELLED") cancelledRequests++
+    else if (code === "RATE_LIMITED" || code === "BUSY") rateLimitedRequests++
+    if (code === "REVISION_CONFLICT" || code === "SELECTION_CONFLICT") editorConflictCount++
+    emitDiagnostic({
+      type: "request",
+      method,
+      status: "error",
+      durationMs: Math.max(0, Date.now() - startedAt),
+      code: sanitizeDiagnosticCode(code),
+    })
+  }
   function settle(id: string, value: unknown, error?: Error) {
     const entry = pending.get(id)
     if (!entry) return
@@ -202,27 +225,17 @@ export function createClient(options: ClientOptions) {
     if (error) {
       const write = editorMethod(entry.method) && editorWriteMethod(entry.method)
       const hint = editorRetryHint(entry.method)
-      const code = error instanceof BridgeError ? error.code : undefined
       const unknown =
         write &&
         error instanceof BridgeError &&
-        ["EDITOR_RESULT_UNKNOWN", "TIMEOUT", "CANCELLED", "DISCONNECTED", "CLOSED"].includes(error.code)
-      failedRequests++
-      if (code === "TIMEOUT") timedOutRequests++
-      else if (code === "CANCELLED") cancelledRequests++
-      else if (code === "RATE_LIMITED" || code === "BUSY") rateLimitedRequests++
-      if (code === "REVISION_CONFLICT" || code === "SELECTION_CONFLICT") editorConflictCount++
+        ["EDITOR_RESULT_UNKNOWN", "TIMEOUT", "CANCELLED", "DISCONNECTED", "CLOSED", "PROTOCOL"].includes(error.code)
       if (unknown) editorUnknownOutcomeCount++
       if (unknown && entry.editorRef) unknownEditors.set(entry.editorRef, ++logicalSeq)
-      emitDiagnostic({
-        type: "request",
-        method: entry.method,
-        status: "error",
-        durationMs: Math.max(0, Date.now() - entry.startedAt),
-        code: sanitizeDiagnosticCode(code),
-      })
+      recordFailure(entry.method, error, entry.startedAt)
       entry.reject(
-        hint && error instanceof BridgeError && ["TIMEOUT", "CANCELLED", "DISCONNECTED", "CLOSED"].includes(error.code)
+        hint &&
+          error instanceof BridgeError &&
+          ["TIMEOUT", "CANCELLED", "DISCONNECTED", "CLOSED", "PROTOCOL"].includes(error.code)
           ? new BridgeError(error.code, error.message + hint)
           : error,
       )
@@ -280,6 +293,7 @@ export function createClient(options: ClientOptions) {
     }
     for (const id of [...pending.keys()]) settle(id, undefined, error)
     revisions.clear()
+    lastSnapshots.clear()
     if (state !== "closed") {
       notifyState("disconnected")
       schedule()
@@ -328,9 +342,10 @@ export function createClient(options: ClientOptions) {
         return
       }
       revisions.set(value.topic, { epoch: value.epoch, revision: Number(value.revision) })
-      for (const listener of subscriptions.get(value.topic) ?? []) {
+      lastSnapshots.set(value.topic, structuredClone(snapshot))
+      for (const listener of [...(subscriptions.get(value.topic) ?? [])]) {
         try {
-          listener(snapshot)
+          listener(structuredClone(snapshot))
         } catch {
           /* Local observers never echo messages. */
         }
@@ -516,27 +531,45 @@ export function createClient(options: ClientOptions) {
       params: Methods[M]["params"],
       options: { signal?: AbortSignal } = {},
     ): Promise<Methods[M]["result"]> {
-      if (options.signal?.aborted) throw new BridgeError("CANCELLED", "Request cancelled")
-      const clonedParams = snapshotParams(params)
+      const startedAt = Date.now()
+      const rejectLocal = (error: BridgeError): never => {
+        recordFailure(method, error, startedAt)
+        throw error
+      }
+      if (options.signal?.aborted) rejectLocal(new BridgeError("CANCELLED", "Request cancelled"))
+      let clonedParams: unknown
+      try {
+        clonedParams = snapshotParams(params)
+      } catch (error) {
+        recordFailure(method, error, startedAt)
+        throw error
+      }
       if (
         editorMethod(method) &&
         editorWriteMethod(method) &&
         !validEditorWriteInput(clonedParams, method === "editor.content.replace")
       )
-        throw new BridgeError("INVALID_INPUT", "Invalid editor write input")
+        rejectLocal(new BridgeError("INVALID_INPUT", "Invalid editor write input"))
       if (editorMethod(method) && editorWriteMethod(method)) {
         const refKey = record(clonedParams) ? editorRefKey(clonedParams.reference) : undefined
         if (refKey && unknownEditors.has(refKey))
-          throw new BridgeError(
-            "EDITOR_RESULT_UNKNOWN",
-            "Previous editor write outcome is unknown. Reread editor state before editing again.",
+          rejectLocal(
+            new BridgeError(
+              "EDITOR_RESULT_UNKNOWN",
+              "Previous editor write outcome is unknown. Reread editor state before editing again.",
+            ),
           )
       }
-      if (requests >= 32) throw new BridgeError("BUSY", "Too many queued extension requests")
+      if (requests >= 32) rejectLocal(new BridgeError("BUSY", "Too many queued extension requests"))
       requests++
       try {
         if (state === "disconnected") attempts = 0
-        await waitForConnection(options.signal)
+        try {
+          await waitForConnection(options.signal)
+        } catch (error) {
+          recordFailure(method, error, startedAt)
+          throw error
+        }
         // Commands are never retried automatically: disconnect can leave their outcome unknown.
         return (await send(method, clonedParams, options.signal)) as Methods[M]["result"]
       } finally {
@@ -550,13 +583,36 @@ export function createClient(options: ClientOptions) {
       const first = !listeners.size
       listeners.add(listener)
       subscriptions.set(name, listeners)
-      if (first && state === "connected") port?.postMessage({ v: VERSION, kind: "subscribe", topic: name })
-      else void connect().catch(schedule)
+      if (first && state === "connected") {
+        try {
+          port?.postMessage({ v: VERSION, kind: "subscribe", topic: name })
+        } catch {
+          detach(new BridgeError("DISCONNECTED", "Unable to subscribe to extension updates"))
+        }
+      } else if (!first && state === "connected" && lastSnapshots.has(name)) {
+        const cached = structuredClone(lastSnapshots.get(name)!)
+        const expectedEpoch = workerEpoch
+        queueMicrotask(() => {
+          if (state === "connected" && workerEpoch === expectedEpoch && subscriptions.get(name)?.has(listener)) {
+            try {
+              listener(cached)
+            } catch {
+              /* Local observers never echo messages. */
+            }
+          }
+        })
+      } else if (state !== "connected") {
+        void connect().catch(schedule)
+      }
+      let active = true
       return () => {
+        if (!active) return
+        active = false
         listeners.delete(listener)
-        if (!listeners.size) {
+        if (!listeners.size && subscriptions.get(name) === listeners) {
           subscriptions.delete(name)
           revisions.delete(name)
+          lastSnapshots.delete(name)
           try {
             port?.postMessage({ v: VERSION, kind: "unsubscribe", topic: name })
           } catch {

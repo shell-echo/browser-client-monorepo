@@ -47,11 +47,34 @@ export function isBrowserKey(value: unknown): value is string {
   return typeof value === "string" && value.length <= browserActionLimits.keyLength && /^[\p{L}\p{N}\p{P}\p{S} ]+$/u.test(value)
 }
 
+function hasAsciiControlOrSpace(value: string): boolean {
+  for (let i = 0; i < value.length; i++) {
+    const code = value.charCodeAt(i)
+    if (code <= 0x20 || code === 0x7f) return true
+  }
+  return false
+}
+
 export function isBrowserNavigationUrl(value: unknown): value is string {
-  if (typeof value !== "string" || value.length > browserActionLimits.navigationUrlLength) return false
+  if (
+    typeof value !== "string" ||
+    value.length > browserActionLimits.navigationUrlLength ||
+    value !== value.trim() ||
+    hasAsciiControlOrSpace(value)
+  )
+    return false
+  const authorityMatch = /^[Hh][Tt][Tt][Pp][Ss]?:\/\/([^/?#]+)/.exec(value)
+  if (!authorityMatch) return false
+  const authority = authorityMatch[1]
+  if (authority.includes("@") || authority.includes("\\")) return false
+  // Reject explicit port 0 or leading-zero ports for consistency with normalized origin rules.
+  const hostPort = authority.startsWith("[")
+    ? authority.slice(authority.indexOf("]") + 1)
+    : authority.slice(authority.indexOf(":"))
+  if (hostPort.startsWith(":") && hostPort.length > 1 && !/^:[1-9][0-9]{0,4}$/.test(hostPort)) return false
   try {
     const url = new URL(value)
-    return (url.protocol === "http:" || url.protocol === "https:") && !url.username && !url.password
+    return (url.protocol === "http:" || url.protocol === "https:") && !url.username && !url.password && url.port !== "0"
   } catch {
     return false
   }

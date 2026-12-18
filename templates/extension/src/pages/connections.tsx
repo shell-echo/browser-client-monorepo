@@ -66,6 +66,15 @@ export function ConnectionPanel() {
           if (snapshot.grantRevision !== undefined) grantRevision = snapshot.grantRevision
           hasWrites = pendingWrites.writes.length > 0
           setWrites(pendingWrites.writes)
+          const activeWriteIds = new Set(pendingWrites.writes.map((item) => item.id))
+          setWriteDetails((previous) => {
+            const entries = Object.entries(previous).filter(([id]) => activeWriteIds.has(id))
+            return entries.length === Object.keys(previous).length ? previous : Object.fromEntries(entries)
+          })
+          setExpandedWrites((previous) => {
+            const entries = Object.entries(previous).filter(([id]) => activeWriteIds.has(id))
+            return entries.length === Object.keys(previous).length ? previous : Object.fromEntries(entries)
+          })
           setError("")
         }
       } catch (reason) {

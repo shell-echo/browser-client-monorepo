@@ -8,6 +8,7 @@ import {
   editorDigest,
   editorId,
   editorLimits,
+  editorOrigin,
   editorRecord,
   editorToken,
   editorVersion,
@@ -220,18 +221,28 @@ export function record(value: unknown): value is Record<string, unknown> {
 export function boundedJson(value: unknown): boolean {
   try {
     let nodes = 0
+    let budget = 0
+    const charge = (chars: number): boolean => {
+      budget += chars
+      return budget <= MAX_BYTES
+    }
     const visit = (item: unknown, depth: number): boolean => {
       if (++nodes > 4096 || depth > 12) return false
-      if (typeof item === "string") return item.length <= MAX_BYTES
-      if (item === null || typeof item === "boolean") return true
-      if (typeof item === "number") return Number.isFinite(item)
-      if (Array.isArray(item)) return item.every((child) => visit(child, depth + 1))
-      return (
-        record(item) &&
-        Object.getPrototypeOf(item) === Object.prototype &&
-        Object.entries(item).every(
-          ([key, child]) => !["__proto__", "constructor", "prototype"].includes(key) && visit(child, depth + 1),
-        )
+      if (typeof item === "string") return item.length <= MAX_BYTES && charge(item.length + 2)
+      if (item === null || typeof item === "boolean") return charge(5)
+      if (typeof item === "number") return Number.isFinite(item) && charge(24)
+      if (Array.isArray(item)) {
+        if (!charge(2)) return false
+        return item.every((child) => charge(1) && visit(child, depth + 1))
+      }
+      if (!record(item) || Object.getPrototypeOf(item) !== Object.prototype) return false
+      if (!charge(2)) return false
+      return Object.entries(item).every(
+        ([key, child]) =>
+          !["__proto__", "constructor", "prototype"].includes(key) &&
+          key.length <= MAX_BYTES &&
+          charge(key.length + 4) &&
+          visit(child, depth + 1),
       )
     }
     return visit(value, 0) && new TextEncoder().encode(JSON.stringify(value)).length <= MAX_BYTES
@@ -509,12 +520,7 @@ function accessRecord(value: unknown) {
       (!editorRecord(value.editor, ["id", "version"]) || !editorId(value.editor.id) || !editorVersion(value.editor.version)))
   )
     return false
-  try {
-    const url = new URL(value.origin)
-    return ["http:", "https:"].includes(url.protocol) && url.origin === value.origin
-  } catch {
-    return false
-  }
+  return editorOrigin(value.origin)
 }
 function count(value: unknown, max: number): value is number {
   return typeof value === "number" && Number.isSafeInteger(value) && value >= 0 && value <= max

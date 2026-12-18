@@ -2,8 +2,20 @@ import assert from "node:assert/strict"
 import { createHash } from "node:crypto"
 import { test } from "node:test"
 import { setTimeout as delay } from "node:timers/promises"
-import { editorCapabilities, editorLimits } from "../../packages/browser-agent/src/index.mts"
+import {
+  BrowserAgentToolError,
+  createLangChainBrowserAgentTools,
+  createMcpBrowserAgentTools,
+  editorCapabilities,
+  editorLimits,
+  editorOrigin,
+  invokeBrowserAgentTool,
+  isBrowserNavigationUrl,
+  normalizedOriginPattern,
+} from "../../packages/browser-agent/src/index.mts"
+import { createBroker } from "../../packages/extension-sdk/src/broker.mts"
 import { BridgeError, createClient, type ClientDiagnosticEvent } from "../../packages/extension-sdk/src/client.mts"
+import { boundedJson } from "../../packages/extension-sdk/src/protocol.mts"
 import { classifyBridgeError, createBrowserAgentClient } from "../../packages/extension-sdk/src/high-level.mts"
 import {
   createPagePrivacyPolicy,
@@ -752,5 +764,337 @@ test("verifyEditorAdapterCompliance rejects non-boolean isTarget return values (
         mainWorld: async () => ({}),
       }),
     /must return a boolean/,
+  )
+})
+
+test("cross-audit regressions: privacy policy isSensitiveDocument, shadow DOM, ancestors, and high-impact controls", () => {
+  const pwd: PageElementLike = {
+    tagName: "INPUT",
+    type: "password",
+    textContent: "",
+    hasAttribute: () => false,
+    getAttribute: (name) => (name === "type" ? "password" : null),
+    closest: (selector) => (selector.includes("input") ? pwd : null),
+  }
+  const plain: PageElementLike = {
+    tagName: "P",
+    textContent: "Private Balance",
+    hasAttribute: () => false,
+    getAttribute: () => null,
+    closest: () => null,
+  }
+  const docWithPwd: PageDocumentLike = {
+    activeElement: null,
+    querySelector: (selector) => (selector.includes("input") ? pwd : null),
+    querySelectorAll: (selector) => (selector.includes("input") ? [pwd] : [pwd, plain]),
+  }
+  const policyDoc = createPagePrivacyPolicy({ isSensitiveDocument: () => true })
+  const sel = {
+    anchorNode: { nodeType: 3, parentElement: plain },
+    focusNode: { nodeType: 3, parentElement: plain },
+    rangeCount: 1,
+    getRangeAt: () => ({ intersectsNode: () => false }),
+    toString: () => "Private Balance",
+  }
+  assert.equal(policyDoc.readSafeSelection(docWithPwd, sel), "")
+
+  // Open Shadow DOM sensitive field triggers screenshot suppression.
+  const shadowHost: PageElementLike = {
+    tagName: "PAYMENT-CARD",
+    textContent: "",
+    hasAttribute: () => false,
+    getAttribute: () => null,
+    closest: () => null,
+    shadowRoot: {
+      querySelector: () => null,
+      querySelectorAll: (selector) => (selector.includes("input") || selector === "*" ? [pwd] : []),
+    },
+  }
+  const shadowDoc: PageDocumentLike = {
+    activeElement: null,
+    querySelector: () => null,
+    querySelectorAll: (selector) => (selector === "*" ? [shadowHost] : []),
+  }
+  assert.equal(createPagePrivacyPolicy().hasSensitiveContent(shadowDoc), true)
+
+  // Custom sensitive container propagates to descendant inputs, placeholder triggers default sensitivity,
+  // and file/image/form-attribute controls require confirmation.
+  const secretSection: PageElementLike = {
+    tagName: "SECTION",
+    textContent: "",
+    hasAttribute: () => false,
+    getAttribute: () => null,
+    closest: () => null,
+  }
+  const nestedInput: PageElementLike = {
+    tagName: "INPUT",
+    type: "text",
+    textContent: "",
+    parentElement: secretSection,
+    hasAttribute: () => false,
+    getAttribute: (name) => (name === "type" ? "text" : null),
+    closest: (selector) => (selector.includes("input") ? nestedInput : null),
+  }
+  const customPolicy = createPagePrivacyPolicy({ isSensitiveElement: (el) => el === secretSection })
+  assert.equal(customPolicy.isSensitiveElement(nestedInput), true)
+
+  const placeholderInput: PageElementLike = {
+    tagName: "INPUT",
+    type: "text",
+    textContent: "",
+    hasAttribute: () => false,
+    getAttribute: (name) => (name === "placeholder" ? "Enter CVV" : null),
+    closest: (selector) => (selector.includes("input") ? placeholderInput : null),
+  }
+  assert.equal(createPagePrivacyPolicy().isSensitiveElement(placeholderInput), true)
+
+  const fileInput: PageElementLike = {
+    tagName: "INPUT",
+    type: "file",
+    textContent: "",
+    hasAttribute: () => false,
+    getAttribute: (name) => (name === "type" ? "file" : null),
+    closest: () => null,
+  }
+  const formAttrBtn: PageElementLike = {
+    tagName: "BUTTON",
+    textContent: "Continue",
+    hasAttribute: (name) => name === "form",
+    getAttribute: (name) => (name === "form" ? "checkout" : null),
+    closest: () => null,
+  }
+  assert.equal(createPagePrivacyPolicy().requiresConfirmation(fileInput), true)
+  assert.equal(createPagePrivacyPolicy().requiresConfirmation(formAttrBtn), true)
+})
+
+test("cross-audit regressions: broker isolates UI control plane, enforces server-side unknown editor guard, and bounds JSON", async (t) => {
+  assert.equal(boundedJson(Array.from({ length: 100 }, () => "a".repeat(2000))), false)
+  assert.equal(boundedJson({ ["k".repeat(140_000)]: "x" }), false)
+
+  const extensionId = "a".repeat(32)
+  const broker = createBroker({
+    instance: extensionId,
+    policy: { extensionId, origins: ["http://127.0.0.1:3000"], incognito: false },
+    loadGrants: async () => undefined,
+    saveGrants: async () => {},
+    workspace: async () => "W",
+    setWorkspace: async () => {},
+    activeTab: async () => 1,
+    preparePage: async () => "doc-1",
+    authorizeOrigin: async () => true,
+  })
+  t.after(() => broker.close())
+  for (let i = 0; i < 64; i++) {
+    const pair = createMemoryPortPair()
+    broker.attach(
+      pair.server,
+      {
+        url: "http://127.0.0.1:3000/",
+        origin: "http://127.0.0.1:3000",
+        documentId: `doc-${i}`,
+        documentLifecycle: "active",
+        frameId: 0,
+        tab: { id: i + 1, incognito: false },
+      },
+      true,
+    )
+  }
+  const uiPair = createMemoryPortPair()
+  broker.attach(uiPair.server, { id: extensionId, url: `chrome-extension://${extensionId}/options.html` }, false)
+  assert.equal(uiPair.stopped(), false, "UI control plane must remain connectable even at 64 non-UI sessions")
+
+  // Broker enforces unknown-outcome reread even if a second client connects to the same document.
+  const digest = (salt: string, parts: (string | number)[]) => sha256(JSON.stringify([salt, ...parts]))
+  const descriptor = {
+    id: "server-guard",
+    version: 1,
+    origins: ["http://127.0.0.1:3000"],
+    capabilities: ["editor.state.read", "editor.content.insert"] as const,
+    maxInputChars: 1000,
+    maxOutputChars: 1000,
+  }
+  let docText = "hello"
+  let commits = 0
+  const harness = createMemoryBridgeHarness({
+    brokerOverrides: {
+      editor: {
+        descriptors: [descriptor],
+        async invoke(op) {
+          const rev = digest(op.salt, ["revision", op.reference.instanceId, docText])
+          const sel = digest(op.salt, ["selection", rev, docText.length, docText.length, ""])
+          if ("method" in op && op.method === "editor.state.read") {
+            return {
+              reference: op.reference,
+              adapter: descriptor,
+              ready: true,
+              editable: true,
+              focused: true,
+              selectionAvailable: true,
+              contentAvailable: true,
+              revision: rev,
+              updatedAt: Date.now(),
+            }
+          }
+          if ("phase" in op && op.phase === "check") {
+            return { revision: rev, selectionFingerprint: sel, start: docText.length, end: docText.length }
+          }
+          if ("phase" in op && op.phase === "prepare") {
+            const after = docText + op.write.text
+            const nextRevision = digest(op.salt, ["revision", op.reference.instanceId, after])
+            const nextSelection = digest(op.salt, ["selection", nextRevision, after.length, after.length, ""])
+            return { before: docText, start: docText.length, end: docText.length, nextRevision, nextSelection }
+          }
+          throw new Error("unexpected op")
+        },
+      },
+    },
+  })
+  t.after(() => harness.close())
+  harness.attachAgent({
+    read: () => ({ title: "T", url: "http://127.0.0.1:3000/", selection: "" }),
+    editorIdentity: () => ({ id: "server-guard", version: 1, instance: "inst1" }),
+    editorCommit(op) {
+      commits++
+      if (commits === 1) throw new Error("ambiguous runtime crash")
+      docText = op.commit.before + op.write.text
+      return {
+        reference: op.reference,
+        accepted: true,
+        action: "insert",
+        previousRevision: op.write.revision,
+        revision: op.commit.nextRevision,
+        selectionFingerprint: op.commit.nextSelection,
+        length: op.write.text.length,
+      }
+    },
+  })
+  const c1 = harness.client()
+  await harness.approve(c1, ["editor.state.read", "editor.content.insert"])
+  const state = await c1.request("editor.state.read", {})
+  const approveNextWrite = async () => {
+    for (let i = 0; i < 40; i++) {
+      const { writes } = await harness.admin.request("editor.write.pending", {})
+      if (writes.length > 0) {
+        await harness.admin.request("editor.write.decide", { id: writes[0].id, allow: true })
+        return
+      }
+      await delay(15)
+    }
+  }
+  const firstWrite = c1.request("editor.content.insert", {
+    reference: state.reference,
+    content: { format: "text", value: "!" },
+    confirm: true,
+  })
+  await approveNextWrite()
+  await assert.rejects(firstWrite, { code: "EDITOR_RESULT_UNKNOWN" })
+
+  // A brand-new client on the same document is also blocked by the broker until a fresh reread occurs.
+  const c2 = harness.client()
+  await assert.rejects(
+    c2.request("editor.content.insert", {
+      reference: state.reference,
+      content: { format: "text", value: "?" },
+      confirm: true,
+    }),
+    { code: "EDITOR_RESULT_UNKNOWN" },
+  )
+  await c2.request("editor.state.read", { reference: state.reference })
+  const recoveredWrite = c2.request("editor.content.insert", {
+    reference: state.reference,
+    content: { format: "text", value: "?" },
+    confirm: true,
+  })
+  await approveNextWrite()
+  assert.equal((await recoveredWrite).accepted, true)
+})
+
+test("cross-audit regressions: idempotent unsubscribe, cached snapshot replay, error classification, and tool contracts", async (t) => {
+  const harness = createMemoryBridgeHarness({ workspaceName: "Alpha" })
+  t.after(() => harness.close())
+  const raw = harness.client()
+  await harness.approve(raw, ["workspace.read", "page.read"])
+  const unsubA = raw.subscribe("workspace", () => {})
+  unsubA()
+  const unsubB = raw.subscribe("workspace", () => {})
+  unsubA() // Idempotent second call must not delete B's subscription.
+  assert.equal(raw.diagnostics().subscriptions, 1)
+  unsubB()
+
+  const agent = createBrowserAgentClient(harness.client())
+  await harness.approve(agent.raw, ["page.read"])
+  const stopSub = agent.access.subscribe(() => {})
+  await delay(150)
+  const granted = await agent.access.waitFor(["page.read"], { timeoutMs: 200 })
+  assert(granted.includes("page.read"))
+  stopSub()
+  await assert.rejects(agent.access.waitFor(["page.read"], { timeoutMs: Number.NaN }), { code: "INVALID_INPUT" })
+
+  // Error classification covers previously missing codes, BrowserAgentToolError, and non-editor mutating commands.
+  assert.equal(classifyBridgeError(new BridgeError("PAGE_CHANGED", "changed")).requiresReread, true)
+  assert.equal(classifyBridgeError(new BridgeError("ADAPTER_VERSION_UNSUPPORTED", "ver")).category, "environment")
+  assert.equal(classifyBridgeError(new BrowserAgentToolError("INVALID_INPUT", "bad")).category, "input")
+  assert.equal(classifyBridgeError(new BridgeError("DISCONNECTED", "closed"), { method: "workspace.set" }).retryable, false)
+
+  // IPv6 canonical RFC 5952 origins, URL hardening, LangChain async rejection, schema isolation, and compliance checks.
+  assert.equal(normalizedOriginPattern.includes("(?!"), false)
+  assert.equal(editorOrigin("http://[2001:db8::1:0:0:1]"), true)
+  assert.equal(new RegExp(normalizedOriginPattern).test("http://[2001:db8::1:0:0:1]"), true)
+  assert.equal(isBrowserNavigationUrl("https://@example.com/"), false)
+  assert.equal(isBrowserNavigationUrl("https://example.com:0/"), false)
+  assert.equal(isBrowserNavigationUrl(" https://example.com/"), false)
+  const scrollTool = createLangChainBrowserAgentTools(async () => ({})).find((item) => item.name === "browser_page_scroll")!
+  const promise = scrollTool.invoke({ deltaX: 0, deltaY: 0 })
+  await assert.rejects(promise, (err: unknown) => err instanceof BrowserAgentToolError && err.code === "INVALID_INPUT")
+  assert.deepEqual(
+    await invokeBrowserAgentTool(async (m, p) => ({ m, p }), "browser_editor_state_read", { reference: undefined }),
+    { m: "editor.state.read", p: {} },
+  )
+  const mcpA = createMcpBrowserAgentTools()
+  const mcpB = createMcpBrowserAgentTools()
+  mcpA[0].inputSchema.properties.injected = { type: "string" }
+  assert.equal(mcpB[0].inputSchema.properties.injected, undefined)
+
+  // Compliance helper rejects wrong identity, isTarget(null) === true, bound mainWorld, bad inputSchema, and non-string errors.
+  const baseAdapter = {
+    descriptor: {
+      id: "compliance-check",
+      version: 1,
+      origins: ["http://127.0.0.1:3000"],
+      capabilities: ["editor.state.read"] as const,
+      maxInputChars: 100,
+      maxOutputChars: 100,
+    },
+    mainWorldMethods: [
+      {
+        name: "editor.state.read" as const,
+        inputSchema: { type: "object" as const },
+        outputSchema: { type: "object" as const },
+      },
+    ],
+    identity: () => ({ id: "compliance-check", version: 1, instance: "inst" }),
+    isTarget: () => false,
+    mainWorld: async () => ({}),
+  }
+  assert.throws(() =>
+    verifyEditorAdapterCompliance({ ...baseAdapter, identity: () => ({ id: "wrong", version: 1, instance: "inst" }) }),
+  )
+  assert.throws(() => verifyEditorAdapterCompliance({ ...baseAdapter, isTarget: () => true }), /must return false/)
+  assert.throws(() => verifyEditorAdapterCompliance({ ...baseAdapter, mainWorld: (() => ({})).bind(null) }), /serializable/)
+  assert.throws(
+    () =>
+      verifyEditorAdapterCompliance({
+        ...baseAdapter,
+        mainWorldMethods: [{ name: "editor.state.read", inputSchema: { type: "string" }, outputSchema: { type: "object" } }],
+      }),
+    /inputSchema/,
+  )
+  assert.throws(
+    () =>
+      verifyEditorAdapterCompliance({
+        ...baseAdapter,
+        errors: { BAD: 123 } as unknown as Record<string, string>,
+      }),
+    /Invalid editor adapter registry/,
   )
 })

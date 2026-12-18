@@ -1,3 +1,4 @@
+import { BrowserAgentToolError } from "@browser-client/browser-agent"
 import type {
   EditorContent,
   EditorReference,
@@ -36,9 +37,28 @@ export interface ClassifiedBridgeError {
 }
 
 const SIDE_EFFECT_PAGE_METHODS = new Set<Method>(["page.click", "page.scroll", "page.type", "page.keypress", "page.navigate"])
-const AMBIGUOUS_OUTCOME_CODES = new Set(["EDITOR_RESULT_UNKNOWN", "TIMEOUT", "CANCELLED", "DISCONNECTED", "CLOSED"])
+const MUTATING_CONTROL_METHODS = new Set<Method>(["workspace.set", "access.decide", "access.revoke", "editor.write.decide"])
+const AMBIGUOUS_OUTCOME_CODES = new Set(["EDITOR_RESULT_UNKNOWN", "TIMEOUT", "CANCELLED", "DISCONNECTED", "CLOSED", "PROTOCOL"])
+const MAX_TIMEOUT_MS = 2_147_483_647
+
+function normalizeTimeoutMs(timeoutMs: number | undefined): number | undefined {
+  if (timeoutMs === undefined) return undefined
+  if (typeof timeoutMs !== "number" || !Number.isFinite(timeoutMs) || timeoutMs <= 0)
+    throw new BridgeError("INVALID_INPUT", "Timeout must be a positive finite number")
+  return Math.min(Math.max(1, Math.trunc(timeoutMs)), MAX_TIMEOUT_MS)
+}
 
 export function classifyBridgeError(error: unknown, context: BridgeErrorContext = {}): ClassifiedBridgeError {
+  if (error instanceof BrowserAgentToolError) {
+    return {
+      category: "input",
+      code: error.code,
+      message: error.message,
+      retryable: false,
+      requiresReread: false,
+      requiresApproval: false,
+    }
+  }
   if (!(error instanceof BridgeError)) {
     return {
       category: "unknown",
@@ -50,13 +70,14 @@ export function classifyBridgeError(error: unknown, context: BridgeErrorContext 
     }
   }
   const { code, message } = error
-  const isWrite =
+  const isEditorWrite =
     context.operation === "write" ||
     (context.method !== undefined && editorMethod(context.method) && editorWriteMethod(context.method))
+  const isMutatingCommand = context.method !== undefined && MUTATING_CONTROL_METHODS.has(context.method)
   const isAction =
     context.operation === "action" || (context.method !== undefined && SIDE_EFFECT_PAGE_METHODS.has(context.method))
 
-  if (isWrite && AMBIGUOUS_OUTCOME_CODES.has(code)) {
+  if (isEditorWrite && AMBIGUOUS_OUTCOME_CODES.has(code)) {
     return {
       category: "unknown_outcome",
       code,
@@ -66,7 +87,7 @@ export function classifyBridgeError(error: unknown, context: BridgeErrorContext 
       requiresApproval: false,
     }
   }
-  if (isAction && AMBIGUOUS_OUTCOME_CODES.has(code)) {
+  if ((isAction || isMutatingCommand) && AMBIGUOUS_OUTCOME_CODES.has(code)) {
     return {
       category: "connection",
       code,
@@ -102,6 +123,8 @@ export function classifyBridgeError(error: unknown, context: BridgeErrorContext 
     case "REVISION_CONFLICT":
     case "SELECTION_CONFLICT":
     case "DOCUMENT_CHANGED":
+    case "PAGE_CHANGED":
+    case "DUPLICATE":
       return {
         category: "conflict",
         code,
@@ -158,8 +181,12 @@ export function classifyBridgeError(error: unknown, context: BridgeErrorContext 
     case "TARGET_NOT_FOUND":
     case "NO_TEXT_TARGET":
     case "ADAPTER_NOT_FOUND":
+    case "ADAPTER_VERSION_UNSUPPORTED":
     case "EDITOR_NOT_READY":
     case "NOT_EDITABLE":
+    case "PAGE_UNAVAILABLE":
+    case "TAB_NOT_ACTIVE":
+    case "ACTION_FAILED":
     case "UNSUPPORTED":
       return {
         category: "environment",
@@ -169,6 +196,7 @@ export function classifyBridgeError(error: unknown, context: BridgeErrorContext 
         requiresReread: false,
         requiresApproval: false,
       }
+    case "INTERNAL":
     default:
       return {
         category: "unknown",
@@ -290,6 +318,12 @@ export function createBrowserAgentClient(source: ClientOptions | BridgeClient) {
   function waitForAccess(required: readonly Capability[], options: WaitForAccessOptions = {}): Promise<readonly Capability[]> {
     if (options.signal?.aborted) return Promise.reject(new BridgeError("CANCELLED", "Access wait cancelled"))
     if (raw.getState() === "closed") return Promise.reject(new BridgeError("CLOSED", "SDK client disposed"))
+    let timeoutMs: number | undefined
+    try {
+      timeoutMs = normalizeTimeoutMs(options.timeoutMs)
+    } catch (error) {
+      return Promise.reject(error)
+    }
     return new Promise((resolve, reject) => {
       let settled = false
       let timer: ReturnType<typeof setTimeout> | undefined
@@ -310,10 +344,10 @@ export function createBrowserAgentClient(source: ClientOptions | BridgeClient) {
       const onAbort = () => finish(undefined, new BridgeError("CANCELLED", "Access wait cancelled"))
       options.signal?.addEventListener("abort", onAbort, { once: true })
 
-      if (options.timeoutMs !== undefined) {
+      if (timeoutMs !== undefined) {
         timer = setTimeout(
           () => finish(undefined, new BridgeError("TIMEOUT", "Timed out waiting for extension approval")),
-          Math.max(1, options.timeoutMs),
+          timeoutMs,
         )
       }
 
@@ -321,10 +355,15 @@ export function createBrowserAgentClient(source: ClientOptions | BridgeClient) {
         stopState = raw.onState((nextState) => {
           if (nextState === "closed") finish(undefined, new BridgeError("CLOSED", "SDK client disposed"))
         })
+        if (settled) {
+          stopState()
+          return
+        }
         stopSubscription = raw.subscribe("access", (snapshot) => {
           const granted = grantedCapabilitiesFromSnapshot(snapshot)
           if (required.every((cap) => granted.includes(cap))) finish(granted)
         })
+        if (settled) stopSubscription()
       } catch (error) {
         finish(undefined, error instanceof Error ? error : new BridgeError("CLOSED", "Subscription is unavailable"))
       }
@@ -347,19 +386,17 @@ export function createBrowserAgentClient(source: ClientOptions | BridgeClient) {
       async ensure(capabilities: Capability[], options?: WaitForAccessOptions) {
         if (options?.signal?.aborted) throw new BridgeError("CANCELLED", "Access wait cancelled")
         if (raw.getState() === "closed") throw new BridgeError("CLOSED", "SDK client disposed")
+        const timeoutMs = normalizeTimeoutMs(options?.timeoutMs)
         const controller = new AbortController()
         let timedOut = false
         let timer: ReturnType<typeof setTimeout> | undefined
         const forwardAbort = () => controller.abort()
         options?.signal?.addEventListener("abort", forwardAbort, { once: true })
-        if (options?.timeoutMs !== undefined) {
-          timer = setTimeout(
-            () => {
-              timedOut = true
-              controller.abort()
-            },
-            Math.max(1, options.timeoutMs),
-          )
+        if (timeoutMs !== undefined) {
+          timer = setTimeout(() => {
+            timedOut = true
+            controller.abort()
+          }, timeoutMs)
         }
         const waiting = waitForAccess(capabilities, { signal: controller.signal })
         // Attach a passive rejection handler immediately so a timeout during access.request never becomes unhandled.

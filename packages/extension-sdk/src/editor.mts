@@ -31,17 +31,21 @@ export interface EditorMainWorldReadMethod {
   outputSchema: EditorJsonSchema
 }
 
+export interface EditorElementLike {
+  readonly tagName: string
+}
+
 export interface ReadOnlyEditorAdapterRegistration {
   descriptor: EditorAdapterDescriptor
   mainWorldMethods: readonly EditorMainWorldReadMethod[]
   identity(): EditorIdentity | null
-  isTarget?(element: Element | null): boolean
+  isTarget?(element: EditorElementLike | null): boolean
   mainWorld(operation: EditorOperation, limits: typeof editorLimits): unknown | Promise<unknown>
   errors?: Readonly<Record<string, string>>
 }
 
 export interface WritableEditorAdapterRegistration extends ReadOnlyEditorAdapterRegistration {
-  isTarget(element: Element | null): boolean
+  isTarget(element: EditorElementLike | null): boolean
   commit(operation: EditorCommitOperation): EditorWriteResult
 }
 
@@ -67,6 +71,17 @@ function adapterFor(adapters: readonly EditorAdapterRegistration[], reference: E
   )
 }
 
+function validAdapterErrors(errors: unknown): boolean {
+  if (errors === undefined) return true
+  if (errors === null || typeof errors !== "object" || Object.getPrototypeOf(errors) !== Object.prototype) return false
+  const entries = Object.entries(errors as Record<string, unknown>)
+  if (entries.length > 64) return false
+  return entries.every(
+    ([code, message]) =>
+      /^[A-Z][A-Z0-9_]{0,63}$/.test(code) && typeof message === "string" && message.trim().length > 0 && message.length <= 256,
+  )
+}
+
 function validateRegistry(adapters: readonly EditorAdapterRegistration[]) {
   if (
     !adapters.every(
@@ -76,6 +91,7 @@ function validateRegistry(adapters: readonly EditorAdapterRegistration[]) {
         typeof adapter.identity === "function" &&
         typeof adapter.mainWorld === "function" &&
         (adapter.isTarget === undefined || typeof adapter.isTarget === "function") &&
+        validAdapterErrors(adapter.errors) &&
         adapter.mainWorldMethods.every(
           (method) =>
             editorRecord(method, ["name", "inputSchema", "outputSchema"]) &&
@@ -123,8 +139,14 @@ function validWritePreparation(operation: Extract<EditorOperation, { phase: stri
 
 export function createEditorPageHandlers(adapters: readonly EditorAdapterRegistration[]) {
   validateRegistry(adapters)
+  function currentOrigin(): string | undefined {
+    const loc = (globalThis as { location?: { origin?: unknown } }).location
+    return typeof loc?.origin === "string" && /^https?:\/\//.test(loc.origin) ? loc.origin : undefined
+  }
   function findCurrent() {
+    const origin = currentOrigin()
     for (const adapter of adapters) {
+      if (origin && !adapter.descriptor.origins.includes(origin)) continue
       const identity = adapter.identity?.()
       if (identity && identity.id === adapter.descriptor.id && identity.version === adapter.descriptor.version)
         return { identity, adapter }
@@ -136,7 +158,7 @@ export function createEditorPageHandlers(adapters: readonly EditorAdapterRegistr
     editorIdentity(): EditorIdentity | null {
       return findCurrent()?.identity ?? null
     },
-    isRegisteredEditorTarget(element: Element | null) {
+    isRegisteredEditorTarget(element: EditorElementLike | null) {
       const active = findCurrent()
       return Boolean(active && active.adapter.isTarget?.(element))
     },

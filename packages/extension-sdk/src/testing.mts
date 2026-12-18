@@ -1,3 +1,4 @@
+import { editorJsonMatches } from "@browser-client/browser-agent"
 import { attachPageAgent } from "./agent.mts"
 import type { PageAgentHandlers } from "./agent.mts"
 import { createBroker } from "./broker.mts"
@@ -35,8 +36,9 @@ export function createMemoryPortPair(): MemoryPortPair {
     disconnect() {
       if (!stopped) {
         stopped = true
+        const peerDisconnects = disconnects[1 - index]
         queueMicrotask(() => {
-          for (const group of disconnects) for (const listener of [...group]) listener()
+          for (const listener of [...peerDisconnects]) listener()
         })
       }
     },
@@ -160,13 +162,37 @@ export function createMemoryBridgeHarness(options: MemoryBridgeHarnessOptions = 
 }
 
 export function verifyEditorAdapterCompliance(adapter: EditorAdapterRegistration) {
-  const handlers = createEditorPageHandlers([adapter])
+  createEditorPageHandlers([adapter])
   const runtime = createEditorRuntime([adapter], async () => ({}))
-  const identity = handlers.editorIdentity()
-  if (identity !== null) decodeEditorIdentity(identity)
+  const source = Function.prototype.toString.call(adapter.mainWorld)
+  if (source.includes("[native code]"))
+    throw new Error("Editor adapter mainWorld function must be serializable (cannot be bound or native)")
+  const rawIdentity: unknown = adapter.identity()
+  const identity = decodeEditorIdentity(rawIdentity)
+  if (identity !== null && (identity.id !== adapter.descriptor.id || identity.version !== adapter.descriptor.version))
+    throw new Error("Editor adapter identity does not match its descriptor id and version")
   if (adapter.isTarget !== undefined) {
     const rawTargetCheck: unknown = adapter.isTarget(null)
     if (typeof rawTargetCheck !== "boolean") throw new Error("Editor adapter isTarget must return a boolean")
+    if (rawTargetCheck !== false) throw new Error("Editor adapter isTarget(null) must return false")
+  }
+  const sampleReference = {
+    adapterId: adapter.descriptor.id,
+    adapterVersion: adapter.descriptor.version,
+    tabId: 1,
+    documentId: "document-compliance-check",
+    origin: adapter.descriptor.origins[0],
+    instanceId: "instance_compliance",
+  }
+  for (const method of adapter.mainWorldMethods) {
+    const sampleOperation = {
+      method: method.name,
+      reference: sampleReference,
+      expiresAt: Date.now() + 1_000,
+      salt: "compliance-salt",
+    }
+    if (!editorJsonMatches(method.inputSchema, sampleOperation))
+      throw new Error(`Editor adapter inputSchema for ${method.name} rejects a valid EditorOperation`)
   }
   return {
     descriptor: runtime.descriptors[0],

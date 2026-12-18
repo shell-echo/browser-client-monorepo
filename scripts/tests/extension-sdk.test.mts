@@ -1396,6 +1396,10 @@ test("content entry retains its reconnect hook across persisted pagehide and pag
     await readFile(new URL("../fixtures/editor-adapter.ts", import.meta.url)),
   )
   await writeFile(
+    join(root, "bridge-policy.ts"),
+    await readFile(new URL("../../templates/extension/src/bridge-policy.ts", import.meta.url)),
+  )
+  await writeFile(
     join(root, "content.ts"),
     await readFile(new URL("../../templates/extension/src/content.ts", import.meta.url)),
   )

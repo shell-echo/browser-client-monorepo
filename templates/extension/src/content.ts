@@ -2,7 +2,33 @@ import { createPageAgent } from "@browser-client/extension-sdk/agent"
 import { createPagePrivacyPolicy } from "@browser-client/extension-sdk/page-policy"
 import { BridgeError, PORT_NAME } from "@browser-client/extension-sdk/protocol"
 import type { PageAction, PageActionResult, PageInfo, PageObservation } from "@browser-client/extension-sdk/protocol"
+import { webOrigins } from "./bridge-policy.ts"
 import { editorCommit, editorIdentity, isRegisteredEditorTarget } from "./lib/editor-adapters.ts"
+
+const INTERACTIVE_SELECTOR =
+  'button, a, input, textarea, select, [role="button"], [role="menuitem"], [role="link"], [role="option"], [contenteditable]:not([contenteditable="false"])'
+
+function deepElementFromPoint(x: number, y: number): Element | null {
+  let current = document.elementFromPoint(x, y)
+  let depth = 0
+  while (current?.shadowRoot && depth++ < 8) {
+    const inner = current.shadowRoot.elementFromPoint(x, y)
+    if (!inner || inner === current) break
+    current = inner
+  }
+  return current
+}
+
+function deepActiveElement(): Element | null {
+  let current = document.activeElement
+  let depth = 0
+  while (current?.shadowRoot?.activeElement && depth++ < 8) {
+    const inner = current.shadowRoot.activeElement
+    if (inner === current) break
+    current = inner
+  }
+  return current
+}
 
 // ISOLATED world only. No window.postMessage/CustomEvent bridge into page scripts.
 const scope = globalThis as typeof globalThis & { __browserClientPageAgent?: { connect(): void } }
@@ -21,13 +47,14 @@ if (!scope.__browserClientPageAgent) {
   const requiresConfirmation = (element: Element) => privacy.requiresConfirmation(element)
   const action = (value: PageAction): PageActionResult => {
     if (value.action === "click") {
-      const target = document.elementFromPoint(value.x, value.y)
+      const target = deepElementFromPoint(value.x, value.y)
       if (!(target instanceof Element)) throw new BridgeError("TARGET_NOT_FOUND", "No page element is at those coordinates")
-      const interactive = target.closest("button, a, input, textarea, select, [role=button], [contenteditable=true]") ?? target
-      if (isRegisteredEditorTarget(interactive))
+      const interactive = target.closest(INTERACTIVE_SELECTOR) ?? target
+      if (isRegisteredEditorTarget(target) || isRegisteredEditorTarget(interactive))
         throw new BridgeError("CONFIRMATION_REQUIRED", "Use the editor write tools for this field")
-      if (sensitive(interactive)) throw new BridgeError("SENSITIVE_FIELD", "Sensitive fields cannot be controlled")
-      if (requiresConfirmation(interactive) && value.confirm !== true)
+      if (sensitive(target) || sensitive(interactive))
+        throw new BridgeError("SENSITIVE_FIELD", "Sensitive fields cannot be controlled")
+      if ((requiresConfirmation(target) || requiresConfirmation(interactive)) && value.confirm !== true)
         throw new BridgeError("CONFIRMATION_REQUIRED", "This action requires explicit confirmation")
       if (!(interactive instanceof HTMLElement)) throw new BridgeError("TARGET_NOT_FOUND", "The target is not interactive")
       interactive.focus({ preventScroll: true })
@@ -39,7 +66,8 @@ if (!scope.__browserClientPageAgent) {
       return { accepted: true, action: "scroll", scrollX: window.scrollX, scrollY: window.scrollY }
     }
     if (value.action === "type") {
-      const active = document.activeElement instanceof HTMLElement ? document.activeElement : null
+      const focused = deepActiveElement()
+      const active = focused instanceof HTMLElement ? focused : null
       if (!active) throw new BridgeError("NO_TEXT_TARGET", "Focus a text field before typing")
       if (isRegisteredEditorTarget(active))
         throw new BridgeError("CONFIRMATION_REQUIRED", "Use the editor write tools for this field")
@@ -69,11 +97,16 @@ if (!scope.__browserClientPageAgent) {
       return { accepted: true, action: "type" }
     }
     if (value.action === "keypress") {
-      const active = document.activeElement
+      const active = deepActiveElement()
       if (isRegisteredEditorTarget(active))
         throw new BridgeError("CONFIRMATION_REQUIRED", "Use the editor write tools for this field")
       if (active && sensitive(active)) throw new BridgeError("SENSITIVE_FIELD", "Sensitive fields cannot be controlled")
-      if (value.key === "Enter" && active && requiresConfirmation(active) && value.confirm !== true)
+      const formSubmitEnter =
+        value.key === "Enter" &&
+        active !== null &&
+        (requiresConfirmation(active) || active.closest("form") !== null || active.hasAttribute("form"))
+      const highImpactSpace = value.key === " " && active !== null && requiresConfirmation(active)
+      if ((formSubmitEnter || highImpactSpace) && value.confirm !== true)
         throw new BridgeError("CONFIRMATION_REQUIRED", "Submitting this form requires explicit confirmation")
       const init = { key: value.key, code: value.key, bubbles: true, cancelable: true }
       active?.dispatchEvent(new KeyboardEvent("keydown", init))
@@ -111,9 +144,9 @@ if (!scope.__browserClientPageAgent) {
     action,
   })
   scope.__browserClientPageAgent = { connect: agent.connect }
-  agent.connect()
+  if (webOrigins.includes(location.origin)) agent.connect()
   const show = (event: PageTransitionEvent) => {
-    if (event.isTrusted && event.persisted) agent.connect()
+    if (event.isTrusted && event.persisted && webOrigins.includes(location.origin)) agent.connect()
   }
   const hide = (event: PageTransitionEvent) => {
     if (!event.isTrusted) return

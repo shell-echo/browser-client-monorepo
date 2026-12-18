@@ -155,14 +155,19 @@ export function createBroker(options: BrokerOptions) {
     }
   >()
   const editorCalls = new Map<string, symbol>()
+  const unknownEditors = new Map<string, number>()
+  let editorSeq = 0
   const contentBuckets = new WeakMap<Session, { tokens: number; at: number }>()
   const descriptors = options.editor?.descriptors ?? []
   if (!descriptors.every(validEditorDescriptor) || new Set(descriptors.map((item) => item.id)).size !== descriptors.length)
     throw new Error("Invalid editor adapter registry")
   let revision = 0
   let grantRevision = 0
+  let revokeEpoch = 0
   let globalTokens = 120
   let globalAt = Date.now()
+  let uiGlobalTokens = 120
+  let uiGlobalAt = Date.now()
   let writes: Promise<unknown> = Promise.resolve()
   const invalidatedTabs = new Set<number>()
   let invalidation: Promise<void> | undefined
@@ -309,7 +314,8 @@ export function createBroker(options: BrokerOptions) {
             if (session.topics.has(item) && (item !== "workspace" || granted(session, "workspace.read")))
               send(session, { v: VERSION, kind: "event", topic: item, epoch, revision: currentRevision, value })
           } catch {
-            if (item !== "workspace") session.topics.delete(item)
+            // Do not silently drop "access" subscriptions; disconnect so the client reconnects and resynchronizes.
+            if (item !== "workspace") session.dispose()
           }
         }
       })().finally(() => {
@@ -428,6 +434,7 @@ export function createBroker(options: BrokerOptions) {
     if (beforeCapture.sensitiveFields) return { ...beforeCapture, screenshotSuppressedReason: "sensitive-fields" as const }
     if (agents.get(agentKey(tabId, agent.identity.documentId)) !== agent)
       fail("FORBIDDEN", "The approved page navigated during observation")
+    let latestObservation = beforeCapture
     try {
       const screenshot = await options.capturePage(tabId, { signal, assertAuthorized })
       assertAuthorized()
@@ -441,6 +448,7 @@ export function createBroker(options: BrokerOptions) {
         decodeObservation,
         signal,
       )
+      latestObservation = afterCapture
       assertAuthorized()
       if (afterCapture.sensitiveFields) return { ...afterCapture, screenshotSuppressedReason: "sensitive-fields" as const }
       if (new URL(afterCapture.page.url).origin !== agent.identity.origin)
@@ -450,7 +458,7 @@ export function createBroker(options: BrokerOptions) {
           fail("PAGE_CHANGED", "The viewport changed during screenshot capture; observe again")
       if ((screenshot.width === undefined) !== (screenshot.height === undefined))
         fail("PROTOCOL", "Screenshot dimensions must be provided together")
-      return decodeObservation({
+      const observed = decodeObservation({
         ...afterCapture,
         screenshot: {
           ...screenshot,
@@ -462,10 +470,14 @@ export function createBroker(options: BrokerOptions) {
               : screenshot.width / afterCapture.viewport.width,
         },
       })
+      // Ensure the full response envelope (with worst-case 80-char request id) stays within MAX_BYTES.
+      if (!boundedJson({ v: VERSION, kind: "result", id: "x".repeat(80), value: observed }))
+        throw new BridgeError("PAYLOAD_TOO_LARGE", "Viewport observation exceeds bridge limits")
+      return observed
     } catch (reason) {
       assertAuthorized()
       if (reason instanceof BridgeError && reason.code === "PAYLOAD_TOO_LARGE")
-        return { ...observation, screenshotSuppressedReason: "too-large" as const }
+        return { ...latestObservation, screenshotSuppressedReason: "too-large" as const }
       if (reason instanceof BridgeError) throw reason
       return { ...observation, screenshotSuppressedReason: "unavailable" as const }
     }
@@ -682,8 +694,12 @@ export function createBroker(options: BrokerOptions) {
     }
     let result: unknown
     if (editorWriteMethod(method)) {
+      if (unknownEditors.has(reference.instanceId))
+        fail("EDITOR_RESULT_UNKNOWN", "Previous editor write outcome is unknown; reread before editing")
       const input = request.params as unknown as EditorWriteInput
-      if (input.content.value.length > descriptor.maxInputChars) fail("PAYLOAD_TOO_LARGE", "Editor input exceeds adapter limit")
+      const normalizedText = input.content.value.replaceAll("\r\n", "\n").replaceAll("\r", "\n")
+      if (input.content.value.length > descriptor.maxInputChars || normalizedText.length > descriptor.maxInputChars)
+        fail("PAYLOAD_TOO_LARGE", "Editor input exceeds adapter limit")
       const action = method === "editor.content.insert" ? "insert" : "replace"
       const write = {
         action,
@@ -699,7 +715,7 @@ export function createBroker(options: BrokerOptions) {
         fail("SELECTION_CONFLICT", "Editor selection changed; read the current selection again")
       const checked = {
         ...write,
-        text: input.content.value,
+        text: normalizedText,
         revision: context.revision,
         selectionFingerprint: context.selectionFingerprint,
       }
@@ -716,6 +732,8 @@ export function createBroker(options: BrokerOptions) {
       )
       await revalidateTarget()
       await guard()
+      if (unknownEditors.has(reference.instanceId))
+        fail("EDITOR_RESULT_UNKNOWN", "Previous editor write outcome is unknown; reread before editing")
       const prepared = await invokeEditor({ ...operation(1_500), phase: "prepare", write: checked }, signal)
       if (
         !boundedJson(prepared) ||
@@ -743,7 +761,7 @@ export function createBroker(options: BrokerOptions) {
         ])) !== checked.selectionFingerprint
       )
         fail("SELECTION_CONFLICT", "Editor selection changed; read the current selection again")
-      const text = checked.text.replaceAll("\r\n", "\n").replaceAll("\r", "\n")
+      const text = checked.text
       const from = action === "insert" ? prepared.end : prepared.start
       const after = prepared.before.slice(0, from) + text + prepared.before.slice(prepared.end)
       const revision = await digest(["revision", reference.instanceId, after])
@@ -782,6 +800,7 @@ export function createBroker(options: BrokerOptions) {
           ].includes(error.code)
         )
           throw error
+        unknownEditors.set(reference.instanceId, ++editorSeq)
         fail("EDITOR_RESULT_UNKNOWN", "Editor write outcome is unknown; reread before editing")
       }
       try {
@@ -806,19 +825,28 @@ export function createBroker(options: BrokerOptions) {
         return receipt
       } catch {
         // Any post-commit verification failure leaves the document state uncertain; never replay.
+        unknownEditors.set(reference.instanceId, ++editorSeq)
         fail("EDITOR_RESULT_UNKNOWN", "Editor write result could not be verified; reread before editing")
       }
     } else {
+      const readSeq = ++editorSeq
       await guard()
       result = await invokeEditor({ ...operation(1_500), method }, signal)
+      await revalidateTarget()
+      await guard()
+      const decoded = decodeEditorResult(method, result)
+      if (
+        !sameReference(decoded.reference, reference) ||
+        ("text" in decoded && decoded.text.length > descriptor.maxOutputChars)
+      )
+        fail("PROTOCOL", "Editor result differs from the registered target or limits")
+      if (method === "editor.state.read" || method === "editor.content.read") {
+        const unknownSince = unknownEditors.get(reference.instanceId)
+        if (unknownSince !== undefined && readSeq > unknownSince) unknownEditors.delete(reference.instanceId)
+      }
+      if ("adapter" in decoded) return { ...decoded, adapter: descriptor }
+      return decoded
     }
-    await revalidateTarget()
-    await guard()
-    const decoded = decodeEditorResult(method, result)
-    if (!sameReference(decoded.reference, reference) || ("text" in decoded && decoded.text.length > descriptor.maxOutputChars))
-      fail("PROTOCOL", "Editor result differs from the registered target or limits")
-    if ("adapter" in decoded) return { ...decoded, adapter: descriptor }
-    return decoded
   }
 
   async function handle(session: Session, request: Request, signal: AbortSignal): Promise<unknown> {
@@ -937,7 +965,13 @@ export function createBroker(options: BrokerOptions) {
           return { id: "existing", status: "granted" }
         cleanupApprovals()
         const previous = [...approvals.values()].find((entry) => entry.session === session)
-        if (previous) return { id: previous.request.id, status: "pending" }
+        if (previous) {
+          const sameCaps =
+            previous.request.capabilities.length === requested.length &&
+            requested.every((cap) => previous.request.capabilities.includes(cap))
+          if (sameCaps) return { id: previous.request.id, status: "pending" }
+          fail("BUSY", "A different access request is already pending for this document")
+        }
         if (approvals.size >= 20) fail("BUSY", "Too many pending access requests")
         let editor: AccessRequest["editor"]
         if (requested.some((item) => editorCapabilities.some((capability) => capability === item))) {
@@ -976,6 +1010,7 @@ export function createBroker(options: BrokerOptions) {
       case "access.decide":
         requireUI(session)
         return serial(async () => {
+          const startRevokeEpoch = revokeEpoch
           cleanupApprovals()
           const entry = approvals.get(String(params.id))
           if (!entry || !sessions.has(entry.session)) fail("EXPIRED", "The requesting document is no longer connected")
@@ -987,14 +1022,20 @@ export function createBroker(options: BrokerOptions) {
               if (reference.adapterId !== entry.request.editor.id || reference.adapterVersion !== entry.request.editor.version)
                 fail("DOCUMENT_CHANGED", "The editor changed before approval")
             }
-            if (!sessions.has(entry.session) || signal.aborted) fail("EXPIRED", "The requesting document disconnected")
+            if (!sessions.has(entry.session) || signal.aborted || revokeEpoch !== startRevokeEpoch)
+              fail("EXPIRED", "The requesting document or permission changed")
             const previous = grants
             const candidate = grants.filter((g) => g.expiresAt > Date.now() && g.key !== entry.session.identity.key)
             if (candidate.length >= 64) fail("BUSY", "Revoke an existing grant first")
             candidate.push({ ...entry.request, key: entry.session.identity.key, expiresAt: Date.now() + 3_600_000 })
             await persist(candidate)
             // Permission removal clears live receipts immediately, even during persistence.
-            if (grants !== previous || !sessions.has(entry.session) || invalidatedTabs.has(entry.request.tabId)) {
+            if (
+              revokeEpoch !== startRevokeEpoch ||
+              grants !== previous ||
+              !sessions.has(entry.session) ||
+              invalidatedTabs.has(entry.request.tabId)
+            ) {
               await persist()
               fail("EXPIRED", "The requesting document or permission changed")
             }
@@ -1040,13 +1081,23 @@ export function createBroker(options: BrokerOptions) {
   }
   function budget(session: Session) {
     const now = Date.now()
-    globalTokens = Math.min(120, globalTokens + (now - globalAt) / 10)
+    if (session.identity.kind === "ui") {
+      uiGlobalTokens = Math.min(120, uiGlobalTokens + Math.max(0, now - uiGlobalAt) / 10)
+      uiGlobalAt = now
+      session.tokens = Math.min(30, session.tokens + Math.max(0, now - session.tokenAt) / 200)
+      session.tokenAt = now
+      if (uiGlobalTokens < 1 || session.tokens < 1) return false
+      uiGlobalTokens--
+      session.tokens--
+      return true
+    }
+    globalTokens = Math.min(120, globalTokens + Math.max(0, now - globalAt) / 10)
     globalAt = now
     const bucket = buckets.get(session.identity.key) ?? { tokens: 30, at: now }
-    bucket.tokens = Math.min(30, bucket.tokens + (now - bucket.at) / 200)
+    bucket.tokens = Math.min(30, bucket.tokens + Math.max(0, now - bucket.at) / 200)
     bucket.at = now
     buckets.set(session.identity.key, bucket)
-    session.tokens = Math.min(30, session.tokens + (now - session.tokenAt) / 200)
+    session.tokens = Math.min(30, session.tokens + Math.max(0, now - session.tokenAt) / 200)
     session.tokenAt = now
     if (globalTokens < 1 || bucket.tokens < 1 || session.tokens < 1) return false
     globalTokens--
@@ -1063,15 +1114,24 @@ export function createBroker(options: BrokerOptions) {
       port.disconnect()
       return
     }
-    if (sessions.size >= 64 || [...sessions].filter((s) => s.identity.key === identity.key).length >= 4) {
-      port.disconnect()
-      return
-    }
-    if (buckets.size >= 128 && !buckets.has(identity.key)) {
-      for (const [key, bucket] of buckets) if (Date.now() - bucket.at > 60_000) buckets.delete(key)
-      if (buckets.size >= 128) {
+    if (identity.kind === "ui") {
+      const uiCount = [...sessions].filter((s) => s.identity.kind === "ui").length
+      if (uiCount >= 16) {
         port.disconnect()
         return
+      }
+    } else {
+      const nonUiCount = [...sessions].filter((s) => s.identity.kind !== "ui").length
+      if (nonUiCount >= 64 || [...sessions].filter((s) => s.identity.key === identity.key).length >= 4) {
+        port.disconnect()
+        return
+      }
+      if (buckets.size >= 128 && !buckets.has(identity.key)) {
+        for (const [key, bucket] of buckets) if (Date.now() - bucket.at > 60_000) buckets.delete(key)
+        if (buckets.size >= 128) {
+          port.disconnect()
+          return
+        }
       }
     }
     const session: Session = {
@@ -1103,6 +1163,10 @@ export function createBroker(options: BrokerOptions) {
       if (agents.get(key) === session) {
         agents.delete(key)
         editorCalls.delete(key)
+        const prefix = `${session.editorInstance}_`
+        for (const instanceId of [...unknownEditors.keys()]) {
+          if (instanceId.startsWith(prefix)) unknownEditors.delete(instanceId)
+        }
       }
       for (const approval of editorApprovals.values())
         if (approval.session === session || approval.agent === session)
@@ -1236,6 +1300,7 @@ export function createBroker(options: BrokerOptions) {
       return invalidation
     },
     revokeAll() {
+      revokeEpoch++
       revokedDuringLoad = true
       if (grants.length) grantRevision++
       grants = []

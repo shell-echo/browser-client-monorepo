@@ -14,12 +14,13 @@ import {
 } from "@browser-client/ui/components/sheet"
 import { ThemeSwitcher } from "@browser-client/ui/components/theme-switcher"
 import { useIsMobile } from "@browser-client/ui/hooks/use-mobile"
+import { additionalLinks } from "./additional-links"
 
 const links = [
   { href: "#overview", label: "Overview" },
   { href: "#features", label: "Features" },
   { href: "#resources", label: "Resources" },
-  { href: "/extension", label: "Connect extension" },
+  ...additionalLinks,
 ]
 
 export function SiteHeader() {
