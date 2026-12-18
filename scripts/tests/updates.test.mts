@@ -8,6 +8,7 @@ import { tmpdir } from "node:os"
 import { join } from "node:path"
 import { fileURLToPath } from "node:url"
 import { parse } from "yaml"
+import { parsePnpmLockfile } from "../lib/lockfile.mts"
 import { createRegistry, solveUpdates, stableVersions, updateDependencies, verifyResolvedUpdates } from "../lib/updates.mts"
 import { fingerprint, promote } from "../lib/workspace.mts"
 
@@ -256,9 +257,10 @@ test("the current workspace replays its font, shared icons and managed Admin rou
   const ui = JSON.parse(await readFile(join(root, "packages/ui/package.json"), "utf8"))
   assert.equal(ui.dependencies["@fontsource-variable/inter"], font.version)
   assert.equal(
-    parse(await readFile(join(root, "pnpm-lock.yaml"), "utf8")).importers["packages/ui"].dependencies[
-      "@fontsource-variable/inter"
-    ].version,
+    parsePnpmLockfile<{
+      importers: Record<string, { dependencies: Record<string, { version: string }> }>
+    }>(await readFile(join(root, "pnpm-lock.yaml"), "utf8")).importers["packages/ui"].dependencies["@fontsource-variable/inter"]
+      .version,
     font.version,
   )
   const icons = required(receipt.entries.find((entry) => entry.id === "catalog:default:lucide-react"))

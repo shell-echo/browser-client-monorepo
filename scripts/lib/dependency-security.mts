@@ -16,13 +16,17 @@ import { readFile, realpath } from "node:fs/promises"
 import { createRequire } from "node:module"
 import { join } from "node:path"
 import { parse } from "yaml"
+import { parsePnpmLockfile } from "./lockfile.mts"
 
 export const bracesAdvisory = "https://github.com/advisories/GHSA-vfj7-8cjw-p6xm"
 export const deepmergeAdvisory = "https://github.com/advisories/GHSA-gcqx-w48m-w2h4"
 
 export async function verifyBracesPatch(root: string) {
   const workspace = parse(await readFile(join(root, "pnpm-workspace.yaml"), "utf8"))
-  const lock = parse(await readFile(join(root, "pnpm-lock.yaml"), "utf8"))
+  const lock = parsePnpmLockfile<{
+    patchedDependencies?: Record<string, string>
+    snapshots: Record<string, unknown>
+  }>(await readFile(join(root, "pnpm-lock.yaml"), "utf8"))
   const patch = "patches/braces@3.0.3.patch"
   assert.equal(workspace.patchedDependencies?.["braces@3.0.3"], patch, "Local braces patch is not registered")
   const hash = createHash("sha256")
@@ -56,7 +60,10 @@ export async function verifyBracesPatch(root: string) {
 
 export async function verifyDeepmergePatch(root: string) {
   const workspace = parse(await readFile(join(root, "pnpm-workspace.yaml"), "utf8"))
-  const lock = parse(await readFile(join(root, "pnpm-lock.yaml"), "utf8"))
+  const lock = parsePnpmLockfile<{
+    patchedDependencies?: Record<string, string>
+    snapshots: Record<string, unknown>
+  }>(await readFile(join(root, "pnpm-lock.yaml"), "utf8"))
   const patch = "patches/deepmerge@4.3.1.patch"
   assert.equal(workspace.patchedDependencies?.["deepmerge@4.3.1"], patch, "Local deepmerge patch is not registered")
   const hash = createHash("sha256")
@@ -116,12 +123,21 @@ export function classifyAudit(
 ) {
   const audit = value as AuditResponse
   assert(
-    audit.metadata?.vulnerabilities && audit.advisories && !audit.error,
+    audit.metadata?.vulnerabilities && typeof audit.metadata.vulnerabilities === "object" && audit.advisories && !audit.error,
     "Dependency audit response is invalid or the registry request failed",
   )
+  const counts = audit.metadata.vulnerabilities as Record<string, unknown>
+  const reportedTotal = ["info", "low", "moderate", "high", "critical"].reduce(
+    (sum, level) => sum + (typeof counts[level] === "number" ? counts[level] : 0),
+    0,
+  )
+  const advisoryList = Object.values(audit.advisories)
+  if (reportedTotal > 0) {
+    assert(advisoryList.length > 0, "Dependency audit reported vulnerabilities without advisory details")
+  }
   const mitigated = [],
     unresolved = []
-  for (const advisory of Object.values(audit.advisories)) {
+  for (const advisory of advisoryList) {
     const patched = [
       { receipt, url: bracesAdvisory, name: "braces" },
       { receipt: deepmergeReceipt, url: deepmergeAdvisory, name: "deepmerge" },

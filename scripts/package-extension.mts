@@ -1,6 +1,6 @@
 import assert from "node:assert/strict"
 import { createHash, randomUUID } from "node:crypto"
-import { lstat, readFile, readdir, mkdir, writeFile, link, rm } from "node:fs/promises"
+import { lstat, readFile, readdir, mkdir, writeFile, link, rename, rm } from "node:fs/promises"
 import { join, resolve } from "node:path"
 import { fileURLToPath, pathToFileURL } from "node:url"
 import { crc32 } from "node:zlib"
@@ -37,7 +37,13 @@ function archiveName(name: string) {
   )
   const parts = name.split("/")
   assert(
-    parts.every((part) => part && ![".", "..", ".git", "node_modules"].includes(part) && !part.startsWith(".env")),
+    parts.every(
+      (part) =>
+        part &&
+        ![".", "..", ".git", "node_modules", ".vite", ".DS_Store", "Thumbs.db"].includes(part) &&
+        !part.startsWith(".env") &&
+        !/\.(?:map|pem|key)$/i.test(part),
+    ),
     "Refusing private or ambiguous files in the production archive",
   )
   assert(Buffer.byteLength(name) <= 65535, "ZIP resource name is too long")
@@ -166,7 +172,16 @@ export async function packageExtension(root: string, id: string, dryRun = false)
     temporary = join(output, ".archive.partial")
   try {
     await writeFile(temporary, archive, { flag: "wx", mode: 0o600 })
-    await link(temporary, artifact) // Atomic publication without replacing an existing file.
+    try {
+      await link(temporary, artifact) // Atomic publication without replacing an existing file.
+    } catch (error) {
+      const code = (error as NodeJS.ErrnoException).code
+      if (code === "EXDEV" || code === "EPERM" || code === "ENOTSUP" || code === "ENOSYS") {
+        await rename(temporary, artifact)
+      } else {
+        throw error
+      }
+    }
   } finally {
     await rm(temporary, { force: true })
   }

@@ -12,6 +12,7 @@ import { assertRemovable, runMaintenance } from "../lib/maintenance.mts"
 import { planCleanup } from "../clean-reinit.mts"
 import { createCommandRunner } from "../lib/commands.mts"
 import { exists, fingerprint } from "../lib/workspace.mts"
+import { parsePnpmLockfile, updatePnpmLockfile } from "../lib/lockfile.mts"
 
 const config = (apps: AppsConfig["apps"]) => ({ schemaVersion: 1, apps })
 async function fixture(
@@ -328,4 +329,31 @@ test("planning cannot commit a transient registry version even when its bytes ar
   )
   assert.equal(await fingerprint(root), before)
   await assert.rejects(readFile(join(root, ".reinit/lock/owner.json")), /ENOENT/)
+})
+
+test("updatePnpmLockfile preserves pnpm 12 multi-document packageManagerDependencies while restoring importers", () => {
+  const multiDoc = [
+    "lockfileVersion: '9.0'",
+    "importers:",
+    "  .:",
+    "    packageManagerDependencies:",
+    "      '@pnpm/exe.darwin-arm64':",
+    "        specifier: 12.29.0",
+    "        version: 12.29.0",
+    "---",
+    "lockfileVersion: '9.0'",
+    "settings:",
+    "  autoInstallPeers: true",
+    "importers:",
+    "  .: {}",
+    "",
+  ].join("\n")
+  const updated = updatePnpmLockfile<{ importers?: Record<string, unknown> }>(multiDoc, (main) => {
+    main.importers ??= {}
+    main.importers["apps/portal"] = { dependencies: { next: { specifier: "16.5.3", version: "16.5.3" } } }
+  })
+  assert.match(updated, /packageManagerDependencies/)
+  assert.match(updated, /\n---\n/)
+  const main = parsePnpmLockfile<{ importers: Record<string, unknown> }>(updated)
+  assert.deepEqual(main.importers["apps/portal"], { dependencies: { next: { specifier: "16.5.3", version: "16.5.3" } } })
 })

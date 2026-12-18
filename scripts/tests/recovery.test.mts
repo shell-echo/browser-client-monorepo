@@ -280,9 +280,13 @@ test("concurrent recoveries claim each owner generation once, including an inter
       // and filesystem restoration are covered by the CLI acceptance suite.
       await writeFile(join(bin, "pnpm"), `#!${process.execPath}\nsetTimeout(()=>{},300)\n`, { mode: 0o755 })
       const previousPath = process.env.PATH
+      const previousExecPath = process.env.npm_execpath
       process.env.PATH = `${bin}:${previousPath ?? ""}`
+      delete process.env.npm_execpath
       t.after(() => {
         process.env.PATH = previousPath
+        if (previousExecPath === undefined) delete process.env.npm_execpath
+        else process.env.npm_execpath = previousExecPath
       })
       const child = spawn(process.execPath, ["-e", ""], { stdio: "ignore" })
       assert(child.pid)

@@ -1,7 +1,7 @@
 import assert from "node:assert/strict"
 import { chromium } from "playwright"
 import { mkdir } from "node:fs/promises"
-import { join, resolve, relative } from "node:path"
+import { isAbsolute, join, resolve, relative } from "node:path"
 import { fileURLToPath } from "node:url"
 import { createCommandRunner, handleCancellation } from "./lib/commands.mts"
 import { finishVerification } from "./lib/verification.mts"
@@ -9,12 +9,10 @@ import { scanAccessibility } from "./lib/accessibility.mts"
 import type { MaintenanceReport } from "./lib/contracts.mts"
 
 const root = fileURLToPath(new URL("../", import.meta.url))
-const base = join(root, ".reinit/verification")
+const base = resolve(process.env.BROWSER_TEST_OUTPUT_ROOT ?? join(root, ".reinit/verification"))
 const runDir = resolve(process.argv[2] ?? join(base, `accessibility-engine-${Date.now()}`))
-assert(
-  relative(base, runDir) && !relative(base, runDir).startsWith(".."),
-  "Accessibility reports must stay in verification output",
-)
+const rel = relative(base, runDir)
+assert(rel && !rel.startsWith("..") && !isAbsolute(rel), "Accessibility reports must stay in verification output")
 await mkdir(runDir, { recursive: true, mode: 0o700 })
 const report: MaintenanceReport & { runDir: string; checks: string[] } = {
   runDir,

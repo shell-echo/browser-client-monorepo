@@ -20,6 +20,7 @@ import { readFile, readdir, writeFile } from "node:fs/promises"
 import { join } from "node:path"
 import semver from "semver"
 import { parse, parseDocument } from "yaml"
+import { parsePnpmLockfile } from "./lockfile.mts"
 import { mergeManifest, readJson, writeJson } from "./integrate.mts"
 import { readApplications, toolchainFor, type Application } from "./apps.mts"
 import { exists } from "./workspace.mts"
@@ -285,7 +286,7 @@ export async function updateDependencies({
   const document = parseDocument(await readFile(join(root, "pnpm-workspace.yaml"), "utf8"))
   assert.equal(document.errors.length, 0, "Invalid workspace YAML")
   const workspace: WorkspacePolicy = document.toJS()
-  const lock: Lockfile = parse(await readFile(join(root, "pnpm-lock.yaml"), "utf8"))
+  const lock: Lockfile = parsePnpmLockfile<Lockfile>(await readFile(join(root, "pnpm-lock.yaml"), "utf8"))
   const manifests = await manifestsAt(root)
   const apps =
     applications ??
@@ -347,10 +348,11 @@ export async function updateDependencies({
     }
   }
   for (const item of manifests) {
-    const { path } = item,
-      target = path.split("/")[1],
-      template = templates[target]
-    const type = typeOf(target)
+    const { path } = item
+    const isApp = path.startsWith("apps/")
+    const target = isApp ? path.split("/")[1] : ""
+    const template = isApp ? templates[target] : undefined
+    const type = isApp ? typeOf(target) : undefined
     const applicationPolicy = type ? applicationDependencies[type] : undefined
     const automaticCatalogs = !apps || path === "." || path.startsWith("packages/") || Boolean(type)
     if (path.startsWith("apps/") && template) {
@@ -509,7 +511,7 @@ export async function updateDependencies({
 }
 
 export async function verifyResolvedUpdates(root: string, receipt: DependencyReceipt) {
-  const lock: Lockfile = parse(await readFile(join(root, "pnpm-lock.yaml"), "utf8"))
+  const lock: Lockfile = parsePnpmLockfile<Lockfile>(await readFile(join(root, "pnpm-lock.yaml"), "utf8"))
   const workspace: WorkspacePolicy = parse(await readFile(join(root, "pnpm-workspace.yaml"), "utf8"))
   // Verify actual dependencies too: a legacy receipt may be empty, and an
   // indirect dependency may install an extra ESLint outside the direct plan.

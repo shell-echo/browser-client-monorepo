@@ -257,3 +257,21 @@ test("SIGINT during cleanup releases the owned lock and keeps pending backups", 
   assert.equal(await exists(join(root, ".reinit/lock")), false)
   assert.equal(await exists(oldest), true)
 })
+
+test("cleanup matches backup journal root regardless of trailing slash", async (t) => {
+  const root = await realpath(await mkdtemp(join(tmpdir(), "browser-client-cleanup-slash-")))
+  t.after(() => rm(root, { recursive: true, force: true }))
+  const id = "app-add-trailing-slash"
+  const backupDir = join(root, ".reinit/backups", id)
+  const stageDir = join(root, ".reinit/staging", id)
+  await mkdir(backupDir, { recursive: true })
+  await mkdir(stageDir, { recursive: true })
+  const journalPath = join(backupDir, "journal.json")
+  await writeFile(journalPath, JSON.stringify({ schemaVersion: 2, state: "complete", root: `${root}/`, stage: stageDir }))
+  const oldTime = new Date(Date.now() - 30 * 86_400_000)
+  await utimes(journalPath, oldTime, oldTime)
+  await utimes(backupDir, oldTime, oldTime)
+  const plan = await planCleanup(root, { keep: 0, days: 7 })
+  assert(plan.candidates.some((entry) => entry.kind === "backup" && entry.id === id))
+  assert(plan.candidates.some((entry) => entry.kind === "staging" && entry.id === id))
+})

@@ -1,8 +1,9 @@
 import assert from "node:assert/strict"
 import { readFile, lstat, rm, mkdir } from "node:fs/promises"
 import { randomUUID } from "node:crypto"
+import { hostname } from "node:os"
 import { join, resolve } from "node:path"
-import { recoverPromotion, exists, writeAtomicJson, type PromotionJournal } from "./workspace.mts"
+import { recoverPromotion, exists, writeAtomicJson, ensureRealDirectory, type PromotionJournal } from "./workspace.mts"
 import { inspectCommandScope, createCommandScope, releaseRetainedCommandScope } from "./command-scopes.mts"
 import { createCommandRunner, handleCancellation } from "./commands.mts"
 
@@ -12,9 +13,28 @@ function processOrGroupExists(pid: number, group: boolean) {
     process.kill(group && process.platform !== "win32" ? -pid : pid, 0)
     return true
   } catch (error) {
-    if ((error as NodeJS.ErrnoException).code === "ESRCH") return false
+    const code = (error as NodeJS.ErrnoException).code
+    if (code === "ESRCH") return false
+    if (code === "EPERM") {
+      throw new Error(
+        `Cannot verify whether PID ${pid} is still owned by maintenance (EPERM); confirm the process exited manually before clearing the lock`,
+        { cause: error },
+      )
+    }
     throw error
   }
+}
+
+function pnpmInvocation(args: string[]): { command: string; args: string[] } {
+  if (process.platform === "win32") {
+    const execPath = process.env.npm_execpath
+    if (execPath) {
+      if (/\.[cm]?js$/i.test(execPath)) return { command: process.execPath, args: [execPath, ...args] }
+      return { command: execPath, args }
+    }
+    return { command: "pnpm.cmd", args }
+  }
+  return { command: "pnpm", args }
 }
 export async function recoverMaintenance(
   root: string,
@@ -33,6 +53,11 @@ export async function recoverMaintenance(
     assert(owner.stage === undefined && owner.backup === undefined, "Unexpected cleanup lock metadata")
     console.log(JSON.stringify({ operation: "recover", kind: "cleanup", id, backup: null, apply }, null, 2))
     if (!apply) return
+    if (typeof owner.hostname === "string" && owner.hostname !== hostname()) {
+      throw new Error(
+        `Cleanup lock belongs to host ${owner.hostname} (current host: ${hostname()}); run recovery on that host or confirm completion manually`,
+      )
+    }
     assert(!processOrGroupExists(owner.pid, false), "The cleanup owner is still running")
     await hooks.boundary?.("before-claim")
     const generation = owner.recoveryGeneration === undefined ? "initial" : owner.recoveryGeneration
@@ -40,6 +65,11 @@ export async function recoverMaintenance(
     const claim = join(lock, `recovery-${generation}`)
     try {
       await mkdir(claim, { mode: 0o700 })
+      await writeAtomicJson(join(claim, "claim.json"), {
+        pid: process.pid,
+        hostname: hostname(),
+        claimedAt: new Date().toISOString(),
+      })
     } catch (error) {
       throw new Error(`Recovery owner generation is already claimed or cannot be acquired; inspect ${claim} before retrying`, {
         cause: error,
@@ -53,6 +83,7 @@ export async function recoverMaintenance(
     await writeAtomicJson(join(lock, "owner.json"), {
       ...owner,
       pid: process.pid,
+      hostname: hostname(),
       recoveryGeneration: randomUUID(),
     })
     await rm(lock, { recursive: true })
@@ -71,10 +102,27 @@ export async function recoverMaintenance(
   }
   console.log(JSON.stringify({ operation: "recover", id, backup: hasJournal ? backup : null, apply }, null, 2))
   if (!apply) return
+  if (typeof owner.hostname === "string" && owner.hostname !== hostname()) {
+    throw new Error(
+      `Maintenance lock belongs to host ${owner.hostname} (current host: ${hostname()}); run recovery on that host or confirm completion manually`,
+    )
+  }
   assert(!processOrGroupExists(owner.pid, false), "The maintenance owner is still running")
   if (owner.processesStopped !== true) {
     assert(typeof owner.scope === "string", "Process ownership cannot be established; preserve the lock for manual inspection")
-    for (const record of inspectCommandScope(owner.scope)) {
+    let scopeRecords: ReturnType<typeof inspectCommandScope>
+    try {
+      scopeRecords = inspectCommandScope(owner.scope)
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code === "ENOENT") {
+        throw new Error(
+          `Process scope metadata at ${owner.scope} is missing (for example after a host reboot); verify no maintenance processes remain and inspect .reinit/lock/owner.json before clearing the lock`,
+          { cause: error },
+        )
+      }
+      throw error
+    }
+    for (const record of scopeRecords) {
       assert(record.state !== "starting", "A child process registration is unresolved; preserve the recovery state")
       if (record.pid !== null && record.pid !== owner.pid)
         assert(!processOrGroupExists(record.pid, true), "An owned process group is still running; stop it before recovery")
@@ -86,6 +134,11 @@ export async function recoverMaintenance(
   const claim = join(lock, `recovery-${generation}`)
   try {
     await mkdir(claim, { mode: 0o700 })
+    await writeAtomicJson(join(claim, "claim.json"), {
+      pid: process.pid,
+      hostname: hostname(),
+      claimedAt: new Date().toISOString(),
+    })
   } catch (error) {
     throw new Error(`Recovery owner generation is already claimed or cannot be acquired; inspect ${claim} before retrying`, {
       cause: error,
@@ -96,12 +149,16 @@ export async function recoverMaintenance(
     owner,
     "Recovery owner changed before its claim was acquired",
   )
-  const scope = createCommandScope()
+  const scopesDir = join(state, "scopes")
+  await ensureRealDirectory(scopesDir)
+  const scope = createCommandScope(process.env, scopesDir)
   scope.attach(process.pid)
   scope.retain()
   const recoveryOwner = {
     ...owner,
     pid: process.pid,
+    hostname: hostname(),
+    startedAt: new Date().toISOString(),
     scope: scope.path,
     operation: "recovery",
     processesStopped: false,
@@ -114,7 +171,8 @@ export async function recoverMaintenance(
   let failure: unknown
   try {
     if (hasJournal) await recoverPromotion(backup, root)
-    await runner.run("pnpm", ["check"])
+    const checkCmd = pnpmInvocation(["check"])
+    await runner.run(checkCmd.command, checkCmd.args)
     success = true
   } catch (error) {
     failure = error
@@ -128,7 +186,7 @@ export async function recoverMaintenance(
     } finally {
       dispose()
       if (success) {
-        if (typeof owner.scope === "string" && (await exists(owner.scope))) releaseRetainedCommandScope(owner.scope)
+        if (typeof owner.scope === "string" && (await exists(owner.scope))) releaseRetainedCommandScope(owner.scope, scopesDir)
         scope.settle()
         await rm(lock, { recursive: true })
       }

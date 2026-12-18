@@ -437,6 +437,9 @@ test("extension reinit reapplies CRXJS and shared UI while preserving the manife
   assert(config.includes('name: "browser-client:theme-bootstrap"'))
   assert(config.includes('if (id === "/theme-init.js")'))
   assert(config.includes('new URL("../../packages/ui/src/lib/theme-init.js", import.meta.url)'))
+  assert(config.includes('name: "browser-client:crx-worker-url"'))
+  assert(config.includes('if (id.split("?")[0] !== "/@crx/client-worker") return'))
+  assert(config.includes("new URL(`${parsedUrl.pathname}${parsedUrl.search}`, `${$1}://localhost:${$2}`)"))
   assert(!config.includes("rollupOptions"))
   assert.deepEqual(JSON.parse(await readFile(join(app, "tsconfig.app.json"), "utf8")).compilerOptions.types, ["chrome"])
   assert.equal(

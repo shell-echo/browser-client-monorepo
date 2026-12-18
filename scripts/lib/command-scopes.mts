@@ -56,7 +56,7 @@ function retained(path: string, token: string): boolean {
 }
 
 // Failed maintenance must keep ownership evidence after its outer runner exits.
-export function releaseRetainedCommandScope(path: string) {
+export function releaseRetainedCommandScope(path: string, allowedBaseDir?: string) {
   const initial = JSON.parse(readFileSync(join(path, filename), "utf8")) as ScopeOwner
   const owner = readOwner(path, initial.token)
   if (!owner.retainForRecovery) return
@@ -65,7 +65,9 @@ export function releaseRetainedCommandScope(path: string) {
     root = dirname(root)
     readOwner(root, initial.token)
   }
-  if (realpathSync(dirname(root)) !== realpathSync(tmpdir()) || !/^browser-client-command-[A-Za-z0-9]{6}$/.test(basename(root)))
+  const parentDir = realpathSync(dirname(root))
+  const allowedParents = [realpathSync(tmpdir()), ...(allowedBaseDir ? [realpathSync(allowedBaseDir)] : [])]
+  if (!allowedParents.includes(parentDir) || !/^browser-client-command-[A-Za-z0-9]{6}$/.test(basename(root)))
     throw new Error(`Refusing to reclaim a non-command temporary directory: ${root}`)
   writeOwner(path, { ...owner, retainForRecovery: false })
   try {
@@ -118,9 +120,9 @@ function checkAncestors({ root, path, token }: ScopeLocation) {
 // nested runner can stop its own services without touching sibling commands.
 // Keep settled records until the outer command completes, so a killed middle
 // process cannot hide its separately detached children from the outer runner.
-export function createCommandScope(environment: NodeJS.ProcessEnv = process.env) {
+export function createCommandScope(environment: NodeJS.ProcessEnv = process.env, baseDir?: string) {
   try {
-    return prepareScope(environment)
+    return prepareScope(environment, baseDir)
   } catch (caught) {
     const error = toError(caught)
     error.unsafeToRestore = true
@@ -128,13 +130,14 @@ export function createCommandScope(environment: NodeJS.ProcessEnv = process.env)
   }
 }
 
-function prepareScope(environment: NodeJS.ProcessEnv) {
+function prepareScope(environment: NodeJS.ProcessEnv, baseDir?: string) {
   let inherited: ScopeLocation | undefined
   if (environment[environmentKey] !== undefined) {
     inherited = JSON.parse(environment[environmentKey])
     checkAncestors(inherited!)
   }
-  const path = mkdtempSync(join(inherited?.path ?? tmpdir(), inherited ? "child-" : "browser-client-command-"))
+  const parentDir = inherited?.path ?? baseDir ?? tmpdir()
+  const path = mkdtempSync(join(parentDir, inherited ? "child-" : "browser-client-command-"))
   const root = inherited?.root ?? path
   const token = inherited?.token ?? randomUUID()
   let owner: ScopeOwner = { version: 1, token, pid: null, state: "starting" }

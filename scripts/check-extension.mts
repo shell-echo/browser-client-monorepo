@@ -30,6 +30,13 @@ export async function checkExtension(
     | "content_scripts"
     | "incognito"
     | "minimum_chrome_version"
+    | "icons"
+    | "sandbox"
+    | "oauth2"
+    | "update_url"
+    | "key"
+    | "chrome_url_overrides"
+    | "devtools_page"
   >,
 ) {
   // v3 uses an init function and descriptive record fields. Keep the previous
@@ -46,7 +53,19 @@ export async function checkExtension(
     )
   }
   assert.deepEqual(manifest.content_security_policy, source.content_security_policy, "Production CSP differs from source")
-  for (const field of ["externally_connectable", "side_panel", "incognito", "minimum_chrome_version"] as const) {
+  for (const field of [
+    "externally_connectable",
+    "side_panel",
+    "incognito",
+    "minimum_chrome_version",
+    "icons",
+    "sandbox",
+    "oauth2",
+    "update_url",
+    "key",
+    "chrome_url_overrides",
+    "devtools_page",
+  ] as const) {
     assert.deepEqual(manifest[field], source[field], `Production bridge policy differs from source: ${field}`)
   }
   assert.equal(
@@ -77,6 +96,9 @@ export async function checkExtension(
     return file
   }
   await localAsset(manifest.background.service_worker)
+  if (manifest.icons && typeof manifest.icons === "object") {
+    for (const iconPath of Object.values(manifest.icons)) await localAsset(String(iconPath))
+  }
   for (const script of manifest.content_scripts ?? []) {
     assert(script.js?.length > 0, "Content script has no entry")
     for (const path of [...script.js, ...(script.css ?? [])]) await localAsset(path)
@@ -106,6 +128,7 @@ export async function checkExtension(
       await localAsset(resource)
     }
   }
+  assert(manifest.action?.default_popup, "Manifest action.default_popup is missing")
   for (const page of [
     manifest.action.default_popup,
     manifest.options_page,
@@ -113,35 +136,42 @@ export async function checkExtension(
   ]) {
     const file = await localAsset(page)
     const html = await readFile(file, "utf8")
-    const scripts = [...html.matchAll(/<script\b([^>]*)>([\s\S]*?)<\/script>/g)]
+    const scripts = [...html.matchAll(/<script\b([^>]*)>([\s\S]*?)<\/script>/gi)]
     assert(scripts.length > 0, `Page has no entry script: ${page}`)
     for (const [, attributes, body] of scripts) {
       assert.equal(body.trim(), "", "MV3 does not allow inline scripts")
-      const src = attributes.match(/\bsrc="([^"]+)"/)?.[1]
-      assert(src, "Scripts must reference local resources")
-      await localAsset(src, dirname(file))
+      const src = attributes.match(/\bsrc=(?:"([^"]+)"|'([^']+)')/i)
+      const resolvedSrc = src?.[1] ?? src?.[2]
+      assert(resolvedSrc, "Scripts must reference local resources")
+      await localAsset(resolvedSrc, dirname(file))
     }
-    for (const [, href] of html.matchAll(/<link[^>]+href="([^"]+)"/g)) await localAsset(href, dirname(file))
+    for (const match of html.matchAll(/<link\b[^>]+href=(?:"([^"]+)"|'([^']+)')/gi)) {
+      const href = match[1] ?? match[2]
+      if (href) await localAsset(href, dirname(file))
+    }
   }
   async function scan(dir: string) {
     for (const entry of await readdir(dir, { withFileTypes: true })) {
       const file = resolve(dir, entry.name)
       assert(!entry.isSymbolicLink(), `Production output cannot include symbolic links: ${file}`)
       if (entry.isDirectory()) await scan(file)
-      else if (/\.(?:js|mjs|html|json)$/.test(entry.name)) {
-        const content = await readFile(file, "utf8")
-        assert(
-          !/@vite\/client|@react-refresh|@crx\/client|__CRX_HMR_TOKEN__|crx:runtime-reload/.test(content),
-          `Production output contains a development client: ${file}`,
-        )
-        if (entry.name.endsWith(".js") || entry.name.endsWith(".mjs")) {
-          const [imports] = parse(content, file)
-          for (const dependency of imports) {
-            // import.meta and imports whose paths are computed at runtime have
-            // no literal specifier. Browser validation covers the latter.
-            const specifier = dependency.specifier ?? ("n" in dependency ? dependency.n : undefined)
-            if (typeof specifier === "string" && !("glob" in dependency && dependency.glob))
-              await localAsset(specifier, dirname(file))
+      else {
+        assert(!entry.name.endsWith(".map"), `Production output must not contain source maps: ${file}`)
+        if (/\.(?:js|mjs|cjs|css|html|json)$/i.test(entry.name)) {
+          const content = await readFile(file, "utf8")
+          assert(
+            !/@vite\/client|@react-refresh|@crx\/client|__CRX_HMR_TOKEN__|crx:runtime-reload/.test(content),
+            `Production output contains a development client: ${file}`,
+          )
+          if (entry.name.endsWith(".js") || entry.name.endsWith(".mjs")) {
+            const [imports] = parse(content, file)
+            for (const dependency of imports) {
+              // import.meta and imports whose paths are computed at runtime have
+              // no literal specifier. Browser validation covers the latter.
+              const specifier = dependency.specifier ?? ("n" in dependency ? dependency.n : undefined)
+              if (typeof specifier === "string" && !("glob" in dependency && dependency.glob))
+                await localAsset(specifier, dirname(file))
+            }
           }
         }
       }

@@ -46,6 +46,22 @@ test("releasing one recovery scope preserves retained siblings until each is rel
   assert.equal(await exists(outer.path), false)
 })
 
+test("releasing a retained scope in an explicit persistent scopes baseDir succeeds only for that baseDir", async (t) => {
+  const baseDir = await realpath(await mkdtemp(join(tmpdir(), "browser-client-scopes-")))
+  t.after(() => rm(baseDir, { recursive: true, force: true }))
+  const outer = createCommandScope({}, baseDir)
+  outer.attach(process.pid)
+  const child = createCommandScope(outer.env)
+  child.attach(process.pid)
+  child.retain()
+  outer.settle()
+  assert(await exists(child.path))
+  assert.throws(() => releaseRetainedCommandScope(child.path), /non-command temporary directory/)
+  assert(await exists(child.path))
+  releaseRetainedCommandScope(child.path, baseDir)
+  assert.equal(await exists(outer.path), false)
+})
+
 test("explicit runner and command environments register children beneath their recovery owner", async (t) => {
   for (const source of ["runner", "command"] as const) {
     await t.test(source, async () => {
@@ -132,7 +148,8 @@ function nestedWriter(f: Awaited<ReturnType<typeof fixture>>, exitParent = false
     const fs = require('node:fs');
     process.on('SIGTERM', () => {});
     const path = ${JSON.stringify(join(f.root, "apps/data"))};
-    const update = () => { fs.writeFileSync(path + '.pending', 'still-writing'); fs.renameSync(path + '.pending', path); };
+    const pending = ${JSON.stringify(join(f.base, "writer.pending"))};
+    const update = () => { fs.writeFileSync(pending, 'still-writing'); fs.renameSync(pending, path); };
     update();
     fs.writeFileSync(${JSON.stringify(join(f.base, "writer.pid"))}, String(process.pid));
     setInterval(update, 10);

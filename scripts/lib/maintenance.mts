@@ -2,6 +2,7 @@ import type { PackageManifest, TemplateVersions, DependencyReceipt } from "./con
 import { toError } from "./contracts.mts"
 import assert from "node:assert/strict"
 import { randomUUID } from "node:crypto"
+import { hostname } from "node:os"
 import { mkdir, readdir, lstat, rm, readFile, writeFile, chmod } from "node:fs/promises"
 import { join, resolve, sep } from "node:path"
 import {
@@ -11,6 +12,7 @@ import {
   application,
   identityOf,
   assertAppId,
+  assertAvailablePackageName,
   integrationVersion,
   type Application,
   type AppDefinition,
@@ -28,10 +30,10 @@ import {
 } from "./workspace.mts"
 import { createCommandRunner, handleCancellation } from "./commands.mts"
 import { createRegistry, updateDependencies, verifyResolvedUpdates } from "./updates.mts"
+import { parsePnpmLockfile, updatePnpmLockfile } from "./lockfile.mts"
 import { validateBeforePromotion } from "./reinit-validation.mts"
 import { createMaintenanceReport } from "./maintenance-report.mts"
 import { reinitTimeouts, timeoutForCommand } from "./reinit-timeouts.mts"
-import { parse, stringify } from "yaml"
 import { createCommandScope } from "./command-scopes.mts"
 import { fileURLToPath } from "node:url"
 
@@ -117,7 +119,7 @@ export async function runMaintenance(
   offline: boolean,
   hooks: { boundary?: (name: string) => void | Promise<void> } = {},
 ) {
-  assert.equal(Number(process.versions.node.split(".")[0]), 24, "Use Node.js 24 LTS")
+  assert.equal(Number(process.versions.node.split(".")[0]), 26, "Use Node.js 26 LTS")
   const timeouts = reinitTimeouts()
   const baseline = await fingerprint(root)
   await hooks.boundary?.("baseline-read")
@@ -135,6 +137,7 @@ export async function runMaintenance(
       !apps.some((app) => app.id === operation.id) && !(await exists(join(root, "apps", operation.id))),
       "Application directory is already occupied",
     )
+    await assertAvailablePackageName(root, operation.id)
     assert(
       !offline,
       "Creating a new instance requires online official templates; offline reinit remains available for recorded instances",
@@ -163,6 +166,7 @@ export async function runMaintenance(
       !apps.some((app) => app.id === metadata.id) && !(await exists(join(root, "apps", metadata.id))),
       "Restore target is already occupied",
     )
+    await assertAvailablePackageName(root, metadata.id)
     const app = application(metadata.id, metadata.definition, metadata.record)
     apps.push(app)
     config.apps[app.id] = metadata.definition
@@ -187,7 +191,7 @@ export async function runMaintenance(
   const state = join(root, ".reinit")
   if (await exists(state)) assert(!(await lstat(state)).isSymbolicLink(), ".reinit must not be a symbolic link")
   await mkdir(state, { recursive: true, mode: 0o700 })
-  for (const name of ["staging", "backups", "reports", "archives"]) await ensureRealDirectory(join(state, name))
+  for (const name of ["staging", "backups", "reports", "archives", "scopes"]) await ensureRealDirectory(join(state, name))
   const lock = join(state, "lock")
   const id = `${new Date().toISOString().replace(/[:.]/g, "-")}-${randomUUID().slice(0, 8)}`.toLowerCase()
   const stage = join(state, "staging", id)
@@ -215,6 +219,8 @@ export async function runMaintenance(
   const writeOwner = (processesStopped: boolean) =>
     writeAtomicJson(join(lock, "owner.json"), {
       pid: process.pid,
+      hostname: hostname(),
+      startedAt: new Date().toISOString(),
       operation: operation.kind,
       id,
       stage,
@@ -228,8 +234,9 @@ export async function runMaintenance(
   })
   const run = (args: string[], cwd: string, capture = false, env: NodeJS.ProcessEnv = {}) => {
     const pnpm = process.env.npm_execpath
-    const command = pnpm ? process.execPath : "pnpm"
-    const argv = pnpm ? [pnpm, ...args] : args
+    const isJsExec = Boolean(pnpm && /\.[cm]?js$/i.test(pnpm))
+    const command = pnpm ? (isJsExec ? process.execPath : pnpm) : process.platform === "win32" ? "pnpm.cmd" : "pnpm"
+    const argv = pnpm && isJsExec ? [pnpm, ...args] : args
     const timeoutMs = timeoutForCommand(args, timeouts)
     const work = () => runner.run(command, argv, { cwd, capture, env: { ...ownershipEnv, ...env }, timeoutMs })
     return capture ? work() : metrics.phase(`${cwd === root ? "final" : "candidate"}: ${args.join(" ")}`, work, { timeoutMs })
@@ -251,7 +258,7 @@ export async function runMaintenance(
   }
   try {
     await writeOwner(false)
-    scope = createCommandScope()
+    scope = createCommandScope(process.env, join(state, "scopes"))
     scope.attach(process.pid)
     scope.retain()
     ownershipEnv = scope.env
@@ -284,9 +291,16 @@ export async function runMaintenance(
         "Archive changed during restoration",
       )
       const lockPath = join(stage, "pnpm-lock.yaml")
-      const lockfile = parse(await readFile(lockPath, "utf8"))
-      if (restored.metadata.importer) lockfile.importers[app.path] = restored.metadata.importer
-      await writeFile(lockPath, stringify(lockfile))
+      const updatedLock = updatePnpmLockfile<{ importers?: Record<string, unknown> }>(
+        await readFile(lockPath, "utf8"),
+        (lockfile) => {
+          if (restored.metadata.importer) {
+            lockfile.importers ??= {}
+            lockfile.importers[app.path] = restored.metadata.importer
+          }
+        },
+      )
+      await writeFile(lockPath, updatedLock)
       const archived = restored.metadata.dependencies?.entries.filter((entry) => entry.location?.path === app.path) ?? []
       versions.dependencies = { ...versions.dependencies, entries: [...(versions.dependencies?.entries ?? []), ...archived] }
     }
@@ -369,7 +383,9 @@ export async function runMaintenance(
           const archive = join(state, "archives", id)
           await mkdir(archive, { recursive: true, mode: 0o700 })
           await copySource(join(input, removed.path), join(archive, "app"))
-          const sourceLock = parse(await readFile(join(input, "pnpm-lock.yaml"), "utf8"))
+          const sourceLock = parsePnpmLockfile<{ importers: Record<string, unknown> }>(
+            await readFile(join(input, "pnpm-lock.yaml"), "utf8"),
+          )
           const originalVersions = await readVersions(input)
           const metadata: Archive = {
             schemaVersion: 1,
@@ -380,7 +396,7 @@ export async function runMaintenance(
             dependencies: originalVersions.dependencies,
             importer: sourceLock.importers[removed.path],
           }
-          await writeFile(join(archive, "archive.json"), JSON.stringify(metadata, null, 2) + "\n", { mode: 0o600 })
+          await writeAtomicJson(join(archive, "archive.json"), metadata)
           console.log(`Protected application archive: ${archive}`)
           assert.equal(await fingerprint(root), baseline, "Workspace changed during archival; stopping replacement")
         }
@@ -412,8 +428,11 @@ export async function runMaintenance(
             },
           })
         } catch (error) {
-          const journal = await readJson<{ state?: string }>(join(backup, "journal.json")).catch(() => null)
-          leaveLock = journal?.state !== "rolled-back"
+          const journalPath = join(backup, "journal.json")
+          if (await exists(journalPath)) {
+            const journal = await readJson<{ state?: string }>(journalPath).catch(() => null)
+            leaveLock = journal?.state !== "rolled-back"
+          }
           throw error
         }
       },

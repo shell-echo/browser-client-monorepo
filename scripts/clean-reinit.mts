@@ -34,10 +34,10 @@ export interface CleanupPlan {
 }
 import { toError } from "./lib/contracts.mts"
 import { createHash, randomUUID } from "node:crypto"
-import { lstat, mkdir, readdir, readFile, realpath, rm, writeFile } from "node:fs/promises"
+import { lstat, mkdir, readdir, readFile, realpath, rm } from "node:fs/promises"
 import { dirname, join, resolve } from "node:path"
 import { fileURLToPath } from "node:url"
-import { exists } from "./lib/workspace.mts"
+import { exists, writeAtomicJson } from "./lib/workspace.mts"
 import { handleCancellation } from "./lib/commands.mts"
 import { formatBytes, summarizeMaintenance } from "./lib/maintenance-report.mts"
 
@@ -177,7 +177,8 @@ export async function planCleanup(
   const successful = backups.filter(
     (record) =>
       record.metadata?.state === "complete" &&
-      record.metadata.root === root &&
+      typeof record.metadata.root === "string" &&
+      resolve(record.metadata.root) === resolve(root) &&
       record.metadata.stage === join(state, "staging", record.id),
   )
   const retained = new Set(successful.slice(0, keep).map((record) => record.id))
@@ -239,7 +240,7 @@ export async function cleanReinit(root: string, options: CleanupOptions): Promis
     throw error
   }
   try {
-    await writeFile(join(lock, "owner.json"), JSON.stringify({ id, pid: process.pid, operation: "cleanup", version: 1 }))
+    await writeAtomicJson(join(lock, "owner.json"), { id, pid: process.pid, operation: "cleanup", version: 1 })
     checkInterrupted()
     const plan = await planCleanup(root, { ...options, lockOwner: id })
     // Verify every marker before deleting any part of a backup or candidate.

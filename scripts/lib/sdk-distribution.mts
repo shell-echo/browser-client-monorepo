@@ -4,9 +4,9 @@ import { copyFile, lstat, mkdir, mkdtemp, readFile, readlink, realpath, rename, 
 import { tmpdir } from "node:os"
 import path, { basename, dirname, join, resolve } from "node:path"
 import semver from "semver"
-import { parse as parseYaml } from "yaml"
 import { browserAgentDescriptor } from "../../packages/browser-agent/src/capabilities.mts"
 import { VERSION as PROTOCOL_VERSION } from "../../packages/extension-sdk/src/protocol.mts"
+import { parsePnpmLockfile } from "./lockfile.mts"
 import { createCommandRunner } from "./commands.mts"
 
 export interface SdkPackageManifest {
@@ -64,8 +64,17 @@ const SDK_PACKAGES = [
   { dir: "packages/extension-sdk", name: "@browser-client/extension-sdk", tarballPrefix: "browser-client-extension-sdk" },
 ] as const
 
-const STRICT_TAG_PATTERN = /^sdk-v(\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?)$/
+const STRICT_TAG_PATTERN = /^sdk-v(\d+\.\d+\.\d+(?:-[0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*)?)$/
 const GIT_SHA_PATTERN = /^[0-9a-f]{40}$/
+
+function pnpmInvocation(args: string[]): { command: string; args: string[] } {
+  const execPath = process.env.npm_execpath
+  if (execPath) {
+    if (/\.[cm]?js$/i.test(execPath)) return { command: process.execPath, args: [execPath, ...args] }
+    return { command: execPath, args }
+  }
+  return { command: process.platform === "win32" ? "pnpm.cmd" : "pnpm", args }
+}
 
 async function sha256File(filePath: string) {
   const bytes = await readFile(filePath)
@@ -146,7 +155,9 @@ async function isMacOsSystemRootSymlink(target: string) {
 
 async function assertSafeOutputDirectory(outDir: string, repoRoot: string) {
   const resolvedOut = resolve(repoRoot, outDir)
-  for (const current of listAncestorPaths(resolvedOut)) {
+  const ancestors = listAncestorPaths(resolvedOut)
+  assert(ancestors.length > 0, `Output directory cannot be a filesystem root: ${resolvedOut}`)
+  for (const current of ancestors) {
     const stats = await lstatOrNull(current)
     if (!stats) break
     if (stats.isSymbolicLink()) {
@@ -187,7 +198,7 @@ export async function commitStagedFiles(
       await ops.rename(sameFsStage, outDir)
       return
     } catch (error) {
-      await ops.rm(sameFsStage, { recursive: true, force: true })
+      await ops.rm(sameFsStage, { recursive: true, force: true }).catch(() => undefined)
       throw error
     }
   }
@@ -210,14 +221,14 @@ export async function commitStagedFiles(
   const workDir = await ops.mkdtemp(join(outDir, ".browser-client-sdk-commit-"))
   const sameFsStage = join(workDir, "stage")
   const backupDir = join(workDir, "backup")
-  await ops.mkdir(sameFsStage)
-  await ops.mkdir(backupDir)
 
   const backedUp: string[] = []
   const placed: string[] = []
   let keepBackup = false
   let failed = false
   try {
+    await ops.mkdir(sameFsStage)
+    await ops.mkdir(backupDir)
     for (const file of files) {
       await ops.copyFile(join(stagingDir, file), join(sameFsStage, file))
     }
@@ -234,15 +245,20 @@ export async function commitStagedFiles(
   } catch (error) {
     failed = true
     const rollbackErrors: string[] = []
+    const failedRemovals = new Set<string>()
     for (const file of placed.reverse()) {
       try {
         await ops.rm(join(outDir, file), { force: true })
       } catch (rmError) {
-        keepBackup = true
+        failedRemovals.add(file)
         rollbackErrors.push(`remove ${file}: ${rmError instanceof Error ? rmError.message : String(rmError)}`)
       }
     }
     for (const file of backedUp.reverse()) {
+      if (failedRemovals.has(file)) {
+        keepBackup = true
+        continue
+      }
       try {
         await ops.rename(join(backupDir, file), join(outDir, file))
       } catch (restoreError) {
@@ -252,9 +268,12 @@ export async function commitStagedFiles(
     }
     if (rollbackErrors.length > 0) {
       const causeMessage = error instanceof Error ? error.message : String(error)
+      const suffix = keepBackup ? `; preserved backup at ${backupDir}` : ""
       throw new Error(
-        `SDK commit failed (${causeMessage}) and rollback was incomplete (${rollbackErrors.join("; ")}); preserved backup at ${backupDir}`,
-        { cause: error },
+        `SDK commit failed (${causeMessage}) and rollback was incomplete (${rollbackErrors.join("; ")})${suffix}`,
+        {
+          cause: error,
+        },
       )
     }
     throw error
@@ -274,6 +293,7 @@ export async function readSdkManifests(repoRoot: string) {
       const fullDir = join(repoRoot, pkg.dir)
       const manifest = JSON.parse(await readFile(join(fullDir, "package.json"), "utf8")) as SdkPackageManifest
       assert.equal(manifest.name, pkg.name, `Unexpected package name in ${pkg.dir}`)
+      assert(!manifest.private, `Distributable SDK package must not be marked private: ${pkg.dir}`)
       assert(semver.valid(manifest.version), `Invalid semver version in ${pkg.dir}: ${manifest.version}`)
       assert(manifest.publishConfig?.exports, `Missing publishConfig.exports in ${pkg.dir}`)
       return { ...pkg, fullDir, manifest }
@@ -303,9 +323,20 @@ async function verifyTarballContents(
   assert(entries.includes("package/LICENSE"), `Missing LICENSE in ${basename(tarballPath)}`)
   for (const entry of entries) {
     assert(
-      /^package\/(?:package\.json|README\.md|LICENSE|dist\/[a-z0-9-]+\.(?:d\.)?mts|dist\/[a-z0-9-]+\.mjs)$/.test(entry),
+      /^package\/(?:package\.json|README\.md|LICENSE|dist\/[a-z0-9-]+\.(?:d\.mts|mjs))$/.test(entry),
       `Unexpected file in SDK tarball ${basename(tarballPath)}: ${entry}`,
     )
+  }
+  const packedManifestRaw = await runner.run("tar", ["-xOf", tarballPath, "package/package.json"], { capture: true })
+  const packedManifest = JSON.parse(packedManifestRaw) as SdkPackageManifest
+  assert(!packedManifest.private, `Packed manifest must not set private: true in ${basename(tarballPath)}`)
+  assert.deepEqual(
+    packedManifest.exports,
+    expectedExports,
+    `Packed exports mismatch publishConfig.exports in ${basename(tarballPath)}`,
+  )
+  for (const [dep, spec] of Object.entries(packedManifest.dependencies ?? {})) {
+    assert(!spec.startsWith("workspace:"), `Unresolved workspace protocol for ${dep} in ${basename(tarballPath)}: ${spec}`)
   }
   for (const target of Object.values(expectedExports)) {
     const jsEntry = `package/${target.default.replace(/^\.\//, "")}`
@@ -320,7 +351,6 @@ export async function verifyIsolatedPnpmConsumer(
   artifacts: { agent: PackedSdkArtifact; sdk: PackedSdkArtifact },
 ) {
   const workDir = await realpath(await mkdtemp(join(tmpdir(), "browser-client-sdk-install-")))
-  const runner = createCommandRunner({ cwd: workDir, timeoutMs: 60_000 })
   try {
     const vendorDir = join(workDir, "vendor")
     const storeDir = join(workDir, ".pnpm-store")
@@ -361,17 +391,18 @@ export async function verifyIsolatedPnpmConsumer(
     const consumerRunner = createCommandRunner({ cwd: consumerDir, timeoutMs: 60_000 })
     try {
       // 1. Real offline pnpm install (no network, no lifecycle scripts).
-      await consumerRunner.run("pnpm", ["install", "--offline", "--ignore-scripts", "--store-dir", storeDir])
+      const installCmd = pnpmInvocation(["install", "--offline", "--ignore-scripts", "--store-dir", storeDir])
+      await consumerRunner.run(installCmd.command, installCmd.args)
 
       // Parse lockfile structurally to verify both direct and transitive SDK resolutions
       // bind strictly to the local tarballs with zero external registry references.
       const lockfileRaw = await readFile(join(consumerDir, "pnpm-lock.yaml"), "utf8")
-      const lockfile = parseYaml(lockfileRaw) as {
+      const lockfile = parsePnpmLockfile<{
         overrides?: Record<string, string>
         importers?: Record<string, { dependencies?: Record<string, { specifier: string; version: string }> }>
         packages?: Record<string, { resolution?: { tarball?: string } }>
         snapshots?: Record<string, { dependencies?: Record<string, string> }>
-      }
+      }>(lockfileRaw)
       assert.equal(lockfile.overrides?.["@browser-client/browser-agent"], agentSpec)
       const rootDeps = lockfile.importers?.["."]?.dependencies
       assert.equal(rootDeps?.["@browser-client/browser-agent"]?.specifier, agentSpec)
@@ -405,7 +436,7 @@ export async function verifyIsolatedPnpmConsumer(
 
       // 2. Delete node_modules and prove deterministic frozen-lockfile offline reinstall works.
       await rm(join(consumerDir, "node_modules"), { recursive: true, force: true })
-      await consumerRunner.run("pnpm", [
+      const frozenCmd = pnpmInvocation([
         "install",
         "--frozen-lockfile",
         "--offline",
@@ -413,18 +444,35 @@ export async function verifyIsolatedPnpmConsumer(
         "--store-dir",
         storeDir,
       ])
+      await consumerRunner.run(frozenCmd.command, frozenCmd.args)
 
-      // 3. Plain Node.js ESM runtime smoke test (no TS loader, no workspace aliases).
+      // 3. Plain Node.js ESM runtime smoke test across all 12 public subpaths (no TS loader, no workspace aliases).
       await writeFile(
         join(consumerDir, "smoke.mjs"),
         `import assert from "node:assert/strict"
 import { browserAgentDescriptor, createMcpBrowserAgentTools } from "@browser-client/browser-agent"
+import { browserAgentCapabilities } from "@browser-client/browser-agent/capabilities"
+import { editorLimits } from "@browser-client/browser-agent/editor"
+import { createOpenAiBrowserAgentTools } from "@browser-client/browser-agent/tools"
+import { createClient } from "@browser-client/extension-sdk"
+import { VERSION } from "@browser-client/extension-sdk/protocol"
+import { createBroker } from "@browser-client/extension-sdk/broker"
+import { createPageAgent } from "@browser-client/extension-sdk/agent"
+import { createEditorRuntime } from "@browser-client/extension-sdk/editor"
 import { createBrowserAgentClient, classifyBridgeError } from "@browser-client/extension-sdk/high-level"
 import { createPagePrivacyPolicy } from "@browser-client/extension-sdk/page-policy"
 import { createMemoryBridgeHarness } from "@browser-client/extension-sdk/testing"
 
 assert.equal(browserAgentDescriptor.apiVersion, ${browserAgentDescriptor.apiVersion})
+assert.equal(browserAgentCapabilities.length, 13)
+assert.equal(editorLimits.inputChars, 4096)
 assert.equal(createMcpBrowserAgentTools().length, 14)
+assert.equal(createOpenAiBrowserAgentTools().length, 14)
+assert.equal(typeof createClient, "function")
+assert.equal(VERSION, ${PROTOCOL_VERSION})
+assert.equal(typeof createBroker, "function")
+assert.equal(typeof createPageAgent, "function")
+assert.equal(typeof createEditorRuntime, "function")
 const policy = createPagePrivacyPolicy()
 assert.equal(policy.requiresConfirmation(null), false)
 assert.equal(classifyBridgeError(new Error("x")).category, "unknown")
@@ -441,7 +489,19 @@ try {
       )
       await consumerRunner.run(process.execPath, ["smoke.mjs"])
 
-      // 4. Strict TypeScript check with skipLibCheck: false across all 12 public subpaths.
+      // 4. Strict TypeScript check with skipLibCheck: false across all 12 public subpaths:
+      //    - NodeNext with DOM (standard web/extension consumer)
+      //    - Bundler with DOM (Vite/Next consumer)
+      //    - Pure NodeNext without DOM Element (only AbortSignal from Node globals)
+      await writeFile(
+        join(consumerDir, "node-signal.d.ts"),
+        `interface AbortSignal {
+  readonly aborted: boolean
+  addEventListener(type: "abort", listener: () => void, options?: { once?: boolean }): void
+  removeEventListener(type: "abort", listener: () => void): void
+}
+`,
+      )
       await writeFile(
         join(consumerDir, "tsconfig.json"),
         JSON.stringify(
@@ -452,6 +512,44 @@ try {
               lib: ["ES2023", "DOM", "DOM.Iterable"],
               module: "NodeNext",
               moduleResolution: "NodeNext",
+              skipLibCheck: false,
+              noEmit: true,
+            },
+            include: ["types-check.ts"],
+          },
+          null,
+          2,
+        ),
+      )
+      await writeFile(
+        join(consumerDir, "tsconfig.node-only.json"),
+        JSON.stringify(
+          {
+            compilerOptions: {
+              strict: true,
+              target: "ES2023",
+              lib: ["ES2023"],
+              module: "NodeNext",
+              moduleResolution: "NodeNext",
+              skipLibCheck: false,
+              noEmit: true,
+            },
+            include: ["node-signal.d.ts", "types-check.ts"],
+          },
+          null,
+          2,
+        ),
+      )
+      await writeFile(
+        join(consumerDir, "tsconfig.bundler.json"),
+        JSON.stringify(
+          {
+            compilerOptions: {
+              strict: true,
+              target: "ES2023",
+              lib: ["ES2023", "DOM", "DOM.Iterable"],
+              module: "ESNext",
+              moduleResolution: "Bundler",
               skipLibCheck: false,
               noEmit: true,
             },
@@ -492,16 +590,14 @@ export const verified = [
 ]
 `,
       )
-      await consumerRunner.run(process.execPath, [
-        join(repoRoot, "node_modules/typescript/bin/tsc"),
-        "-p",
-        join(consumerDir, "tsconfig.json"),
-      ])
+      const tscBin = join(repoRoot, "node_modules/typescript/bin/tsc")
+      await consumerRunner.run(process.execPath, [tscBin, "-p", join(consumerDir, "tsconfig.json")])
+      await consumerRunner.run(process.execPath, [tscBin, "-p", join(consumerDir, "tsconfig.node-only.json")])
+      await consumerRunner.run(process.execPath, [tscBin, "-p", join(consumerDir, "tsconfig.bundler.json")])
     } finally {
       await consumerRunner.close()
     }
   } finally {
-    await runner.close()
     await rm(workDir, { recursive: true, force: true })
   }
 }
@@ -517,6 +613,7 @@ export async function packSdkRelease(repoRoot: string, options: PackSdkOptions =
     assert(GIT_SHA_PATTERN.test(options.gitSha), `Invalid 40-character commit SHA: ${options.gitSha}`)
   }
 
+  const createdDefaultOutDir = !options.outDir
   const outDir = options.outDir
     ? resolve(repoRoot, options.outDir)
     : await realpath(await mkdtemp(join(tmpdir(), "browser-client-sdk-pack-")))
@@ -525,11 +622,17 @@ export async function packSdkRelease(repoRoot: string, options: PackSdkOptions =
   // Pack and verify everything in an exclusive staging directory before committing to outDir.
   const stagingDir = await realpath(await mkdtemp(join(tmpdir(), "browser-client-sdk-stage-")))
   const runner = createCommandRunner({ cwd: repoRoot, timeoutMs: 90_000 })
+  const tscBin = join(repoRoot, "node_modules/typescript/bin/tsc")
+  const cleanScript = join(repoRoot, "scripts/clean-package-dist.mts")
+  let committed = false
   try {
-    // Pack in topological order; each package's prepack cleans its own dist/ and compiles cleanly.
+    // Clean, compile, and pack explicitly in topological order so external ignore-scripts=true cannot pack stale dist/.
     const packed: PackedSdkArtifact[] = []
     for (const pkg of [agent, sdk]) {
-      await runner.run("pnpm", ["--dir", pkg.fullDir, "pack", "--pack-destination", stagingDir])
+      await runner.run(process.execPath, [cleanScript, pkg.dir])
+      await runner.run(process.execPath, [tscBin, "-p", join(pkg.fullDir, "tsconfig.build.json")])
+      const packCmd = pnpmInvocation(["--dir", pkg.fullDir, "pack", "--pack-destination", stagingDir])
+      await runner.run(packCmd.command, packCmd.args, { env: { npm_config_ignore_scripts: "true" } })
       const file = `${pkg.tarballPrefix}-${version}.tgz`
       const tarballPath = join(stagingDir, file)
       await verifyTarballContents(runner, tarballPath, pkg.manifest.publishConfig!.exports!)
@@ -588,6 +691,7 @@ export async function packSdkRelease(repoRoot: string, options: PackSdkOptions =
 
     await assertSafeOutputDirectory(outDir, repoRoot)
     await commitStagedFiles(stagingDir, outDir, [...expectedChecksumFiles, "SHA256SUMS.txt"])
+    committed = true
     await verifySha256Sums(outDir, expectedChecksumFiles)
 
     return {
@@ -601,5 +705,8 @@ export async function packSdkRelease(repoRoot: string, options: PackSdkOptions =
   } finally {
     await runner.close()
     await rm(stagingDir, { recursive: true, force: true })
+    if (createdDefaultOutDir && !committed) {
+      await rm(outDir, { recursive: true, force: true }).catch(() => undefined)
+    }
   }
 }

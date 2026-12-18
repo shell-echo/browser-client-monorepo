@@ -5,7 +5,7 @@ import { spawnSync } from "node:child_process"
 import { mkdtemp, mkdir, readFile, rm, writeFile, symlink } from "node:fs/promises"
 import { createRequire } from "node:module"
 import { tmpdir } from "node:os"
-import { dirname, join } from "node:path"
+import { dirname, join, resolve } from "node:path"
 import { fileURLToPath } from "node:url"
 import { copySource } from "../lib/workspace.mts"
 import { readConfig, shareTypeScript, integrateTooling } from "../lib/tooling.mts"
@@ -14,6 +14,34 @@ const root = fileURLToPath(new URL("../../", import.meta.url))
 const lintTimeout = 60_000
 const oxlint = (app: string) =>
   join(dirname(createRequire(join(root, app, "package.json")).resolve("oxlint/package.json")), "bin/oxlint")
+const tsc = (app: string) =>
+  join(dirname(createRequire(join(root, app, "package.json")).resolve("typescript/package.json")), "bin/tsc")
+
+type ResolvedTsConfig = {
+  compilerOptions?: {
+    strict?: boolean
+    noEmit?: boolean
+    target?: string
+    module?: string
+    jsx?: string
+    lib?: string[]
+    types?: string[]
+    paths?: Record<string, string[]>
+    tsBuildInfoFile?: string
+    plugins?: { name?: string }[]
+  }
+  files?: string[]
+}
+
+function showTsConfig(consumer: string, configPath: string): ResolvedTsConfig {
+  const result = spawnSync(process.execPath, [tsc(consumer), "--project", configPath, "--showConfig"], {
+    cwd: dirname(configPath),
+    encoding: "utf8",
+    timeout: lintTimeout,
+  })
+  assert.equal(result.status, 0, `${consumer} (${configPath}): ${result.error ?? result.stdout + result.stderr}`)
+  return JSON.parse(result.stdout) as ResolvedTsConfig
+}
 
 async function fixture(t: import("node:test").TestContext) {
   const dir = await mkdtemp(join(tmpdir(), "browser-client-tooling-"))
@@ -64,18 +92,8 @@ test("reinit preserves shared policy edits and new upstream TS options; integrat
   await mkdir(join(app, "node_modules/@browser-client"), { recursive: true })
   await symlink(join(dir, "packages/typescript-config"), join(app, "node_modules/@browser-client/typescript-config"), "dir")
   await shareTypeScript(dir, app, "tsconfig.app.json", "vite")
-  const ts: typeof import("typescript") = createRequire(join(root, "packages/ui/package.json"))("typescript")
-  const parsed = ts.getParsedCommandLineOfConfigFile(
-    file,
-    {},
-    {
-      ...ts.sys,
-      onUnRecoverableConfigFileDiagnostic: (error) => assert.fail(ts.flattenDiagnosticMessageText(error.messageText, "\n")),
-    },
-  )
-  assert(parsed)
-  assert.deepEqual(parsed.errors, [])
-  assert.equal(parsed.options.target, ts.ScriptTarget.ES2022)
+  const parsed = showTsConfig("packages/ui", file)
+  assert.equal(parsed.compilerOptions?.target?.toLowerCase(), "es2022")
 
   // Preserve a new upstream parent, with explicit project policy taking priority.
   await writeFile(file, JSON.stringify({ extends: "./upstream.json", compilerOptions: { strict: true } }))
@@ -122,33 +140,29 @@ test("real TypeScript resolves shared presets while keeping consumer-relative pa
   consumers.push(["packages/ui", "tsconfig.json"])
   for (const [app, filename] of consumers) {
     const directory = join(root, app)
-    const ts: typeof import("typescript") = createRequire(join(directory, "package.json"))("typescript")
-    const config = ts.getParsedCommandLineOfConfigFile(
-      join(directory, filename),
-      {},
-      {
-        ...ts.sys,
-        onUnRecoverableConfigFileDiagnostic: (error) => assert.fail(ts.flattenDiagnosticMessageText(error.messageText, "\n")),
-      },
-    )
-    assert(config)
-    assert.deepEqual(config.errors, [])
-    assert.equal(config.options.strict, true)
-    assert.equal(config.options.noEmit, true)
-    assert(config.fileNames.length > 0)
+    const config = showTsConfig(app, join(directory, filename))
+    const options = config.compilerOptions
+    assert(options)
+    assert.equal(options.strict, true)
+    assert.equal(options.noEmit, true)
+    assert((config.files?.length ?? 0) > 0)
     if (filename === "tsconfig.node.json") {
-      assert.equal(config.options.module, ts.ModuleKind.NodeNext)
-      assert.deepEqual(config.options.types, ["node"])
-      assert(!config.options.lib!.some((lib) => lib.includes("dom")))
+      assert.equal(options.module?.toLowerCase(), "nodenext")
+      assert.deepEqual(options.types, ["node"])
+      assert(!(options.lib ?? []).some((lib) => lib.toLowerCase().includes("dom")))
     } else {
-      assert.equal(config.options.jsx, ts.JsxEmit.ReactJSX)
-      assert.equal(config.options.pathsBasePath, directory)
+      assert.equal(options.jsx, "react-jsx")
+      const pathTargets = Object.values(options.paths ?? {}).flat()
+      assert(pathTargets.length > 0)
+      for (const target of pathTargets) {
+        assert.equal(resolve(directory, target.replace(/\/\*$/, "")), join(directory, "src"))
+      }
     }
-    if (config.options.tsBuildInfoFile) assert(config.options.tsBuildInfoFile.startsWith(join(directory, "node_modules")))
+    if (options.tsBuildInfoFile) assert(resolve(directory, options.tsBuildInfoFile).startsWith(join(directory, "node_modules")))
     if (apps.find((entry) => entry.path === app)?.type === "extension" && filename === "tsconfig.app.json")
-      assert(config.options.types!.includes("chrome"))
+      assert(options.types?.includes("chrome"))
     if (apps.find((entry) => entry.path === app)?.type === "web")
-      assert((config.options.plugins as { name: string }[]).some((plugin) => plugin.name === "next"))
+      assert(options.plugins?.some((plugin) => plugin.name === "next"))
   }
 })
 

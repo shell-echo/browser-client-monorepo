@@ -1,7 +1,7 @@
 #!/usr/bin/env node
 import assert from "node:assert/strict"
 import { fileURLToPath } from "node:url"
-import { join } from "node:path"
+import { dirname, join, resolve } from "node:path"
 import type { AppDefinition } from "./lib/apps.mts"
 import type { MaintenanceOperation } from "./lib/maintenance.mts"
 import { createCommandRunner, handleCancellation } from "./lib/commands.mts"
@@ -22,7 +22,7 @@ Add/remove/restore share reinit's isolated validation, lock and recovery.
 Removal archives are protected from automatic reinit cleanup.
 `
 async function main() {
-  const root = fileURLToPath(new URL("../", import.meta.url))
+  const root = resolve(dirname(fileURLToPath(import.meta.url)), "..")
   const [command, ...args] = process.argv.slice(2)
   if (!command || command === "--help") {
     console.log(help)

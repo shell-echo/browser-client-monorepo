@@ -1,7 +1,7 @@
 import { toError } from "./contracts.mts"
 import { createHash, randomUUID } from "node:crypto"
-import { cp, lstat, mkdir, readdir, readFile, rename, rm, writeFile } from "node:fs/promises"
-import { join, relative, resolve } from "node:path"
+import { cp, lstat, mkdir, open, readdir, readFile, rename, rm } from "node:fs/promises"
+import { dirname, join, relative, resolve } from "node:path"
 
 // Paths are relative to the repository (or an individual workspace) root.
 // Generated names inside business trees such as public/dist are source data.
@@ -159,8 +159,28 @@ async function pathSnapshot(
 }
 export async function writeAtomicJson(path: string, value: unknown) {
   const temporary = `${path}.${process.pid}.${randomUUID()}.tmp`
-  await writeFile(temporary, JSON.stringify(value, null, 2) + "\n", { mode: 0o600, flag: "wx" })
-  await rename(temporary, path)
+  const payload = JSON.stringify(value, null, 2) + "\n"
+  const handle = await open(temporary, "wx", 0o600)
+  try {
+    await handle.writeFile(payload, "utf8")
+    await handle.sync()
+  } catch (error) {
+    await handle.close().catch(() => undefined)
+    await rm(temporary, { force: true }).catch(() => undefined)
+    throw error
+  }
+  await handle.close()
+  try {
+    await rename(temporary, path)
+  } catch (error) {
+    await rm(temporary, { force: true }).catch(() => undefined)
+    throw error
+  }
+  const dirHandle = await open(dirname(path), "r").catch(() => null)
+  if (dirHandle) {
+    await dirHandle.sync().catch(() => undefined)
+    await dirHandle.close().catch(() => undefined)
+  }
 }
 async function saveJournal(backup: string, journal: PromotionJournal) {
   await writeAtomicJson(join(backup, "journal.json"), journal)

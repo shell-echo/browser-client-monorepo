@@ -1,7 +1,7 @@
 import type { PackageManifest, TemplateVersions, Target } from "./contracts.mts"
 import assert from "node:assert/strict"
 import { readFile, readdir, lstat, realpath } from "node:fs/promises"
-import { join, resolve } from "node:path"
+import { join } from "node:path"
 import { parseTree, type Node as JsonNode, type ParseError } from "jsonc-parser"
 import { parseDocument } from "yaml"
 
@@ -142,10 +142,11 @@ export async function readApplications(root: string, { directories = true } = {}
   )
   const rootManifest: PackageManifest = JSON.parse(await readSourceFile(join(root, "package.json")))
   const names = new Set<string>(rootManifest.name ? [rootManifest.name.toLowerCase()] : [])
+  const realRoot = await realpath(root)
   for (const parent of ["apps", "packages"]) {
     const base = join(root, parent)
     assert(
-      !(await lstat(base)).isSymbolicLink() && (await realpath(base)) === resolve(base),
+      !(await lstat(base)).isSymbolicLink() && (await realpath(base)) === join(realRoot, parent),
       `Invalid workspace directory: ${parent}`,
     )
     const directories = new Set<string>()
@@ -178,7 +179,7 @@ export async function readApplications(root: string, { directories = true } = {}
   for (const app of result) {
     const path = join(root, app.path)
     assert(
-      (await lstat(path)).isDirectory() && (await realpath(path)) === resolve(path),
+      (await lstat(path)).isDirectory() && (await realpath(path)) === join(realRoot, app.path),
       `Invalid application directory: ${app.id}`,
     )
     const manifest: PackageManifest = JSON.parse(await readSourceFile(join(path, "package.json")))

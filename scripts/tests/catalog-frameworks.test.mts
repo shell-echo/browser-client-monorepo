@@ -64,7 +64,7 @@ async function fixture(
   }
   const read = async (packageName: string, version: string) => {
     if (packageName === name) return { version }
-    if (packageName === "helper") return { version, ...(version === "2.0.0" ? { engines: { node: ">=26" } } : {}) }
+    if (packageName === "helper") return { version, ...(version === "2.0.0" ? { engines: { node: ">=28" } } : {}) }
     assert(integration[packageName], `Unexpected registry query: ${packageName}`)
     return integration[packageName]
   }
