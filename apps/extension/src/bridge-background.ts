@@ -40,7 +40,8 @@ const broker = createBroker({
       .filter((tab): tab is chrome.tabs.Tab & { id: number } => typeof tab.id === "number")
       .map((tab) => ({
         tabId: tab.id,
-        url: tab.pendingUrl || tab.url,
+        url: tab.url,
+        pendingUrl: tab.pendingUrl,
         title: tab.title,
         active: Boolean(tab.active),
         windowId: typeof tab.windowId === "number" && tab.windowId >= 0 ? tab.windowId : undefined,
@@ -126,8 +127,12 @@ chrome.tabs.onRemoved.addListener((tabId) => {
 chrome.tabs.onUpdated.addListener((tabId, change) => {
   if (change.status === "loading" || change.url) void broker.invalidateTab(tabId).catch(report)
 })
-chrome.permissions.onRemoved.addListener(() => {
-  void broker.revokeAll().catch(report)
+chrome.permissions.onRemoved.addListener((permissions) => {
+  if (!permissions?.origins?.length) {
+    void broker.revokeAll().catch(report)
+    return
+  }
+  void broker.revokeOriginPatterns(permissions.origins).catch(report)
 })
 chrome.storage.onChanged.addListener((changes, area) => {
   if (area === "local" && Object.hasOwn(changes, "workspaceName")) broker.workspaceChanged()

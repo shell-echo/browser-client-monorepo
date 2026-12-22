@@ -2445,6 +2445,274 @@ test("Phase 3 Native Messaging framing, stream Port, and MCP JSON-RPC server enf
 
   const unknownMethod = await mcpServer.handleMessage({ jsonrpc: "2.0", id: 6, method: "resources/list" })
   assert.equal(unknownMethod?.error?.code, -32601)
+  assert.equal(unknownMethod?.error?.message, "Method not found")
   const invalidReq = await mcpServer.handleMessage("not-an-object")
   assert.equal(invalidReq?.error?.code, -32600)
+
+  // Oversized, deep, batch, and long-method messages fail closed without echoing raw input.
+  const longMethod = "x".repeat(200_000)
+  const longMethodResp = await mcpServer.handleMessage({ jsonrpc: "2.0", id: 7, method: longMethod })
+  assert.equal(longMethodResp?.error?.code, -32600)
+  assert((longMethodResp?.error?.message.length ?? 0) < 128)
+
+  const overLimitMethodResp = await mcpServer.handleMessage({ jsonrpc: "2.0", id: 8, method: "m".repeat(65) })
+  assert.equal(overLimitMethodResp?.error?.code, -32600)
+  assert.equal(overLimitMethodResp?.error?.message, "Invalid JSON-RPC request")
+
+  let nested: Record<string, unknown> = { leaf: true }
+  for (let depth = 0; depth < 14; depth++) nested = { nested }
+  const deepResp = await mcpServer.handleMessage({ jsonrpc: "2.0", id: 9, method: "ping", params: nested })
+  assert.equal(deepResp?.error?.code, -32600)
+
+  const manyNodes = Array.from({ length: 4_100 }, () => 1)
+  const nodesResp = await mcpServer.handleMessage({ jsonrpc: "2.0", id: 10, method: "ping", params: { items: manyNodes } })
+  assert.equal(nodesResp?.error?.code, -32600)
+
+  const batchResp = await mcpServer.handleMessage([{ jsonrpc: "2.0", id: 11, method: "ping" }])
+  assert.equal(batchResp?.error?.code, -32600)
+  assert.match(batchResp?.error?.message ?? "", /batch/i)
+
+  const longToolResp = await mcpServer.handleMessage({
+    jsonrpc: "2.0",
+    id: 12,
+    method: "tools/call",
+    params: { name: "t".repeat(65), arguments: {} },
+  })
+  assert.equal(longToolResp?.error?.code, -32602)
+  assert.equal(longToolResp?.error?.message, "Invalid tool name")
+
+  const hugeResultServer = createMcpBrowserAgentServer(async () => ({ blob: "a".repeat(200_000) }))
+  const hugeResultResp = await hugeResultServer.handleMessage({
+    jsonrpc: "2.0",
+    id: 13,
+    method: "tools/call",
+    params: { name: "browser_workspace_get", arguments: {} },
+  })
+  assert.equal(hugeResultResp?.result?.isError, true)
+  assert.equal(JSON.parse((hugeResultResp?.result?.content as Array<{ text: string }>)[0].text).code, "PAYLOAD_TOO_LARGE")
+})
+
+test("collectInteractiveSnapshot omits controls and labels tainted by sensitive descendants across DOM and Shadow DOM", () => {
+  type FakeEl = PageElementLike & {
+    parentElement: FakeEl | null
+    children: FakeEl[]
+    querySelector(selector: string): FakeEl | null
+    querySelectorAll(selector: string): FakeEl[]
+  }
+  const matches = (node: PageElementLike, selector: string): boolean => {
+    const tag = node.tagName.toLowerCase()
+    return selector.split(",").some((raw) => {
+      const part = raw.trim()
+      if (part === "*") return true
+      if (part === tag) return true
+      if (part.startsWith("input") && tag === "input") return true
+      if (part === "[data-browser-client-sensitive]" && node.hasAttribute("data-browser-client-sensitive")) return true
+      const labelFor = /^label\[for="([^"]+)"\]$/.exec(part)
+      if (labelFor && tag === "label" && node.getAttribute("for") === labelFor[1]) return true
+      return false
+    })
+  }
+  const makeEl = (
+    tagName: string,
+    opts: {
+      attrs?: Record<string, string>
+      id?: string
+      type?: string
+      textContent?: string
+      children?: FakeEl[]
+      shadowChildren?: FakeEl[]
+    } = {},
+  ): FakeEl => {
+    const attrs = { ...(opts.attrs ?? {}) }
+    if (opts.id !== undefined) attrs.id = opts.id
+    if (opts.type !== undefined) attrs.type = opts.type
+    const children = opts.children ?? []
+    const self: FakeEl = {
+      tagName,
+      id: opts.id,
+      type: opts.type,
+      textContent: opts.textContent ?? "",
+      parentElement: null,
+      children,
+      hasAttribute: (n) => Object.hasOwn(attrs, n),
+      getAttribute: (n) => (Object.hasOwn(attrs, n) ? attrs[n] : null),
+      getBoundingClientRect: () => ({ left: 0, top: 0, width: 100, height: 30 }),
+      closest(selector) {
+        let current: FakeEl | null = self
+        while (current) {
+          if (matches(current, selector)) return current
+          current = current.parentElement
+        }
+        return null
+      },
+      querySelectorAll(selector: string) {
+        const out: FakeEl[] = []
+        const walk = (nodes: FakeEl[]) => {
+          for (const node of nodes) {
+            if (matches(node, selector)) out.push(node)
+            if (node.children.length) walk(node.children)
+          }
+        }
+        walk(children)
+        return out
+      },
+      querySelector(selector: string) {
+        return self.querySelectorAll(selector)[0] ?? null
+      },
+    }
+    for (const child of children) child.parentElement = self
+    if (opts.shadowChildren) {
+      ;(self as FakeEl & { shadowRoot?: unknown }).shadowRoot = {
+        host: self,
+        querySelector: (sel: string) => opts.shadowChildren!.find((n) => matches(n, sel)) ?? null,
+        querySelectorAll: (sel: string) => opts.shadowChildren!.filter((n) => matches(n, sel)),
+      }
+    }
+    return self
+  }
+
+  const secretBtn = makeEl("button", {
+    textContent: "SECRET-BTN",
+    children: [makeEl("span", { attrs: { "data-browser-client-sensitive": "" }, textContent: "SECRET-BTN" })],
+  })
+  const shadowSecretBtn = makeEl("button", {
+    textContent: "Public shell",
+    shadowChildren: [makeEl("span", { attrs: { "data-browser-client-sensitive": "" }, textContent: "SHADOW-SECRET" })],
+  })
+  const taintedLabelFor = makeEl("label", {
+    attrs: { for: "code-field" },
+    textContent: "OTP SECRET-LABEL",
+    children: [makeEl("span", { attrs: { "data-browser-client-sensitive": "" }, textContent: "SECRET-LABEL" })],
+  })
+  const labelledInput = makeEl("input", { id: "code-field", type: "text" })
+  const taintedWrappingLabel = makeEl("label", {
+    textContent: "Wrap SECRET-WRAP",
+    children: [
+      makeEl("span", { attrs: { "data-browser-client-sensitive": "" }, textContent: "SECRET-WRAP" }),
+      makeEl("input", { id: "wrap-field", type: "text" }),
+    ],
+  })
+  const taintedAriaSource = makeEl("div", {
+    id: "aria-src",
+    textContent: "Prefix SECRET-ARIA",
+    children: [makeEl("span", { attrs: { "data-browser-client-sensitive": "" }, textContent: "SECRET-ARIA" })],
+  })
+  const ariaLabelledInput = makeEl("input", {
+    id: "aria-field",
+    type: "text",
+    attrs: { "aria-labelledby": "aria-src" },
+  })
+  const safeBtn = makeEl("button", { textContent: "Safe continue" })
+  const body = makeEl("body", {
+    children: [
+      secretBtn,
+      shadowSecretBtn,
+      taintedLabelFor,
+      labelledInput,
+      taintedWrappingLabel,
+      taintedAriaSource,
+      ariaLabelledInput,
+      safeBtn,
+    ],
+  })
+  const allById = new Map<string, FakeEl>([
+    ["aria-src", taintedAriaSource],
+    ["code-field", labelledInput],
+  ])
+  const doc: PageDocumentLike = {
+    activeElement: null,
+    getElementById: (id) => allById.get(id) ?? null,
+    querySelector: (sel) => body.querySelector(sel),
+    querySelectorAll: (sel) => body.querySelectorAll(sel),
+  }
+
+  const policy = createPagePrivacyPolicy()
+  const { snapshot, refs } = policy.collectInteractiveSnapshot(doc, { snapshotId: "snap_descendants" })
+  assert.equal(snapshot.suppressedCount, 2) // secretBtn + shadowSecretBtn
+  const names = snapshot.elements.map((item) => item.name)
+  for (const leaked of ["SECRET-BTN", "SHADOW-SECRET", "SECRET-LABEL", "SECRET-WRAP", "SECRET-ARIA"]) {
+    assert.equal(
+      names.some((name) => name.includes(leaked)),
+      false,
+      `Snapshot leaked ${leaked}`,
+    )
+  }
+  assert(snapshot.elements.some((item) => item.name === "Safe continue"))
+  assert.equal(refs.size, snapshot.elements.length)
+})
+
+test("broker nativeHosts enforces exact hostId allowlist and per-host capability scoping", async (t) => {
+  const broker = createBroker({
+    instance: extensionId,
+    policy: { extensionId, origins: [origin], incognito: false },
+    nativeCapabilities: ["workspace.read", "tabs.read", "page.read"],
+    nativeHosts: {
+      "com.example.reader": ["workspace.read"],
+      "com.example.tabs": ["tabs.read"],
+    },
+    loadGrants: async () => undefined,
+    saveGrants: async () => undefined,
+    workspace: async () => "Scoped",
+    setWorkspace: async () => undefined,
+    activeTab: async () => 7,
+    authorizeOrigin: async (target) => target === origin,
+    preparePage: async () => "document-one",
+    listTabs: async () => [{ tabId: 7, url: `${origin}/`, title: "Home", active: true }],
+  })
+  t.after(() => broker.close())
+
+  const makePair = () => {
+    const messages = [new Set<(v: unknown) => void>(), new Set<(v: unknown) => void>()]
+    const disconnects = [new Set<() => void>(), new Set<() => void>()]
+    let closed = false
+    const makePort = (index: number): Port => ({
+      postMessage(value) {
+        if (closed) throw new Error("closed")
+        const wire = JSON.parse(JSON.stringify(value))
+        queueMicrotask(() => {
+          if (!closed) for (const fn of messages[1 - index]) fn(wire)
+        })
+      },
+      disconnect() {
+        if (!closed) {
+          closed = true
+          queueMicrotask(() => {
+            for (const fn of disconnects[1 - index]) fn()
+          })
+        }
+      },
+      onMessage: {
+        addListener: (fn) => messages[index].add(fn),
+        removeListener: (fn) => messages[index].delete(fn),
+      },
+      onDisconnect: {
+        addListener: (fn) => disconnects[index].add(fn),
+        removeListener: (fn) => disconnects[index].delete(fn),
+      },
+    })
+    return { server: makePort(1), client: makePort(0), isClosed: () => closed }
+  }
+
+  // Unlisted host is disconnected immediately even though nativeCapabilities is populated.
+  const unlisted = makePair()
+  broker.attachNative(unlisted.server, "com.example.unlisted")
+  await delay(10)
+  assert.equal(unlisted.isClosed(), true)
+
+  // Reader host gets ONLY workspace.read (nativeCapabilities is overridden when nativeHosts is supplied).
+  const readerPair = makePair()
+  broker.attachNative(readerPair.server, "com.example.reader")
+  const reader = createClient({ connect: () => readerPair.client, timeoutMs: 1_000 })
+  t.after(() => reader.close())
+  assert.deepEqual(await reader.request("workspace.get", {}), { name: "Scoped" })
+  await assert.rejects(reader.request("tabs.list", {}), { code: "NOT_AUTHORIZED" })
+  await assert.rejects(reader.request("page.read", {}), { code: "NOT_AUTHORIZED" })
+
+  // Tabs host gets ONLY tabs.read.
+  const tabsPair = makePair()
+  broker.attachNative(tabsPair.server, "com.example.tabs")
+  const tabsClient = createClient({ connect: () => tabsPair.client, timeoutMs: 1_000 })
+  t.after(() => tabsClient.close())
+  assert.equal((await tabsClient.request("tabs.list", {})).tabs.length, 1)
+  await assert.rejects(tabsClient.request("workspace.get", {}), { code: "NOT_AUTHORIZED" })
 })

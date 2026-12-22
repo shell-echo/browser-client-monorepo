@@ -25,7 +25,7 @@
 
 manifest 从策略生成 `externally_connectable.matches` 和初始 `content_scripts.matches`。Chrome 匹配模式通常比精确来源更宽，尤其是端口；路由器另外校验精确 `MessageSender.origin`、URL、顶层 frame、标签页、当前 document ID 和浏览器配置身份。匹配 manifest 本身不授予能力，浏览器权限和业务批准必须同时满足。内容脚本即使具有相同扩展 ID，也不能调用界面管理方法。
 
-批准发生在打包的扩展界面中，不是在网页对话框中。授权存于 `chrome.storage.session`，绑定扩展安装与浏览器配置、精确来源、标签页和文档 ID，最长一小时。导航使授权失效，移除权限会撤销全部授权。批准请求两分钟过期、断开即移除，不是持久任务。同源网站脚本共享该站点的权限，白名单不能防御网站自身的 XSS。无痕模式使用分离的扩展上下文和授权键，且需先在 Chrome 允许扩展用于无痕。
+批准发生在打包的扩展界面中，不是在网页对话框中。授权存于 `chrome.storage.session`，绑定扩展安装与浏览器配置、精确来源、标签页和文档 ID，最长一小时。导航使授权失效；`chrome.permissions.onRemoved` 通过 `broker.revokeOriginPatterns` 按移除的来源模式精准吊销（仅在缺失 `origins` 或移除 `<all_urls>` 等宽泛模式时回退 `broker.revokeAll()`），避免误伤其他站点授权或 Native 宿主会话。批准请求两分钟过期、断开即移除，不是持久任务。同源网站脚本共享该站点的权限，白名单不能防御网站自身的 XSS。无痕模式使用分离的扩展上下文和授权键，且需先在 Chrome 允许扩展用于无痕。默认扩展模板不声明 `"nativeMessaging"` 权限，供下游按需显式启用并通过 `nativeHosts`（推荐的精确 `hostId` 白名单）或 `nativeCapabilities` 授权。
 
 ## SDK 使用
 

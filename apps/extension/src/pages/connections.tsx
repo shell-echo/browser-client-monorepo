@@ -494,6 +494,10 @@ export function ConnectionPanel() {
             )}
             <section className="space-y-3 rounded-lg border p-3" aria-label="Authorized site origins">
               <h3 className="text-xs font-medium text-foreground">Authorized site origins</h3>
+              <p className="text-xs text-muted-foreground">
+                Chrome host permissions apply per host (ignoring port); the broker still enforces each exact origin listed
+                below.
+              </p>
               {staticOrigins.length > 0 && (
                 <p className="text-xs break-all text-muted-foreground">Policy defaults: {staticOrigins.join(", ")}</p>
               )}

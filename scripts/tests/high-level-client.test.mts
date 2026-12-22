@@ -1508,3 +1508,180 @@ test("Phase 3 native host sessions, Pause/Resume takeover, Revoke all, and redac
   assert.equal(afterRevoke.activeSessions.native, 0)
   assert(afterRevoke.activeSessions.ui >= 1)
 })
+
+test("Pause aborts queued and in-flight page actions with agent.cancel and returns PAUSED", async (t) => {
+  const events: string[] = []
+  let firstActionStarted!: () => void
+  const firstStarted = new Promise<void>((resolve) => {
+    firstActionStarted = resolve
+  })
+  let firstAborted = false
+  let secondExecuted = false
+
+  const harness = createMemoryBridgeHarness({ timeoutMs: 2_000 })
+  t.after(() => harness.close())
+
+  harness.attachAgent({
+    read: () => ({ title: "Action page", url: "http://127.0.0.1:3000/", selection: "" }),
+    async action(action, signal) {
+      if (action.action === "scroll" && action.deltaY === 100) {
+        events.push("first-start")
+        firstActionStarted()
+        return await new Promise((_resolve, reject) => {
+          const timer = setTimeout(() => reject(new BridgeError("TIMEOUT", "Timed out")), 2_000)
+          signal?.addEventListener(
+            "abort",
+            () => {
+              firstAborted = true
+              events.push("first-abort")
+              clearTimeout(timer)
+              reject(new BridgeError("CANCELLED", "Cancelled"))
+            },
+            { once: true },
+          )
+        })
+      }
+      if (action.action === "scroll" && action.deltaY === 200) {
+        secondExecuted = true
+        events.push("second-executed")
+      }
+      return { accepted: true, action: action.action }
+    },
+  })
+
+  const ui = createBrowserAgentClient(harness.admin)
+  const web = createBrowserAgentClient(harness.client())
+  await harness.approve(web.raw, ["page.scroll"])
+
+  const first = web.raw.request("page.scroll", { deltaX: 0, deltaY: 100 })
+  await firstStarted
+  const second = web.raw.request("page.scroll", { deltaX: 0, deltaY: 200 })
+  await delay(15)
+
+  assert.deepEqual(await ui.control.pause(true), { paused: true })
+  await assert.rejects(first, { code: "PAUSED" })
+  await assert.rejects(second, { code: "PAUSED" })
+  await delay(15)
+  assert.equal(firstAborted, true)
+  assert.equal(secondExecuted, false)
+  assert.deepEqual(events, ["first-start", "first-abort"])
+
+  // Resuming permits subsequent actions cleanly without stuck queue tails.
+  assert.deepEqual(await ui.control.pause(false), { paused: false })
+  const afterResume = await web.raw.request("page.scroll", { deltaX: 0, deltaY: 300 })
+  assert.equal(afterResume.accepted, true)
+})
+
+test("revokeOriginPatterns scopes revocation to removed origins and falls back for broad patterns", async (t) => {
+  const originA = "https://site-a.example"
+  const originB = "https://site-b.example"
+  const permitted = new Set([originA, originB])
+  let dynamicStored: string[] = [originA, originB]
+
+  const harness = createMemoryBridgeHarness({
+    brokerOverrides: {
+      policy: { extensionId: "a".repeat(32), origins: ["http://127.0.0.1:3000"], incognito: false },
+      authorizeOrigin: async (origin) => permitted.has(origin),
+      loadDynamicOrigins: async () => [...dynamicStored],
+      saveDynamicOrigins: async (origins) => {
+        dynamicStored = [...origins]
+      },
+      nativeCapabilities: ["workspace.read"],
+    },
+  })
+  t.after(() => harness.close())
+
+  // Authorize originA/originB as dynamic sites and approve web clients on a separate test policy.
+  const webBroker = createMemoryBridgeHarness({
+    brokerOverrides: {
+      policy: { extensionId: "a".repeat(32), origins: [originA, originB], incognito: false },
+      authorizeOrigin: async (origin) => permitted.has(origin),
+      nativeCapabilities: ["workspace.read"],
+    },
+  })
+  t.after(() => webBroker.close())
+
+  const senderA = {
+    url: `${originA}/`,
+    origin: originA,
+    documentId: "doc-a",
+    documentLifecycle: "active",
+    frameId: 0,
+    tab: { id: 11, incognito: false },
+  }
+  const senderB = {
+    url: `${originB}/`,
+    origin: originB,
+    documentId: "doc-b",
+    documentLifecycle: "active",
+    frameId: 0,
+    tab: { id: 12, incognito: false },
+  }
+  const clientA = webBroker.client(senderA)
+  const clientB = webBroker.client(senderB)
+  await webBroker.approve(clientA, ["workspace.read"])
+  await webBroker.approve(clientB, ["workspace.read"])
+
+  const nativePair = createMemoryPortPair()
+  webBroker.broker.attachNative(nativePair.server, "com.example.scoped_host")
+  const nativeClient = createClient({ connect: () => nativePair.client, timeoutMs: 1_000 })
+  t.after(() => nativeClient.close())
+  assert.deepEqual(await nativeClient.request("workspace.get", {}), { name: "Workspace" })
+
+  // Removing site-a must disconnect/revoke site-a only (and prune site-a from dynamicOrigins), preserving site-b and native host.
+  const ui = createBrowserAgentClient(harness.admin)
+  assert.deepEqual((await ui.sites.list()).dynamicOrigins, [originA, originB])
+  permitted.delete(originA)
+  await Promise.all([
+    harness.broker.revokeOriginPatterns([`${originA}/*`]),
+    webBroker.broker.revokeOriginPatterns([`${originA}/*`]),
+  ])
+  assert.deepEqual((await ui.sites.list()).dynamicOrigins, [originB])
+  assert.deepEqual(dynamicStored, [originB])
+  assert.deepEqual(await clientB.request("workspace.get", {}), { name: "Workspace" })
+  assert.deepEqual(await nativeClient.request("workspace.get", {}), { name: "Workspace" })
+  // clientA was disposed by revokeOriginPatterns; a fresh request reconnects only to be denied by origin permission.
+  assert.equal(clientA.getState(), "disconnected")
+  await assert.rejects(clientA.request("workspace.get", {}), { code: "FORBIDDEN" })
+
+  // Broad pattern (<all_urls>) falls back to full grant revocation.
+  await webBroker.broker.revokeOriginPatterns(["<all_urls>"])
+  await assert.rejects(clientB.request("workspace.get", {}), { code: "NOT_AUTHORIZED" })
+})
+
+test("tabs.list and tabs.focus fail closed on cross-origin pendingUrl and return TAB_CHANGED on drift", async (t) => {
+  const staticOrigin = "http://127.0.0.1:3000"
+  const otherOrigin = "https://other.example"
+  let tabs: Array<{ tabId: number; url?: string; pendingUrl?: string; title?: string; active: boolean }> = [
+    { tabId: 1, url: `${staticOrigin}/home`, title: "Stable", active: true },
+    { tabId: 2, url: "https://private.example/secret", pendingUrl: `${staticOrigin}/handoff`, title: "Racing", active: false },
+    { tabId: 3, url: `${staticOrigin}/leaving`, pendingUrl: `${otherOrigin}/next`, title: "Leaving", active: false },
+    { tabId: 4, url: "", pendingUrl: `${staticOrigin}/new-tab`, title: "Opening", active: false },
+    { tabId: 5, url: `${staticOrigin}/drift`, title: "Drifting", active: false },
+  ]
+  const harness = createMemoryBridgeHarness({
+    brokerOverrides: {
+      listTabs: async () => tabs.map((tab) => ({ ...tab })),
+      focusTab: async (tabId) => {
+        if (tabId === 5) {
+          tabs = tabs.map((tab) => (tab.tabId === 5 ? { ...tab, url: `${otherOrigin}/redirected`, active: true } : tab))
+          return
+        }
+        tabs = tabs.map((tab) => ({ ...tab, active: tab.tabId === tabId }))
+      },
+    },
+  })
+  t.after(() => harness.close())
+
+  const ui = createBrowserAgentClient(harness.admin)
+  const listed = await ui.tabs.list()
+  assert.deepEqual(
+    listed.tabs.map((tab) => tab.tabId),
+    [1, 4, 5],
+  )
+  await assert.rejects(ui.tabs.focus({ tabId: 2 }), { code: "FORBIDDEN" })
+  await assert.rejects(ui.tabs.focus({ tabId: 3 }), { code: "FORBIDDEN" })
+  assert.deepEqual(await ui.tabs.focus({ tabId: 4 }), { accepted: true, tabId: 4, origin: staticOrigin })
+  await assert.rejects(ui.tabs.focus({ tabId: 5 }), { code: "TAB_CHANGED" })
+  assert.equal(classifyBridgeError(new BridgeError("TAB_CHANGED", "drifted")).category, "conflict")
+})

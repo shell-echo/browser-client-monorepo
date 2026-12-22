@@ -155,11 +155,57 @@ export interface BrokerOptions {
   loadDynamicOrigins?(): Promise<unknown>
   saveDynamicOrigins?(origins: string[]): Promise<void>
   revokeOriginPermission?(origin: string): Promise<void>
-  listTabs?(): Promise<Array<{ tabId: number; url?: string; title?: string; active: boolean; windowId?: number }>>
+  listTabs?(): Promise<
+    Array<{ tabId: number; url?: string; pendingUrl?: string; title?: string; active: boolean; windowId?: number }>
+  >
   focusTab?(tabId: number): Promise<void>
   openTab?(url: string, active: boolean): Promise<{ tabId: number }>
-  /** Explicitly permitted capabilities for external Native Messaging hosts (defaults to empty — fail-closed). */
+  /** Explicitly permitted capabilities for external Native Messaging hosts when `nativeHosts` is omitted (defaults to empty — fail-closed). */
   nativeCapabilities?: readonly Capability[]
+  /** Explicit exact-`hostId` allowlist mapping each Native Messaging host name to its permitted capabilities (takes precedence over `nativeCapabilities`). */
+  nativeHosts?: Readonly<Record<string, readonly Capability[]>>
+}
+function compileOriginPattern(pattern: string): ((origin: string) => boolean) | "all" {
+  if (pattern === "<all_urls>") return "all"
+  const match = /^(\*|http|https):\/\/([^/?#]+)\/.*$/.exec(pattern)
+  if (!match) return "all"
+  const [, scheme, rawHost] = match
+  const host = rawHost.toLowerCase()
+  if (!/^(\*|(\*\.)?[a-z0-9.-]+|\[[0-9a-f:]+\])$/.test(host)) return "all"
+  const matchesScheme = (url: URL) =>
+    scheme === "*" ? url.protocol === "http:" || url.protocol === "https:" : url.protocol === `${scheme}:`
+  if (host === "*") {
+    if (scheme === "*") return "all"
+    return (origin) => {
+      try {
+        return matchesScheme(new URL(origin))
+      } catch {
+        return true
+      }
+    }
+  }
+  if (host.startsWith("*.")) {
+    const suffix = host.slice(2)
+    if (!suffix || suffix.includes("*")) return "all"
+    return (origin) => {
+      try {
+        const url = new URL(origin)
+        if (!matchesScheme(url)) return false
+        const target = url.hostname.toLowerCase()
+        return target === suffix || target.endsWith(`.${suffix}`)
+      } catch {
+        return true
+      }
+    }
+  }
+  return (origin) => {
+    try {
+      const url = new URL(origin)
+      return matchesScheme(url) && url.hostname.toLowerCase() === host
+    } catch {
+      return true
+    }
+  }
 }
 export function createBroker(options: BrokerOptions) {
   const epoch = crypto.randomUUID()
@@ -175,6 +221,25 @@ export function createBroker(options: BrokerOptions) {
   const nativeCapabilities = new Set<Capability>(
     (options.nativeCapabilities ?? []).filter((cap): cap is Capability => capabilities.includes(cap)),
   )
+  const nativeHostMap =
+    options.nativeHosts !== undefined
+      ? new Map<string, Set<Capability>>(
+          Object.entries(options.nativeHosts)
+            .filter(([host]) => isBrowserNativeHostName(host))
+            .map(([host, caps]) => [
+              host,
+              new Set<Capability>(
+                Array.isArray(caps) ? caps.filter((cap): cap is Capability => capabilities.includes(cap)) : [],
+              ),
+            ]),
+        )
+      : undefined
+  const nativeCapsFor = (session: Session): ReadonlySet<Capability> => {
+    if (nativeHostMap !== undefined) {
+      return nativeHostMap.get(session.identity.key.slice("native:".length)) ?? new Set<Capability>()
+    }
+    return nativeCapabilities
+  }
   let paused = false
   let lastActivity: BrowserSessionActivity | undefined
   const editorApprovals = new Map<
@@ -205,6 +270,7 @@ export function createBroker(options: BrokerOptions) {
   let writes: Promise<unknown> = Promise.resolve()
   const invalidatedTabs = new Set<number>()
   const activeWaits = new Set<{ session: Session; grant?: Grant; abort: (code?: "NOT_AUTHORIZED" | "PAUSED") => void }>()
+  const activeActions = new Set<{ session: Session; grant?: Grant; abort: (code?: "NOT_AUTHORIZED" | "PAUSED") => void }>()
   let invalidation: Promise<void> | undefined
   let closed = false
   let revokedDuringLoad = false
@@ -293,7 +359,7 @@ export function createBroker(options: BrokerOptions) {
   }
   function granted(session: Session, capability: Capability, editor?: AccessRequest["editor"]) {
     if (session.identity.kind === "ui") return true
-    if (session.identity.kind === "native") return !paused && nativeCapabilities.has(capability)
+    if (session.identity.kind === "native") return !paused && nativeCapsFor(session).has(capability)
     return activeGrant(session, capability, editor) !== undefined
   }
   function requireUI(session: Session) {
@@ -311,7 +377,7 @@ export function createBroker(options: BrokerOptions) {
     requireNotPaused(session)
     if (session.identity.kind === "ui") return undefined
     if (session.identity.kind === "native") {
-      if (!nativeCapabilities.has(capability)) fail("NOT_AUTHORIZED", "Capability is not enabled for native hosts")
+      if (!nativeCapsFor(session).has(capability)) fail("NOT_AUTHORIZED", "Capability is not enabled for native hosts")
       return undefined
     }
     const current = activeGrant(session, capability)
@@ -631,34 +697,96 @@ export function createBroker(options: BrokerOptions) {
     expectedGrant?: Grant,
   ) {
     const grant = requireGrant(session, capability, expectedGrant)
-    const selectedTab =
-      session.identity.kind === "ui" || session.identity.kind === "native" ? await options.activeTab() : undefined
-    const key = selectedTab !== undefined ? `tab:${selectedTab}` : agentKey(session.identity.tabId, session.identity.documentId)
-    const previous = actionTails.get(key) ?? Promise.resolve()
-    let release!: () => void
-    const turn = new Promise<void>((resolve) => {
-      release = resolve
-    })
-    const tail = previous.then(() => turn)
-    actionTails.set(key, tail)
+    const actionController = new AbortController()
+    let abortReason: "NOT_AUTHORIZED" | "PAUSED" | undefined
+    const onParentAbort = () => actionController.abort()
+    signal.addEventListener("abort", onParentAbort, { once: true })
+    if (signal.aborted) actionController.abort()
+    const entry = {
+      session,
+      grant,
+      abort: (code: "NOT_AUTHORIZED" | "PAUSED" = "NOT_AUTHORIZED") => {
+        abortReason ??= code
+        actionController.abort()
+      },
+    }
+    activeActions.add(entry)
+    let release: (() => void) | undefined
+    let key: string | undefined
+    let tail: Promise<void> | undefined
+    let previous: Promise<void> | undefined
+    let previousDone = true
+    const rethrowIfAborted = () => {
+      if (abortReason === "PAUSED") fail("PAUSED", "Browser Agent automation was paused in the extension")
+      if (abortReason === "NOT_AUTHORIZED") fail("NOT_AUTHORIZED", "Access was revoked during action")
+    }
     try {
-      await previous
-      if (signal.aborted) fail("CANCELLED", "Request cancelled")
+      const selectedTab =
+        session.identity.kind === "ui" || session.identity.kind === "native" ? await options.activeTab() : undefined
+      rethrowIfAborted()
+      if (actionController.signal.aborted) fail("CANCELLED", "Request cancelled")
+      key = selectedTab !== undefined ? `tab:${selectedTab}` : agentKey(session.identity.tabId, session.identity.documentId)
+      const prior = actionTails.get(key) ?? Promise.resolve()
+      previous = prior
+      previousDone = false
+      void prior.then(() => {
+        previousDone = true
+      })
+      const turn = new Promise<void>((resolve) => {
+        release = resolve
+      })
+      tail = prior.then(() => turn)
+      actionTails.set(key, tail)
+      await new Promise<void>((resolve, reject) => {
+        if (actionController.signal.aborted) {
+          reject(new BridgeError("CANCELLED", "Request cancelled"))
+          return
+        }
+        const onAbort = () => reject(new BridgeError("CANCELLED", "Request cancelled"))
+        actionController.signal.addEventListener("abort", onAbort, { once: true })
+        void prior.then(() => {
+          actionController.signal.removeEventListener("abort", onAbort)
+          resolve()
+        })
+      })
+      rethrowIfAborted()
+      if (actionController.signal.aborted) fail("CANCELLED", "Request cancelled")
       requireGrant(session, capability, grant)
-      const { agent } = await pageTarget(session, selectedTab === undefined ? {} : { tabId: selectedTab }, signal)
-      if (signal.aborted) fail("CANCELLED", "Request cancelled")
+      const { agent } = await pageTarget(
+        session,
+        selectedTab === undefined ? {} : { tabId: selectedTab },
+        actionController.signal,
+      )
+      rethrowIfAborted()
+      if (actionController.signal.aborted) fail("CANCELLED", "Request cancelled")
       requireGrant(session, capability, grant)
       const result = await requestAgent(
         agent,
         { v: VERSION, kind: "agent.action", id: crypto.randomUUID(), action },
         decodeActionResult,
-        signal,
+        actionController.signal,
       )
+      rethrowIfAborted()
       requireGrant(session, capability, grant)
       return result
+    } catch (reason) {
+      rethrowIfAborted()
+      throw reason
     } finally {
-      release()
-      if (actionTails.get(key) === tail) actionTails.delete(key)
+      activeActions.delete(entry)
+      signal.removeEventListener("abort", onParentAbort)
+      release?.()
+      if (key !== undefined && tail !== undefined) {
+        if (previousDone) {
+          if (actionTails.get(key) === tail) actionTails.delete(key)
+        } else if (previous) {
+          const settledKey = key
+          const settledTail = tail
+          void previous.then(() => {
+            if (actionTails.get(settledKey) === settledTail) actionTails.delete(settledKey)
+          })
+        }
+      }
     }
   }
   async function pageWait(session: Session, params: Record<string, unknown>, signal: AbortSignal) {
@@ -727,6 +855,39 @@ export function createBroker(options: BrokerOptions) {
       return undefined
     }
   }
+  function resolveTabOrigin(entry: { url?: string; pendingUrl?: string } | undefined): string | undefined {
+    if (!entry) return undefined
+    const hasUrl = typeof entry.url === "string" && entry.url.length > 0
+    const hasPending = typeof entry.pendingUrl === "string" && entry.pendingUrl.length > 0
+    if (hasUrl) {
+      const currentOrigin = parseHttpOrigin(entry.url)
+      if (!currentOrigin) return undefined
+      // Fail closed if the tab is actively navigating to a different origin or non-HTTP URL.
+      if (hasPending) {
+        const pendingOrigin = parseHttpOrigin(entry.pendingUrl)
+        if (!pendingOrigin || pendingOrigin !== currentOrigin) return undefined
+      }
+      return currentOrigin
+    }
+    // Only fall back to pendingUrl when the tab has no committed url yet (for example, a newly created tab).
+    return parseHttpOrigin(entry.pendingUrl)
+  }
+  async function assertTabFocusOrigin(session: Session, tabId: number, expectedOrigin?: string): Promise<string> {
+    const rawTabs = await options.listTabs!()
+    const match = rawTabs.find((entry) => entry.tabId === tabId)
+    const origin = resolveTabOrigin(match)
+    if (!origin) fail("FORBIDDEN", "Tab is outside the authorized origin policy")
+    if (expectedOrigin !== undefined && origin !== expectedOrigin)
+      fail("TAB_CHANGED", "Tab origin changed during focus; list tabs again")
+    if (session.identity.kind === "web" && origin !== session.identity.origin)
+      fail("FORBIDDEN", "Web sessions can only focus tabs on their approved origin")
+    if (
+      (session.identity.kind === "ui" || session.identity.kind === "native") &&
+      (!isOriginAllowed(origin) || !(await options.authorizeOrigin(origin)))
+    )
+      fail("FORBIDDEN", "Tab is outside the authorized origin policy")
+    return origin
+  }
   async function tabsList(session: Session, signal: AbortSignal) {
     const grant = requireGrant(session, "tabs.read")
     if (!options.listTabs) fail("UNSUPPORTED", "Tab discovery is unavailable in this extension build")
@@ -747,7 +908,7 @@ export function createBroker(options: BrokerOptions) {
     let truncated = false
     for (const entry of rawTabs) {
       if (!isBrowserTabId(entry.tabId)) continue
-      const origin = parseHttpOrigin(entry.url)
+      const origin = resolveTabOrigin(entry)
       if (!origin || !(await isPermitted(origin))) continue
       if (tabs.length >= browserTabsLimits.maxListedTabs) {
         truncated = true
@@ -769,22 +930,18 @@ export function createBroker(options: BrokerOptions) {
     const grant = requireGrant(session, "tabs.control")
     if (!options.listTabs || !options.focusTab) fail("UNSUPPORTED", "Tab focus is unavailable in this extension build")
     const tabId = Number(params.tabId)
-    const rawTabs = await options.listTabs()
+    const origin = await assertTabFocusOrigin(session, tabId)
     if (signal.aborted || !sessions.has(session)) fail("CANCELLED", "Request cancelled")
     requireGrant(session, "tabs.control", grant)
-    const match = rawTabs.find((entry) => entry.tabId === tabId)
-    const origin = parseHttpOrigin(match?.url)
-    if (!origin) fail("FORBIDDEN", "Tab is outside the authorized origin policy")
-    if (session.identity.kind === "web" && origin !== session.identity.origin)
-      fail("FORBIDDEN", "Web sessions can only focus tabs on their approved origin")
-    if (
-      (session.identity.kind === "ui" || session.identity.kind === "native") &&
-      (!isOriginAllowed(origin) || !(await options.authorizeOrigin(origin)))
-    )
-      fail("FORBIDDEN", "Tab is outside the authorized origin policy")
+    await assertTabFocusOrigin(session, tabId, origin)
     if (signal.aborted || !sessions.has(session)) fail("CANCELLED", "Request cancelled")
     requireGrant(session, "tabs.control", grant)
     await options.focusTab(tabId)
+    if (signal.aborted || !sessions.has(session)) fail("CANCELLED", "Request cancelled")
+    requireGrant(session, "tabs.control", grant)
+    const postTabs = await options.listTabs()
+    const postOrigin = resolveTabOrigin(postTabs.find((entry) => entry.tabId === tabId))
+    if (postOrigin !== origin) fail("TAB_CHANGED", "Tab origin changed during focus; list tabs again")
     return { accepted: true as const, tabId, origin }
   }
   async function tabsOpen(session: Session, params: Record<string, unknown>, signal: AbortSignal) {
@@ -1281,6 +1438,7 @@ export function createBroker(options: BrokerOptions) {
               if (affectedKeys.has(approval.session.identity.key))
                 approval.finish(new BridgeError("NOT_AUTHORIZED", "Site permission was revoked"))
             for (const wait of activeWaits) if (affectedKeys.has(wait.session.identity.key)) wait.abort()
+            for (const action of activeActions) if (affectedKeys.has(action.session.identity.key)) action.abort()
             await persist()
             changed("access")
           }
@@ -1312,7 +1470,8 @@ export function createBroker(options: BrokerOptions) {
         const nextPaused = params.paused === true
         paused = nextPaused
         if (paused) {
-          for (const wait of activeWaits) wait.abort("PAUSED")
+          for (const wait of activeWaits) if (wait.session.identity.kind !== "ui") wait.abort("PAUSED")
+          for (const action of activeActions) if (action.session.identity.kind !== "ui") action.abort("PAUSED")
           for (const approval of editorApprovals.values())
             approval.finish(new BridgeError("PAUSED", "Browser Agent automation was paused in the extension"))
         }
@@ -1330,6 +1489,7 @@ export function createBroker(options: BrokerOptions) {
           for (const approval of editorApprovals.values())
             approval.finish(new BridgeError("NOT_AUTHORIZED", "All access was revoked in the extension"))
           for (const wait of activeWaits) wait.abort()
+          for (const action of activeActions) action.abort()
           for (const item of [...sessions]) {
             if (item.identity.kind === "web" || item.identity.kind === "native") {
               disconnectedSessions++
@@ -1427,6 +1587,7 @@ export function createBroker(options: BrokerOptions) {
               if (!grants.includes(approval.grant))
                 approval.finish(new BridgeError("NOT_AUTHORIZED", "Editor approval was replaced"))
             for (const wait of activeWaits) if (wait.grant && !grants.includes(wait.grant)) wait.abort()
+            for (const action of activeActions) if (action.grant && !grants.includes(action.grant)) action.abort()
           }
           approvals.delete(String(params.id))
           changed("access")
@@ -1458,6 +1619,7 @@ export function createBroker(options: BrokerOptions) {
               approval.finish(new BridgeError("NOT_AUTHORIZED", "Editor access was revoked"))
           if (revoked) {
             for (const wait of activeWaits) if (wait.session.identity.key === revoked.key) wait.abort()
+            for (const action of activeActions) if (action.session.identity.key === revoked.key) action.abort()
           }
           await persist()
           changed("access")
@@ -1503,7 +1665,7 @@ export function createBroker(options: BrokerOptions) {
     attachSession(port, identity)
   }
   function attachNative(port: Port, hostId: string) {
-    if (closed || !isBrowserNativeHostName(hostId)) {
+    if (closed || !isBrowserNativeHostName(hostId) || (nativeHostMap !== undefined && !nativeHostMap.has(hostId))) {
       port.disconnect()
       return
     }
@@ -1704,6 +1866,88 @@ export function createBroker(options: BrokerOptions) {
       agents.set(key, session)
     }
   }
+  function revokeAll() {
+    revokeEpoch++
+    revokedDuringLoad = true
+    if (grants.length) grantRevision++
+    grants = []
+    for (const approval of editorApprovals.values())
+      approval.finish(new BridgeError("NOT_AUTHORIZED", "Editor access was revoked"))
+    for (const wait of activeWaits) wait.abort()
+    for (const action of activeActions) action.abort()
+    return serial(async () => {
+      await ready
+      if (grants.length) grantRevision++
+      grants = []
+      if (dynamicOrigins.size > 0) {
+        let changedOrigins = false
+        for (const origin of [...dynamicOrigins]) {
+          if (!(await options.authorizeOrigin(origin))) {
+            dynamicOrigins.delete(origin)
+            changedOrigins = true
+          }
+        }
+        if (changedOrigins) await options.saveDynamicOrigins?.([...dynamicOrigins])
+      }
+      await persist()
+      changed("access")
+    })
+  }
+  function revokeOriginPatterns(patterns: readonly string[]) {
+    if (!patterns.length) return revokeAll()
+    const matchers: Array<(origin: string) => boolean> = []
+    for (const pattern of patterns) {
+      if (typeof pattern !== "string") return revokeAll()
+      const compiled = compileOriginPattern(pattern)
+      if (compiled === "all") return revokeAll()
+      matchers.push(compiled)
+    }
+    const matchesOrigin = (origin: string) => matchers.some((match) => match(origin))
+    const revokeLive = () => {
+      let changedGrants = false
+      const before = grants.length
+      if (grants.some((g) => matchesOrigin(g.origin))) {
+        grants = grants.filter((g) => !matchesOrigin(g.origin))
+        if (grants.length !== before) {
+          grantRevision++
+          changedGrants = true
+        }
+      }
+      for (const approval of editorApprovals.values()) {
+        if (matchesOrigin(approval.session.identity.origin))
+          approval.finish(new BridgeError("NOT_AUTHORIZED", "Site permission was revoked"))
+      }
+      for (const wait of activeWaits) {
+        if (wait.session.identity.kind === "web" && matchesOrigin(wait.session.identity.origin)) wait.abort()
+      }
+      for (const action of activeActions) {
+        if (action.session.identity.kind === "web" && matchesOrigin(action.session.identity.origin)) action.abort()
+      }
+      for (const session of [...sessions]) {
+        if (session.identity.kind === "web" && matchesOrigin(session.identity.origin)) session.dispose()
+      }
+      return changedGrants
+    }
+    const syncChanged = revokeLive()
+    return serial(async () => {
+      await ready
+      const grantsChanged = syncChanged || revokeLive()
+      let changedOrigins = false
+      for (const origin of [...dynamicOrigins]) {
+        if (matchesOrigin(origin) && !(await options.authorizeOrigin(origin))) {
+          dynamicOrigins.delete(origin)
+          changedOrigins = true
+        }
+      }
+      if (changedOrigins) await options.saveDynamicOrigins?.([...dynamicOrigins])
+      if (grantsChanged) {
+        await persist()
+        changed("access")
+      } else if (changedOrigins) {
+        changed("access")
+      }
+    })
+  }
   return {
     attach,
     attachNative,
@@ -1730,32 +1974,8 @@ export function createBroker(options: BrokerOptions) {
       })
       return invalidation
     },
-    revokeAll() {
-      revokeEpoch++
-      revokedDuringLoad = true
-      if (grants.length) grantRevision++
-      grants = []
-      for (const approval of editorApprovals.values())
-        approval.finish(new BridgeError("NOT_AUTHORIZED", "Editor access was revoked"))
-      for (const wait of activeWaits) wait.abort()
-      return serial(async () => {
-        await ready
-        if (grants.length) grantRevision++
-        grants = []
-        if (dynamicOrigins.size > 0) {
-          let changedOrigins = false
-          for (const origin of [...dynamicOrigins]) {
-            if (!(await options.authorizeOrigin(origin))) {
-              dynamicOrigins.delete(origin)
-              changedOrigins = true
-            }
-          }
-          if (changedOrigins) await options.saveDynamicOrigins?.([...dynamicOrigins])
-        }
-        await persist()
-        changed("access")
-      })
-    },
+    revokeAll,
+    revokeOriginPatterns,
     close() {
       closed = true
       for (const session of [...sessions]) session.dispose()

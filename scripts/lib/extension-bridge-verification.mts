@@ -220,10 +220,14 @@ export async function verifyExtensionBridge({
         window.__bridgeTest!.client!.request("page.observe", { includeScreenshot: false, includeSnapshot: true }),
       )
       assert(observed.snapshot, "Expected interactive snapshot in real Chromium")
-      assert(observed.snapshot.suppressedCount >= 1, "Password input must be suppressed from snapshot")
+      assert(observed.snapshot.suppressedCount >= 2, "Password input and sensitive button must be suppressed from snapshot")
       assert(
         !observed.snapshot.elements.some((item) => item.name === "Secret"),
         "Sensitive password input must never appear in snapshot elements",
+      )
+      assert(
+        !observed.snapshot.elements.some((item) => item.name.includes("445566") || item.name.includes("778899")),
+        "Sensitive descendant text in buttons and labels must never leak into snapshots",
       )
       const snapshotId = observed.snapshot.snapshotId
       const queryEl = observed.snapshot.elements.find((item) => item.name === "Query" && item.role === "textbox")
@@ -366,6 +370,12 @@ export async function verifyExtensionBridge({
         assert.equal(focused.tabId, opened.tabId)
         await options.getByRole("button", { name: "Refresh authorized tabs", exact: true }).click()
         await options.getByRole("region", { name: "Authorized tabs" }).waitFor()
+        await options
+          .getByText(
+            "Chrome host permissions apply per host (ignoring port); the broker still enforces each exact origin listed below.",
+            { exact: true },
+          )
+          .waitFor()
 
         // Verify Phase 3 Active session controls (Pause / Resume / Revoke all) in real Chromium.
         await options.getByRole("button", { name: "Pause agent", exact: true }).click()

@@ -702,8 +702,54 @@ export interface McpBrowserAgentServerOptions {
   protocolVersion?: string
 }
 
+export const mcpJsonRpcLimits = Object.freeze({
+  maxMessageBytes: 131_072,
+  maxDepth: 12,
+  maxNodes: 4_096,
+  maxMethodLength: 64,
+  maxToolNameLength: 64,
+  maxIdLength: 128,
+})
+
+function boundedMcpJson(value: unknown): boolean {
+  try {
+    let nodes = 0
+    let budget = 0
+    const charge = (chars: number): boolean => {
+      budget += chars
+      return budget <= mcpJsonRpcLimits.maxMessageBytes
+    }
+    const visit = (item: unknown, depth: number): boolean => {
+      if (++nodes > mcpJsonRpcLimits.maxNodes || depth > mcpJsonRpcLimits.maxDepth) return false
+      if (typeof item === "string") return item.length <= mcpJsonRpcLimits.maxMessageBytes && charge(item.length + 2)
+      if (item === null || typeof item === "boolean") return charge(5)
+      if (typeof item === "number") return Number.isFinite(item) && charge(24)
+      if (Array.isArray(item)) {
+        if (!charge(2)) return false
+        return item.every((child) => charge(1) && visit(child, depth + 1))
+      }
+      if (!item || typeof item !== "object" || Object.getPrototypeOf(item) !== Object.prototype) return false
+      if (!charge(2)) return false
+      return Object.entries(item).every(
+        ([key, child]) =>
+          !["__proto__", "constructor", "prototype"].includes(key) &&
+          key.length <= mcpJsonRpcLimits.maxMessageBytes &&
+          charge(key.length + 4) &&
+          visit(child, depth + 1),
+      )
+    }
+    return visit(value, 0) && new TextEncoder().encode(JSON.stringify(value)).length <= mcpJsonRpcLimits.maxMessageBytes
+  } catch {
+    return false
+  }
+}
+
 function isRpcId(value: unknown): value is string | number | null {
-  return value === null || typeof value === "string" || (typeof value === "number" && Number.isSafeInteger(value))
+  return (
+    value === null ||
+    (typeof value === "string" && value.length <= mcpJsonRpcLimits.maxIdLength) ||
+    (typeof value === "number" && Number.isSafeInteger(value))
+  )
 }
 
 function errorCodeOf(error: unknown): string {
@@ -715,10 +761,11 @@ function errorCodeOf(error: unknown): string {
 }
 
 /**
- * Dependency-free MCP JSON-RPC 2.0 request handler backed by the shared
- * Browser Agent tool catalog. External hosts (stdio / Native Messaging / IDE)
- * wire their own transport while keeping all validation and authorization in
- * the extension broker.
+ * Dependency-free single-request MCP JSON-RPC 2.0 handler backed by the shared
+ * Browser Agent tool catalog. Batch array requests are explicitly rejected to
+ * match newer MCP specification revisions. External hosts (stdio / Native
+ * Messaging / IDE) wire their own transport while keeping all validation and
+ * authorization in the extension broker.
  */
 export function createMcpBrowserAgentServer(request: BrowserAgentRequest, options: McpBrowserAgentServerOptions = {}) {
   const serverInfo = {
@@ -727,14 +774,35 @@ export function createMcpBrowserAgentServer(request: BrowserAgentRequest, option
   }
   const protocolVersion = options.protocolVersion ?? "2024-11-05"
 
+  function finalize(response: McpJsonRpcResponse): McpJsonRpcResponse {
+    if (boundedMcpJson(response)) return response
+    return { jsonrpc: "2.0", id: response.id, error: { code: -32603, message: "Response exceeds size limit" } }
+  }
+
   async function handleMessage(message: unknown, callOptions?: BrowserAgentRequestOptions): Promise<McpJsonRpcResponse | null> {
-    if (!message || typeof message !== "object" || Array.isArray(message)) {
+    if (!boundedMcpJson(message)) {
+      return { jsonrpc: "2.0", id: null, error: { code: -32600, message: "Invalid JSON-RPC request" } }
+    }
+    if (Array.isArray(message)) {
+      return {
+        jsonrpc: "2.0",
+        id: null,
+        error: { code: -32600, message: "JSON-RPC batch requests are not supported" },
+      }
+    }
+    if (!message || typeof message !== "object") {
       return { jsonrpc: "2.0", id: null, error: { code: -32600, message: "Invalid JSON-RPC request" } }
     }
     const raw = message as Record<string, unknown>
     const hasId = Object.hasOwn(raw, "id") && raw.id !== undefined
     const id = hasId && isRpcId(raw.id) ? raw.id : null
-    if (raw.jsonrpc !== "2.0" || typeof raw.method !== "string" || (hasId && !isRpcId(raw.id))) {
+    if (
+      raw.jsonrpc !== "2.0" ||
+      typeof raw.method !== "string" ||
+      raw.method.length === 0 ||
+      raw.method.length > mcpJsonRpcLimits.maxMethodLength ||
+      (hasId && !isRpcId(raw.id))
+    ) {
       return { jsonrpc: "2.0", id, error: { code: -32600, message: "Invalid JSON-RPC request" } }
     }
     if (!hasId) {
@@ -743,7 +811,7 @@ export function createMcpBrowserAgentServer(request: BrowserAgentRequest, option
     }
     switch (raw.method) {
       case "initialize":
-        return {
+        return finalize({
           jsonrpc: "2.0",
           id,
           result: {
@@ -751,45 +819,64 @@ export function createMcpBrowserAgentServer(request: BrowserAgentRequest, option
             capabilities: { tools: {} },
             serverInfo,
           },
-        }
+        })
       case "ping":
-        return { jsonrpc: "2.0", id, result: {} }
+        return finalize({ jsonrpc: "2.0", id, result: {} })
       case "tools/list":
-        return { jsonrpc: "2.0", id, result: { tools: createMcpBrowserAgentTools() } }
+        return finalize({ jsonrpc: "2.0", id, result: { tools: createMcpBrowserAgentTools() } })
       case "tools/call": {
         const params = raw.params
         if (!params || typeof params !== "object" || Array.isArray(params)) {
-          return { jsonrpc: "2.0", id, error: { code: -32602, message: "Invalid tools/call parameters" } }
+          return finalize({ jsonrpc: "2.0", id, error: { code: -32602, message: "Invalid tools/call parameters" } })
         }
         const record = params as Record<string, unknown>
-        if (typeof record.name !== "string" || record.name.length === 0) {
-          return { jsonrpc: "2.0", id, error: { code: -32602, message: "Tool name must be a non-empty string" } }
+        if (
+          typeof record.name !== "string" ||
+          record.name.length === 0 ||
+          record.name.length > mcpJsonRpcLimits.maxToolNameLength
+        ) {
+          return finalize({ jsonrpc: "2.0", id, error: { code: -32602, message: "Invalid tool name" } })
         }
         try {
           const result = await invokeBrowserAgentTool(request, record.name, record.arguments ?? {}, callOptions)
-          return {
+          const serialized = JSON.stringify(result)
+          const okResponse: McpJsonRpcResponse = {
             jsonrpc: "2.0",
             id,
             result: {
-              content: [{ type: "text", text: JSON.stringify(result) }],
+              content: [{ type: "text", text: typeof serialized === "string" ? serialized : "null" }],
               isError: false,
             },
           }
+          if (boundedMcpJson(okResponse)) return okResponse
+          return finalize({
+            jsonrpc: "2.0",
+            id,
+            result: {
+              content: [
+                {
+                  type: "text",
+                  text: JSON.stringify({ code: "PAYLOAD_TOO_LARGE", message: "Tool response exceeds size limit" }),
+                },
+              ],
+              isError: true,
+            },
+          })
         } catch (error) {
           const code = errorCodeOf(error)
           const text = error instanceof Error ? error.message.slice(0, 512) : "Browser Agent tool failed"
-          return {
+          return finalize({
             jsonrpc: "2.0",
             id,
             result: {
               content: [{ type: "text", text: JSON.stringify({ code, message: text }) }],
               isError: true,
             },
-          }
+          })
         }
       }
       default:
-        return { jsonrpc: "2.0", id, error: { code: -32601, message: `Method not found: ${raw.method}` } }
+        return finalize({ jsonrpc: "2.0", id, error: { code: -32601, message: "Method not found" } })
     }
   }
 

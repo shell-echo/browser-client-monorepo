@@ -20,6 +20,8 @@ const agentHtml = `<!doctype html>
 <button id="trigger" type="button">Run workflow</button>
 <button id="ephemeral" type="button">Temporary step</button>
 <button id="publish" type="button">Publish</button>
+<button id="sensitive-btn" type="button"><span data-browser-client-sensitive>Button secret 445566</span></button>
+<label for="labelled-secret">Code <span data-browser-client-sensitive>Label secret 778899</span></label><input id="labelled-secret" type="text" value="">
 <p id="status">Idle</p>
 <div data-browser-client-sensitive>Vault token 998877</div>
 </main><script type="module" src="/fixture.js"></script><script type="module" src="/agent-fixture.js"></script></body></html>`

@@ -25,17 +25,17 @@
 - `page.keypress`：向当前聚焦控件发送有界按键；
 - `page.navigate`：仅在明确确认后导航到允许的标签页；
 - `page.wait`：有界声明式等待（`100..5000ms`），等待可见非敏感文本（`kind: "text"`）或快照元素状态（`kind: "ref"`，`detached | enabled | disabled`），在取消、导航或授权撤销时立即中止；
-- `tabs.read`：仅列出调用方已授权来源策略范围内的标签页有界摘要（`tabId`、`origin`、截断标题、`active`；Web 调用方仅可见同源标签页，扩展受信任界面可见静态策略及显式授予的动态站点，且无需 Chrome 静态 `"tabs"` 权限）；
-- `tabs.control`：聚焦已授权标签页（`tabs.focus`）或以 `confirm: true` 打开已授权来源内的新标签页（`tabs.open`）；新标签页不会继承任何已有授权；
+- `tabs.read`：仅列出调用方已授权来源策略范围内的标签页有界摘要（`tabId`、`origin`、截断标题、`active`；Web 调用方仅可见同源标签页，扩展受信任界面可见静态策略及显式授予的动态站点，且无需 Chrome 静态 `"tabs"` 权限；当 `url` 与 `pendingUrl` 不同源时 fail-closed，仅在缺少 `url` 时回退 `pendingUrl`）；
+- `tabs.control`：聚焦已授权标签页（`tabs.focus`，在聚焦前后复核目标标签页 origin，发生漂移时返回 `TAB_CHANGED`）或以 `confirm: true` 打开已授权来源内的新标签页（`tabs.open`）；新标签页不会继承任何已有授权；
 - `editor.state.read`：发现已登记的编辑器和短期文档引用；
 - `editor.selection.read`：读取有界选区文本和选区指纹；
 - `editor.content.read`：在单独授权下读取有界正文；
 - `editor.content.insert`、`editor.content.replace`：在版本和选区指纹保护下提出需确认的纯文本写入；
 - `chrome-port`：默认控制传输；
-- `native-messaging`：可选的外部宿主传输（Chrome Native Messaging 4 字节小端长度前缀 JSON，提供 `nativeMessagingTransport`、`createNativeHostPort` 与 `broker.attachNative`；需下游扩展显式声明 `"nativeMessaging"` 权限与 `nativeCapabilities`，默认空集合 fail-closed）；
+- `native-messaging`：可选的外部宿主传输（Chrome Native Messaging 4 字节小端长度前缀 JSON，提供 `nativeMessagingTransport`、`createNativeHostPort` 与 `broker.attachNative`）。默认扩展模板**不**声明 `"nativeMessaging"` 权限，也不默认接入 Native Messaging 宿主；下游扩展按需声明 `"nativeMessaging"`，并优先通过 `nativeHosts` 配置精确 `hostId` 白名单与按宿主最小能力集合（存在时优先于 `nativeCapabilities`），否则使用 `nativeCapabilities`（默认空集合 fail-closed）；
 - `document-scoped`：授权绑定精确来源、标签页和文档身份。
 
-能力目录保持保守。本模板不会公开任意脚本执行、调试器、Cookie、网络代理、下载或持久写入任务。`@browser-client/extension-sdk/page-policy` 为选区读取（`page.read`）、视口观察与交互元素快照（`page.observe`）、声明式等待（`page.wait`）和页面动作（`page.click`、`page.type`、`page.keypress`）提供统一的隐私与高影响操作策略。交互快照中的短 `ref` 句柄仅在隔离内容脚本内通过 `WeakRef<Element>` 映射解析（`pagehide` 时清空、新快照生成时覆盖旧快照），会自动省略敏感元素（仅回报 `suppressedCount`）、不泄露非按钮输入框的 `value`，并在执行动作前实时复核可见性、敏感性与高影响确认规则。截图只覆盖当前视口、经过压缩，并且 SDK 不会持久化；识别到敏感控件（密码/支付/验证码/密钥属性、`[data-browser-client-sensitive]` 或扩展配置的自定义规则）时会抑制选区读取、省略快照条目、让 `page.wait` 文本匹配 fail-closed、拒绝交互并在页面存在敏感控件或 `iframe` 时抑制截图（顶层 Agent 无法检查跨源内容）。该保护覆盖已识别或扩展显式配置的控件，不承诺自动识别任意未标记的自定义 DOM 组件。截图尺寸是编码后图片的像素数，Chrome 适配器将长边限制为 1280 像素。`pixelRatio` 是图片宽度与 CSS 视口宽度之比，`viewport.devicePixelRatio` 仍是屏幕 DPR。图片坐标通过 `x * viewport.width / screenshot.width` 和 `y * viewport.height / screenshot.height` 换算；动作使用 CSS 视口像素。高影响页面动作（`page.click`、`page.type`、`page.keypress`、`page.navigate`）采用**调用方参数确认**（`confirm: true`，可通过 `createPagePrivacyPolicy` 钩子扩展自定义组件和多语言文案），而受控编辑器写入要求在打包的扩展界面内完成**独立的人工审批**。Web 导航限制在已批准来源内。新增能力前，必须先定义权限、身份、取消、限额、审计和浏览器覆盖，再加入公开目录并实现。
+能力目录保持保守。本模板不会公开任意脚本执行、调试器、Cookie、网络代理、下载或持久写入任务。`@browser-client/extension-sdk/page-policy` 为选区读取（`page.read`）、视口观察与交互元素快照（`page.observe`）、声明式等待（`page.wait`）和页面动作（`page.click`、`page.type`、`page.keypress`）提供统一的隐私与高影响操作策略。交互快照中的短 `ref` 句柄仅在隔离内容脚本内通过 `WeakRef<Element>` 映射解析（`pagehide` 时清空、新快照生成时覆盖旧快照），会自动省略敏感元素及包含敏感后代的交互控件（含 Shadow DOM 宿主，仅回报 `suppressedCount`），跳过受污染的 `label` / `aria-labelledby` 引用节点，在根遍历被截断时 fail-closed，不泄露非按钮输入框的 `value`，并在执行动作前实时复核可见性、敏感性与高影响确认规则。截图只覆盖当前视口、经过压缩，并且 SDK 不会持久化；识别到敏感控件（密码/支付/验证码/密钥属性、`[data-browser-client-sensitive]` 或扩展配置的自定义规则）时会抑制选区读取、省略快照条目、让 `page.wait` 文本匹配 fail-closed、拒绝交互并在页面存在敏感控件或 `iframe` 时抑制截图（顶层 Agent 无法检查跨源内容）。该保护覆盖已识别或扩展显式配置的控件，不承诺自动识别任意未标记的自定义 DOM 组件。截图尺寸是编码后图片的像素数，Chrome 适配器将长边限制为 1280 像素。`pixelRatio` 是图片宽度与 CSS 视口宽度之比，`viewport.devicePixelRatio` 仍是屏幕 DPR。图片坐标通过 `x * viewport.width / screenshot.width` 和 `y * viewport.height / screenshot.height` 换算；动作使用 CSS 视口像素。高影响页面动作（`page.click`、`page.type`、`page.keypress`、`page.navigate`）采用**调用方参数确认**（`confirm: true`，可通过 `createPagePrivacyPolicy` 钩子扩展自定义组件和多语言文案），而受控编辑器写入要求在打包的扩展界面内完成**独立的人工审批**。Web 导航限制在已批准来源内。新增能力前，必须先定义权限、身份、取消、限额、审计和浏览器覆盖，再加入公开目录并实现。
 
 ## Agent 接入边界
 
@@ -58,7 +58,7 @@ Agent / 工具框架
 能力包提供三种常见 Agent 接入的无依赖描述：
 
 - `createMcpBrowserAgentTools()` 返回 MCP 风格的 `name`、`description` 和 `inputSchema`；
-- `createMcpBrowserAgentServer(request, options?)` 提供零依赖的 MCP JSON-RPC 2.0 处理器（`initialize`、`ping`、`tools/list`、`tools/call`），便于外部宿主（stdio / Native Messaging / IDE 客户端）直接把本机 MCP 客户端接入扩展路由器，无需在扩展内引入第三方 MCP 或 LLM SDK；
+- `createMcpBrowserAgentServer(request, options?)` 提供零依赖的**单请求** MCP JSON-RPC 2.0 处理器（`initialize`、`ping`、`tools/list`、`tools/call`），便于外部宿主（stdio / Native Messaging / IDE 客户端）直接把本机 MCP 客户端接入扩展路由器，无需在扩展内引入第三方 MCP 或 LLM SDK；显式拒绝数组批处理请求（对齐新版 MCP 规范），强制校验 128 KiB / 深度 12 / 4,096 节点以及方法名、工具名和 ID 长度上限（`mcpJsonRpcLimits`），未知方法固定返回 `"Method not found"`（不回显原始输入），并验证最终响应有界性；
 - `createOpenAiBrowserAgentTools()` 返回 OpenAI 兼容的 function tool 定义；
 - `createLangChainBrowserAgentTools(request)` 返回带 JSON Schema 和 `invoke` 方法的工具对象，接入方可以自行包装为 LangChain `StructuredTool`，扩展运行时不需要安装 LangChain。
 
@@ -110,7 +110,7 @@ await browser.request("page.wait", { kind: "text", text: "Saved", timeoutMs: 2_0
 browser.close()
 ```
 
-网站示例必须先在已安装扩展的界面中批准，文档才能观察或操作。工具适配器应把 `NOT_AUTHORIZED`、`PAUSED`、`CONFIRMATION_REQUIRED`、`SENSITIVE_FIELD`、`ELEMENT_STALE`、`DISCONNECTED`、`CANCELLED`、`TIMEOUT` 和 `BUSY` 作为结构化工具错误返回，不能对动作盲目重试。用户可随时在打包扩展界面的 **Active session controls** 栏一键暂停/恢复全部外部（`web` 与 `native`）自动化或一键吊销全部授权与外部连接（`control.state`、`control.pause`、`control.revokeAll`）。正常的模型循环是 observe → 选择一个动作 → wait/再次 observe；SDK 不运行自主模型，也不会重放结果不明确的动作。
+网站示例必须先在已安装扩展的界面中批准，文档才能观察或操作。工具适配器应把 `NOT_AUTHORIZED`、`PAUSED`、`CONFIRMATION_REQUIRED`、`SENSITIVE_FIELD`、`ELEMENT_STALE`、`TAB_CHANGED`、`DISCONNECTED`、`CANCELLED`、`TIMEOUT` 和 `BUSY` 作为结构化工具错误返回，不能对动作盲目重试。用户可随时在打包扩展界面的 **Active session controls** 栏一键暂停/恢复全部外部（`web` 与 `native`）自动化或一键吊销全部授权与外部连接（`control.state`、`control.pause`、`control.revokeAll`）。暂停会立即中止排队中与在途的外部页面动作（尽力发送 `agent.cancel`）并统一返回 `PAUSED`（不自动重试）；已经执行的浏览器副作用无法撤销。正常的模型循环是 observe → 选择一个动作 → wait/再次 observe；SDK 不运行自主模型，也不会重放结果不明确的动作。
 
 ## 模板贡献规则
 

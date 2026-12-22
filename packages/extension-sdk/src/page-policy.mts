@@ -164,9 +164,11 @@ function statelessPattern(pattern: RegExp | undefined): RegExp | undefined {
 
 function collectRoots(doc: PageDocumentLike): {
   roots: Array<PageDocumentLike | PageShadowRootLike>
+  parentRoots: Map<PageShadowRootLike, PageDocumentLike | PageShadowRootLike>
   truncated: boolean
 } {
   const roots: Array<PageDocumentLike | PageShadowRootLike> = [doc]
+  const parentRoots = new Map<PageShadowRootLike, PageDocumentLike | PageShadowRootLike>()
   const seen = new Set<PageDocumentLike | PageShadowRootLike>([doc])
   let scanned = 0
   let truncated = false
@@ -183,6 +185,7 @@ function collectRoots(doc: PageDocumentLike): {
           return
         }
         seen.add(shadow)
+        parentRoots.set(shadow, root)
         roots.push(shadow)
         visit(shadow, depth + 1)
         if (truncated) return
@@ -190,7 +193,7 @@ function collectRoots(doc: PageDocumentLike): {
     }
   }
   visit(doc, 0)
-  return { roots, truncated }
+  return { roots, parentRoots, truncated }
 }
 
 export function createPagePrivacyPolicy(options: PagePrivacyPolicyOptions = {}) {
@@ -216,6 +219,23 @@ export function createPagePrivacyPolicy(options: PagePrivacyPolicyOptions = {}) 
     return false
   }
 
+  function sensitiveInRoot(root: PageDocumentLike | PageShadowRootLike, add: (element: PageElementLike) => void): boolean {
+    let hit = false
+    const mark = (element: PageElementLike) => {
+      hit = true
+      add(element)
+    }
+    for (const element of root.querySelectorAll(SENSITIVE_MARKER_SELECTOR)) mark(element)
+    for (const element of root.querySelectorAll(SENSITIVE_FIELD_SELECTOR)) {
+      if (isSensitiveElement(element)) mark(element)
+    }
+    for (const element of root.querySelectorAll("*")) {
+      if (options.isSensitiveElement?.(element)) mark(element)
+      else if (element.isContentEditable && hasSensitiveFieldMetadata(element)) mark(element)
+    }
+    return hit
+  }
+
   function sensitiveElementsIn(doc: PageDocumentLike): { elements: PageElementLike[]; truncated: boolean } {
     const found: PageElementLike[] = []
     const seen = new Set<PageElementLike>()
@@ -226,17 +246,30 @@ export function createPagePrivacyPolicy(options: PagePrivacyPolicyOptions = {}) 
       }
     }
     const { roots, truncated } = collectRoots(doc)
+    for (const root of roots) sensitiveInRoot(root, add)
+    return { elements: found, truncated }
+  }
+
+  function taintedElementsIn(doc: PageDocumentLike): {
+    roots: Array<PageDocumentLike | PageShadowRootLike>
+    tainted: Set<PageElementLike>
+    truncated: boolean
+  } {
+    const { roots, parentRoots, truncated } = collectRoots(doc)
+    const tainted = new Set<PageElementLike>()
+    const markAncestors = (element: PageElementLike) => {
+      for (const ancestor of walkAncestors(element)) tainted.add(ancestor)
+    }
     for (const root of roots) {
-      for (const element of root.querySelectorAll(SENSITIVE_MARKER_SELECTOR)) add(element)
-      for (const element of root.querySelectorAll(SENSITIVE_FIELD_SELECTOR)) {
-        if (isSensitiveElement(element)) add(element)
-      }
-      for (const element of root.querySelectorAll("*")) {
-        if (options.isSensitiveElement?.(element)) add(element)
-        else if (element.isContentEditable && hasSensitiveFieldMetadata(element)) add(element)
+      if (!sensitiveInRoot(root, markAncestors)) continue
+      // Propagate taint across shadow hosts even when fake/detached nodes omit getRootNode().
+      let cursor: PageDocumentLike | PageShadowRootLike | undefined = root
+      while (cursor && "host" in cursor) {
+        if (cursor.host) markAncestors(cursor.host)
+        cursor = parentRoots.get(cursor)
       }
     }
-    return { elements: found, truncated }
+    return { roots, tainted, truncated }
   }
 
   function hasSensitiveContent(doc: PageDocumentLike): boolean {
@@ -365,7 +398,11 @@ export function createPagePrivacyPolicy(options: PagePrivacyPolicyOptions = {}) 
     return tag.slice(0, browserSnapshotLimits.maxRoleLength)
   }
 
-  function accessibleName(element: PageElementLike, root: PageDocumentLike | PageShadowRootLike): string {
+  function accessibleName(
+    element: PageElementLike,
+    root: PageDocumentLike | PageShadowRootLike,
+    tainted: ReadonlySet<PageElementLike>,
+  ): string {
     const ariaLabel = normalizeText(element.getAttribute("aria-label"))
     if (ariaLabel) return ariaLabel
     const labelledBy = element.getAttribute("aria-labelledby")?.trim()
@@ -373,7 +410,7 @@ export function createPagePrivacyPolicy(options: PagePrivacyPolicyOptions = {}) 
       const parts: string[] = []
       for (const id of labelledBy.split(/\s+/).slice(0, 6)) {
         const refEl = root.getElementById(id)
-        if (refEl && !isSensitiveElement(refEl)) {
+        if (refEl && !tainted.has(refEl) && !isSensitiveElement(refEl)) {
           const text = normalizeText(refEl.textContent)
           if (text) parts.push(text)
         }
@@ -384,13 +421,13 @@ export function createPagePrivacyPolicy(options: PagePrivacyPolicyOptions = {}) 
     const id = element.id ?? element.getAttribute("id") ?? ""
     if (id && /^[A-Za-z0-9_-]{1,80}$/.test(id)) {
       const label = root.querySelector(`label[for="${id}"]`)
-      if (label && !isSensitiveElement(label)) {
+      if (label && !tainted.has(label) && !isSensitiveElement(label)) {
         const text = normalizeText(label.textContent)
         if (text) return text
       }
     }
     const wrappingLabel = element.closest("label")
-    if (wrappingLabel && !isSensitiveElement(wrappingLabel)) {
+    if (wrappingLabel && !tainted.has(wrappingLabel) && !isSensitiveElement(wrappingLabel)) {
       const text = normalizeText(wrappingLabel.textContent)
       if (text) return text
     }
@@ -458,11 +495,17 @@ export function createPagePrivacyPolicy(options: PagePrivacyPolicyOptions = {}) 
         refs,
       }
     }
-    const { roots, truncated: rootsTruncated } = collectRoots(doc)
+    const { roots, tainted, truncated: rootsTruncated } = taintedElementsIn(doc)
+    if (rootsTruncated) {
+      return {
+        snapshot: { snapshotId: config.snapshotId, truncated: true, suppressedCount: 1, elements: [] },
+        refs,
+      }
+    }
     const seen = new Set<PageElementLike>()
     const elements: InteractiveElementSnapshot[] = []
     let suppressedCount = 0
-    let truncated = rootsTruncated
+    let truncated = false
     const focusedElement = deepActiveElement(doc)
 
     outer: for (const root of roots) {
@@ -470,7 +513,7 @@ export function createPagePrivacyPolicy(options: PagePrivacyPolicyOptions = {}) 
         if (seen.has(element)) continue
         seen.add(element)
         if (config.isExcluded?.(element)) continue
-        if (isSensitiveElement(element)) {
+        if (tainted.has(element) || isSensitiveElement(element)) {
           suppressedCount++
           continue
         }
@@ -506,7 +549,7 @@ export function createPagePrivacyPolicy(options: PagePrivacyPolicyOptions = {}) 
         const item: InteractiveElementSnapshot = {
           ref,
           role: inferRole(element),
-          name: accessibleName(element, root),
+          name: accessibleName(element, root, tainted),
           bounds,
           ...(disabled ? { disabled: true } : {}),
           ...(checked !== undefined ? { checked } : {}),
@@ -531,14 +574,8 @@ export function createPagePrivacyPolicy(options: PagePrivacyPolicyOptions = {}) 
   ): boolean {
     const target = needle.trim()
     if (!target || options.isSensitiveDocument?.(doc)) return false
-    const { roots, truncated } = collectRoots(doc)
+    const { roots, tainted, truncated } = taintedElementsIn(doc)
     if (truncated) return false
-    const { elements: sensitiveNodes, truncated: sensitiveTruncated } = sensitiveElementsIn(doc)
-    if (sensitiveTruncated) return false
-    const tainted = new Set<PageElementLike>()
-    for (const node of sensitiveNodes) {
-      for (const ancestor of walkAncestors(node)) tainted.add(ancestor)
-    }
     for (const root of roots) {
       for (const element of root.querySelectorAll("*")) {
         if (tainted.has(element) || isSensitiveElement(element)) continue

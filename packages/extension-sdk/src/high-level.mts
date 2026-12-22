@@ -142,6 +142,7 @@ export function classifyBridgeError(error: unknown, context: BridgeErrorContext 
     case "SELECTION_CONFLICT":
     case "DOCUMENT_CHANGED":
     case "PAGE_CHANGED":
+    case "TAB_CHANGED":
     case "ELEMENT_STALE":
     case "DUPLICATE":
       return {
