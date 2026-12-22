@@ -1,13 +1,29 @@
-# Browser Client
+<p align="center">
+  <img src="docs/assets/logo.png" alt="Browser Client — 面向 Web、管理后台与 MV3 扩展的 TypeScript 单仓库起始项目" width="116" />
+</p>
 
-[English](README.md) · **简体中文**
+<h1 align="center">Browser Client</h1>
 
-[![CI](https://github.com/shell-echo/browser-client-monorepo/actions/workflows/ci.yml/badge.svg?branch=main)](https://github.com/shell-echo/browser-client-monorepo/actions/workflows/ci.yml)
-[![MIT 许可证](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
+<p align="center">
+  <strong>面向 Next.js 网站、React 管理后台和 Chrome / Edge Manifest V3 扩展的 TypeScript 单仓库起始项目。</strong><br/>
+  共享 shadcn/ui 组件 · 带授权控制的扩展通信 SDK 与浏览器 Agent 能力契约 · 可恢复的官方框架模板更新流程
+</p>
 
-面向 **Next.js 网站、React 管理后台和 Chrome / Edge Manifest V3 扩展**的 TypeScript 单仓库起始项目。多个客户端共享 shadcn/ui 组件、带授权控制的扩展通信 SDK，以及可恢复的官方框架模板更新流程。
+<p align="center">
+  <a href="https://github.com/shell-echo/browser-client-monorepo/actions/workflows/ci.yml"><img src="https://github.com/shell-echo/browser-client-monorepo/actions/workflows/ci.yml/badge.svg?branch=main" alt="CI" /></a>
+  <a href="LICENSE"><img src="https://img.shields.io/badge/License-MIT-blue.svg" alt="MIT 许可证" /></a>
+</p>
 
-[快速开始](#快速开始) · [实时演示](#实时演示) · [界面预览](#界面预览) · [浏览器 Agent 能力层](#浏览器-agent-能力层) · [应用](#应用) · [框架更新](#框架更新) · [文档](#文档)
+<p align="center">
+  <a href="README.md">English</a> · <strong>简体中文</strong> &nbsp;|&nbsp;
+  <a href="#快速开始">快速开始</a> ·
+  <a href="#实时演示">实时演示</a> ·
+  <a href="#界面预览">界面预览</a> ·
+  <a href="#浏览器-agent-能力层">浏览器 Agent 能力层</a> ·
+  <a href="#应用">应用</a> ·
+  <a href="#框架更新">框架更新</a> ·
+  <a href="#文档">文档</a>
+</p>
 
 ## 适合哪些需求
 

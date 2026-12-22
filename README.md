@@ -1,13 +1,29 @@
-# Browser Client
+<p align="center">
+  <img src="docs/assets/logo.png" alt="Browser Client — Composable TypeScript Monorepo for Web, Admin, and MV3 Extensions" width="116" />
+</p>
 
-**English** · [简体中文](README.zh-CN.md)
+<h1 align="center">Browser Client</h1>
 
-[![CI](https://github.com/shell-echo/browser-client-monorepo/actions/workflows/ci.yml/badge.svg?branch=main)](https://github.com/shell-echo/browser-client-monorepo/actions/workflows/ci.yml)
-[![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
+<p align="center">
+  <strong>A TypeScript monorepo starter for Next.js web apps, React admin dashboards, and Chrome / Edge Manifest V3 extensions.</strong><br/>
+  Shared shadcn/ui components · Permissioned extension communication SDK &amp; Browser Agent contract · Recoverable framework refreshes
+</p>
 
-A TypeScript monorepo starter for **Next.js web apps, React admin dashboards, and Chrome / Edge Manifest V3 extensions**. Build them together with shared shadcn/ui components, a permissioned extension communication SDK, and recoverable framework refreshes from official templates.
+<p align="center">
+  <a href="https://github.com/shell-echo/browser-client-monorepo/actions/workflows/ci.yml"><img src="https://github.com/shell-echo/browser-client-monorepo/actions/workflows/ci.yml/badge.svg?branch=main" alt="CI" /></a>
+  <a href="LICENSE"><img src="https://img.shields.io/badge/License-MIT-blue.svg" alt="License: MIT" /></a>
+</p>
 
-[Quick start](#quick-start) · [Live demo](#live-demo) · [Previews](#previews) · [Browser Agent capability](#browser-agent-capability) · [Applications](#applications) · [Reinit](#reinit) · [Documentation](#documentation)
+<p align="center">
+  <strong>English</strong> · <a href="README.zh-CN.md">简体中文</a> &nbsp;|&nbsp;
+  <a href="#quick-start">Quick start</a> ·
+  <a href="#live-demo">Live demo</a> ·
+  <a href="#previews">Previews</a> ·
+  <a href="#browser-agent-capability">Browser Agent capability</a> ·
+  <a href="#applications">Applications</a> ·
+  <a href="#reinit">Reinit</a> ·
+  <a href="#documentation">Documentation</a>
+</p>
 
 ## Who this is for
 
