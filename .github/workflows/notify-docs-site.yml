@@ -4,9 +4,9 @@ on:
   push:
     branches: [main]
     paths:
-      - 'docs/**'
-      - 'README.md'
-      - 'README.zh-CN.md'
+      - "docs/**"
+      - "README.md"
+      - "README.zh-CN.md"
   workflow_dispatch:
 
 permissions:
