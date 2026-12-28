@@ -446,7 +446,7 @@ export async function verifyIsolatedPnpmConsumer(
       ])
       await consumerRunner.run(frozenCmd.command, frozenCmd.args)
 
-      // 3. Plain Node.js ESM runtime smoke test across all 12 public subpaths (no TS loader, no workspace aliases).
+      // 3. Plain Node.js ESM runtime smoke test across all 13 public subpaths (no TS loader, no workspace aliases).
       await writeFile(
         join(consumerDir, "smoke.mjs"),
         `import assert from "node:assert/strict"
@@ -458,20 +458,25 @@ import { createClient } from "@browser-client/extension-sdk"
 import { VERSION } from "@browser-client/extension-sdk/protocol"
 import { createBroker } from "@browser-client/extension-sdk/broker"
 import { createPageAgent } from "@browser-client/extension-sdk/agent"
+import { createDomPageHandlers, mountDomPageAgent } from "@browser-client/extension-sdk/dom-agent"
 import { createEditorRuntime } from "@browser-client/extension-sdk/editor"
 import { createBrowserAgentClient, classifyBridgeError } from "@browser-client/extension-sdk/high-level"
 import { createPagePrivacyPolicy } from "@browser-client/extension-sdk/page-policy"
 import { createMemoryBridgeHarness } from "@browser-client/extension-sdk/testing"
 
 assert.equal(browserAgentDescriptor.apiVersion, ${browserAgentDescriptor.apiVersion})
-assert.equal(browserAgentCapabilities.length, 16)
+assert.deepEqual([...browserAgentDescriptor.capabilities], [...browserAgentCapabilities])
 assert.equal(editorLimits.inputChars, 4096)
-assert.equal(createMcpBrowserAgentTools().length, 18)
-assert.equal(createOpenAiBrowserAgentTools().length, 18)
+const mcpTools = createMcpBrowserAgentTools()
+const openAiTools = createOpenAiBrowserAgentTools()
+assert.equal(mcpTools.length, openAiTools.length)
+assert(mcpTools.some((tool) => tool.name === "browser_page_observe"))
 assert.equal(typeof createClient, "function")
 assert.equal(VERSION, ${PROTOCOL_VERSION})
 assert.equal(typeof createBroker, "function")
 assert.equal(typeof createPageAgent, "function")
+assert.equal(typeof createDomPageHandlers, "function")
+assert.equal(typeof mountDomPageAgent, "function")
 assert.equal(typeof createEditorRuntime, "function")
 const policy = createPagePrivacyPolicy()
 assert.equal(policy.requiresConfirmation(null), false)
@@ -569,6 +574,7 @@ import * as sdkRoot from "@browser-client/extension-sdk"
 import * as sdkProtocol from "@browser-client/extension-sdk/protocol"
 import * as sdkBroker from "@browser-client/extension-sdk/broker"
 import * as sdkAgent from "@browser-client/extension-sdk/agent"
+import * as sdkDomAgent from "@browser-client/extension-sdk/dom-agent"
 import * as sdkEditor from "@browser-client/extension-sdk/editor"
 import * as sdkPolicy from "@browser-client/extension-sdk/page-policy"
 import * as sdkHighLevel from "@browser-client/extension-sdk/high-level"
@@ -583,6 +589,8 @@ export const verified = [
   sdkProtocol.VERSION,
   typeof sdkBroker.createBroker,
   typeof sdkAgent.createPageAgent,
+  typeof sdkDomAgent.createDomPageHandlers,
+  typeof sdkDomAgent.mountDomPageAgent,
   typeof sdkEditor.createEditorRuntime,
   typeof sdkPolicy.createPagePrivacyPolicy,
   typeof sdkHighLevel.createBrowserAgentClient,

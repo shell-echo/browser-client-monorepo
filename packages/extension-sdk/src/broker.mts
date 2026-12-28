@@ -145,10 +145,12 @@ export interface BrokerOptions {
   policy: Policy
   loadGrants(): Promise<unknown>
   saveGrants(value: unknown): Promise<void>
-  /** Optional fallback invoked to erase persisted grants if `saveGrants` fails while revoking all grants. */
+  /** Optional fallback invoked to erase persisted grants if `saveGrants` fails while revoking grants. */
   clearGrants?(): Promise<void>
-  workspace(): Promise<string>
-  setWorkspace(name: string): Promise<void>
+  /** Optional starter workspace reader. Omit in downstream products that do not use `workspace.*` semantics. */
+  workspace?(): Promise<string>
+  /** Optional starter workspace writer for extension UI. Omit when `workspace.*` is unused. */
+  setWorkspace?(name: string): Promise<void>
   activeTab(): Promise<number>
   preparePage(tabId: number): Promise<string>
   authorizeOrigin(origin: string): Promise<boolean>
@@ -512,6 +514,7 @@ export function createBroker(options: BrokerOptions) {
         : []
     for (const cap of capabilities) {
       if (nativeAllowed && !nativeAllowed.has(cap)) continue
+      if (cap === "workspace.read" && !options.workspace) continue
       if (cap === "tabs.read" && !options.listTabs) continue
       if (cap === "tabs.control" && !options.focusTab && !options.openTab) continue
       if (cap === "page.navigate" && !options.navigatePage) continue
@@ -585,6 +588,7 @@ export function createBroker(options: BrokerOptions) {
     }
     if (name === "access") return accessSnapshot(session)
     requireCapability(session, "workspace.read")
+    if (!options.workspace) fail("UNSUPPORTED", "Workspace state is not configured in this extension build")
     const nameValue = await options.workspace()
     requireCapability(session, "workspace.read")
     return { name: nameValue }
@@ -600,11 +604,11 @@ export function createBroker(options: BrokerOptions) {
       void (async () => {
         for (const item of dirty) {
           if (!session.topics.has(item) || !sessions.has(session)) continue
-          if (item === "workspace" && !granted(session, "workspace.read")) continue
+          if (item === "workspace" && (!options.workspace || !granted(session, "workspace.read"))) continue
           const currentRevision = revision
           try {
             const value = await snapshot(session, item)
-            if (session.topics.has(item) && (item !== "workspace" || granted(session, "workspace.read")))
+            if (session.topics.has(item) && (item !== "workspace" || (options.workspace && granted(session, "workspace.read"))))
               send(session, { v: VERSION, kind: "event", topic: item, epoch, revision: currentRevision, value })
           } catch {
             // Do not silently drop "access" subscriptions; disconnect so the client reconnects and resynchronizes.
@@ -620,8 +624,8 @@ export function createBroker(options: BrokerOptions) {
   function changed(name: Topic) {
     revision++
     for (const session of sessions) {
-      if (session.topics.has(name)) queue(session, name)
-      if (name === "access" && session.topics.has("workspace") && granted(session, "workspace.read"))
+      if (session.topics.has(name) && (name !== "workspace" || options.workspace)) queue(session, name)
+      if (name === "access" && options.workspace && session.topics.has("workspace") && granted(session, "workspace.read"))
         queue(session, "workspace")
     }
   }
@@ -1657,6 +1661,7 @@ export function createBroker(options: BrokerOptions) {
       case "bridge.capabilities":
         return { capabilities: supportedCapabilities(session) }
       case "workspace.get": {
+        if (!options.workspace) fail("UNSUPPORTED", "Workspace state is not configured in this extension build")
         requireCapability(session, "workspace.read")
         const name = await options.workspace()
         requireCapability(session, "workspace.read")
@@ -1664,10 +1669,11 @@ export function createBroker(options: BrokerOptions) {
       }
       case "workspace.set":
         requireUI(session)
+        if (!options.setWorkspace) fail("UNSUPPORTED", "Workspace updates are not configured in this extension build")
         return serial(async () => {
           if (signal.aborted) fail("CANCELLED", "Request cancelled")
           const name = String(params.name).trim()
-          await options.setWorkspace(name)
+          await options.setWorkspace!(name)
           changed("workspace")
           return { name }
         })
@@ -1876,9 +1882,9 @@ export function createBroker(options: BrokerOptions) {
             if (myPauseSeq !== pauseSeq) fail("PAUSED", "A newer pause superseded resume")
             paused = false
             pauseChangedDuringLoad = true
+            grantRevision++
+            changed("access")
           }
-          grantRevision++
-          changed("access")
           return { paused }
         })
       }
@@ -1925,6 +1931,8 @@ export function createBroker(options: BrokerOptions) {
       case "access.request": {
         if (session.identity.kind !== "web") fail("FORBIDDEN", "Only a Web document requests access")
         const requested = params.capabilities as Capability[]
+        if (requested.includes("workspace.read") && !options.workspace)
+          fail("UNSUPPORTED", "Workspace state is not configured in this extension build")
         if (!requested.some(editorMethod) && requested.every((c) => granted(session, c)))
           return { id: "existing", status: "granted" }
         cleanupApprovals()
@@ -2060,7 +2068,9 @@ export function createBroker(options: BrokerOptions) {
     if (session.identity.kind === "ui") {
       uiGlobalTokens = Math.min(120, uiGlobalTokens + Math.max(0, now - uiGlobalAt) / 10)
       uiGlobalAt = now
-      session.tokens = Math.min(30, session.tokens + Math.max(0, now - session.tokenAt) / 200)
+      // Packaged extension UI fans out up to 5 read RPCs per revision refresh; allow 90 burst / 20s refill
+      // while remaining bounded by uiGlobalTokens (120 burst / 100s refill).
+      session.tokens = Math.min(90, session.tokens + Math.max(0, now - session.tokenAt) / 50)
       session.tokenAt = now
       if (uiGlobalTokens < 1 || session.tokens < 1) return false
       uiGlobalTokens--
@@ -2134,7 +2144,7 @@ export function createBroker(options: BrokerOptions) {
       topics: new Set(),
       pending: new Map(),
       seen: new Map(),
-      tokens: 30,
+      tokens: identity.kind === "ui" ? 90 : 30,
       tokenAt: Date.now(),
       dirty: new Set(),
       flushing: false,
@@ -2226,7 +2236,8 @@ export function createBroker(options: BrokerOptions) {
           return
         }
         session.topics.add(message.topic)
-        if (message.topic !== "workspace" || granted(session, "workspace.read")) queue(session, message.topic)
+        if (message.topic !== "workspace" || (options.workspace && granted(session, "workspace.read")))
+          queue(session, message.topic)
         return
       }
       if (message.kind !== "request") return

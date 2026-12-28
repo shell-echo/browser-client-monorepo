@@ -16,7 +16,7 @@ The capability package is intentionally small. It does not import React, Chrome 
 
 `@browser-client/browser-agent` currently advertises:
 
-- `workspace.read`: read the extension's bounded workspace value;
+- `workspace.read`: optional starter capability to read the extension's bounded workspace value (omitted automatically from `bridge.capabilities` when a downstream broker does not configure `workspace` / `setWorkspace`);
 - `page.read`: read title, URL and the current selection from the approved top-level document;
 - `page.observe`: read viewport geometry, scroll position, an optional bounded interactive element snapshot (`includeSnapshot`, `maxElements` up to 120) with short `ref` handles (`e1`, `e2`, …) and `snapshotId`, and a bounded compressed screenshot when no sensitive fields are detected;
 - `page.click`: click either a viewport coordinate (`{ x, y }`) or a snapshot element target (`{ target: { snapshotId, ref } }`) after document, origin, liveness (`ELEMENT_STALE`), and sensitivity checks;
@@ -74,48 +74,68 @@ The tool adapter and Chrome protocol share the input rules for snapshot bounds, 
 
 ## Minimal connection
 
-The Chrome implementation remains the concrete adapter for this repository:
+The Chrome implementation remains the concrete adapter for this repository. Using the optional high-level client lets you discover runtime-supported capabilities (`bridge.capabilities`), filter tool adapters dynamically, and await authoritative approval (`access.ensure`):
 
 ```ts
-import { chromeTransport, createClient } from "@browser-client/extension-sdk"
+import { createMcpBrowserAgentTools, type BrowserAgentCapability } from "@browser-client/browser-agent"
+import { chromeTransport } from "@browser-client/extension-sdk"
+import { createBrowserAgentClient } from "@browser-client/extension-sdk/high-level"
 
-const browser = createClient({
+const browser = createBrowserAgentClient({
   connect: chromeTransport(extensionId),
   reconnect: true,
 })
 
-const requested = ["page.observe", "page.click", "page.scroll", "page.type", "page.keypress", "page.wait"] as const
-const ready = new Promise<void>((resolve) => {
-  const stop = browser.subscribe("access", (snapshot) => {
-    const granted =
-      snapshot && typeof snapshot === "object" && !Array.isArray(snapshot) && Array.isArray(snapshot.capabilities)
-        ? snapshot.capabilities
-        : []
-    if (requested.every((cap) => granted.includes(cap))) {
-      stop()
-      resolve()
-    }
-  })
-})
+const { capabilities } = await browser.bridge.capabilities()
+const tools = createMcpBrowserAgentTools({ capabilities })
 
-const approval = await browser.request("access.request", { capabilities: [...requested] })
-if (approval.status === "pending") await ready
+const desired: BrowserAgentCapability[] = [
+  "page.observe",
+  "page.click",
+  "page.scroll",
+  "page.type",
+  "page.keypress",
+  "page.wait",
+]
+const requested = desired.filter((cap) => capabilities.includes(cap))
+await browser.access.ensure(requested)
 
-const observation = await browser.request("page.observe", { includeScreenshot: true, includeSnapshot: true })
+const observation = await browser.page.observe({ includeScreenshot: true, includeSnapshot: true })
 // Prefer ref-based targeting from the latest interactive snapshot when available,
 // falling back to viewport coordinates when needed. Re-observe on ELEMENT_STALE.
 const first = observation.snapshot?.elements[0]
 if (observation.snapshot && first) {
-  await browser.request("page.click", {
-    target: { snapshotId: observation.snapshot.snapshotId, ref: first.ref },
-    confirm: Boolean(first.requiresConfirmation),
-  })
+  // High-impact controls (first.requiresConfirmation) must receive explicit confirmation before passing confirm: true.
+  const confirmed = first.requiresConfirmation ? await askUserToConfirm(first.name) : false
+  if (!first.requiresConfirmation || confirmed) {
+    await browser.page.click({
+      target: { snapshotId: observation.snapshot.snapshotId, ref: first.ref },
+      confirm: confirmed,
+    })
+  }
 } else {
-  await browser.request("page.click", { x: 640, y: 420, confirm: false })
+  await browser.page.click({ x: 640, y: 420, confirm: false })
 }
-await browser.request("page.wait", { kind: "text", text: "Saved", timeoutMs: 2_000 })
+await browser.page.wait({ kind: "text", text: "Saved", timeoutMs: 2_000 })
 browser.close()
 ```
+
+### Thin downstream extension content script
+
+Downstream MV3 extensions do not need to copy DOM hit-testing, WeakRef snapshot handles, or MutationObserver waits. Mount the reusable isolated-world DOM agent directly from `@browser-client/extension-sdk/dom-agent`:
+
+```ts
+import { mountDomPageAgent } from "@browser-client/extension-sdk/dom-agent"
+import { PORT_NAME } from "@browser-client/extension-sdk/protocol"
+
+mountDomPageAgent({
+  connect: () => chrome.runtime.connect({ name: PORT_NAME }),
+  autoConnectOrigins: ["https://app.example.com"],
+  isProtectedTarget: (el) => el instanceof Element && isMyEditorElement(el),
+})
+```
+
+Similarly, downstream brokers that do not use the starter `workspace.*` demo can omit `workspace` and `setWorkspace` in `createBroker(...)`; `bridge.capabilities` automatically excludes `workspace.read`, `workspace.get` returns `UNSUPPORTED`, and `workspace.set` remains UI-only (`FORBIDDEN` for non-UI callers, `UNSUPPORTED` for UI callers when `setWorkspace` is omitted).
 
 The Web example must be approved in the packaged extension UI before a document can observe or act. A tool adapter should surface `NOT_AUTHORIZED`, `PAUSED`, `CONFIRMATION_REQUIRED`, `SENSITIVE_FIELD`, `ELEMENT_STALE`, `TAB_CHANGED`, `DISCONNECTED`, `CANCELLED`, `TIMEOUT`, and `BUSY` as structured tool errors rather than retrying actions. Users can pause or resume all external (`web` and `native`) automation or revoke all active grants and external connections at any time from the packaged extension's **Active session controls** bar (`control.state`, `control.pause`, `control.revokeAll`). Pausing aborts queued and in-flight external page actions (sending `agent.cancel` best-effort) and returns `PAUSED` without auto-retry; browser side effects that already executed cannot be undone. The normal model loop is observe → choose one action → wait/observe again; the SDK does not run an autonomous model or replay an ambiguous action.
 
@@ -148,6 +168,7 @@ MCP, OpenAI and LangChain tool definitions share the five editor methods. Editor
 
 Both `@browser-client/browser-agent` and `@browser-client/extension-sdk` emit standalone ESM (`.mjs`) and TypeScript declaration (`.d.mts`) artifacts under `dist/` during `pnpm build`, and map `publishConfig.exports` to `dist/` when packed for external consumers.
 
-- `@browser-client/extension-sdk/high-level`: optional domain-neutral wrapper (`createBrowserAgentClient`, `classifyBridgeError`) over the low-level `request()` transport, providing `access.ensure()`, `page.*`, `workspace.*`, and stateful `editor.discover()` handles with `needsReconcile()` / `reconcile()`.
+- `@browser-client/extension-sdk/dom-agent`: reusable isolated-world DOM handlers (`createDomPageHandlers`) and BFCache-aware singleton mounter (`mountDomPageAgent`) so extension templates and downstream products keep content scripts thin.
+- `@browser-client/extension-sdk/high-level`: optional domain-neutral wrapper (`createBrowserAgentClient`, `classifyBridgeError`) over the low-level `request()` transport, providing `bridge.capabilities()`, authoritative `access.ensure()` / `access.status()`, `page.*`, `tabs.*`, `sites.*`, `control.*`, optional `workspace.*`, and stateful `editor.discover()` handles with `needsReconcile()` / `reconcile()`.
 - Redacted diagnostics: `createClient({ onDiagnostic })` and `client.diagnostics()` report connection state transitions, worker epoch changes, request latency, cancellation/timeout/rate-limit counters, and editor conflict/unknown-outcome counts without recording page content, screenshots, URLs, or payloads.
-- `@browser-client/extension-sdk/testing`: reusable fixtures (`createMemoryPortPair`, `createMemoryBridgeHarness`, `verifyEditorAdapterCompliance`) to validate custom adapters and authorization flows without copying repository scripts.
+- `@browser-client/extension-sdk/testing`: reusable fixtures (`createMemoryPortPair`, `createMemoryBridgeHarness`, `verifyEditorAdapterCompliance`, `verifyEditorAdapterComplianceAsync`) to validate custom adapters (including sync and async `mainWorld` self-containment checks) and authorization flows without copying repository scripts.

@@ -16,7 +16,7 @@
 
 `@browser-client/browser-agent` 当前公开：
 
-- `workspace.read`：读取扩展中有长度限制的工作区名称；
+- `workspace.read`：可选的起始示例能力，读取扩展中有长度限制的工作区名称（下游路由器省略 `workspace` / `setWorkspace` 回调时，会自动从 `bridge.capabilities` 中排除）；
 - `page.read`：读取已批准顶层文档的标题、URL 和当前选中文本；
 - `page.observe`：读取视口尺寸、滚动位置、可选的有界交互元素快照（`includeSnapshot`、`maxElements` 上限 120，附带短 `ref` 句柄 `e1`/`e2` 与 `snapshotId`），并在未检测到敏感字段时返回有界压缩截图；
 - `page.click`：在完成文档、来源、元素有效性（`ELEMENT_STALE`）与敏感字段校验后，按视口坐标（`{ x, y }`）或快照元素目标（`{ target: { snapshotId, ref } }`）执行点击；
@@ -74,47 +74,67 @@ Agent / 工具框架
 
 ## 最小连接示例
 
-本仓库仍由 Chrome 实现提供具体适配器：
+本仓库仍由 Chrome 实现提供具体适配器。推荐使用可选高层客户端发现运行时真实支持的能力（`bridge.capabilities`）、按能力裁剪工具目录，并等待权威审批结果（`access.ensure`）：
 
 ```ts
-import { chromeTransport, createClient } from "@browser-client/extension-sdk"
+import { createMcpBrowserAgentTools, type BrowserAgentCapability } from "@browser-client/browser-agent"
+import { chromeTransport } from "@browser-client/extension-sdk"
+import { createBrowserAgentClient } from "@browser-client/extension-sdk/high-level"
 
-const browser = createClient({
+const browser = createBrowserAgentClient({
   connect: chromeTransport(extensionId),
   reconnect: true,
 })
 
-const requested = ["page.observe", "page.click", "page.scroll", "page.type", "page.keypress", "page.wait"] as const
-const ready = new Promise<void>((resolve) => {
-  const stop = browser.subscribe("access", (snapshot) => {
-    const granted =
-      snapshot && typeof snapshot === "object" && !Array.isArray(snapshot) && Array.isArray(snapshot.capabilities)
-        ? snapshot.capabilities
-        : []
-    if (requested.every((cap) => granted.includes(cap))) {
-      stop()
-      resolve()
-    }
-  })
-})
+const { capabilities } = await browser.bridge.capabilities()
+const tools = createMcpBrowserAgentTools({ capabilities })
 
-const approval = await browser.request("access.request", { capabilities: [...requested] })
-if (approval.status === "pending") await ready
+const desired: BrowserAgentCapability[] = [
+  "page.observe",
+  "page.click",
+  "page.scroll",
+  "page.type",
+  "page.keypress",
+  "page.wait",
+]
+const requested = desired.filter((cap) => capabilities.includes(cap))
+await browser.access.ensure(requested)
 
-const observation = await browser.request("page.observe", { includeScreenshot: true, includeSnapshot: true })
+const observation = await browser.page.observe({ includeScreenshot: true, includeSnapshot: true })
 // 优先使用最新交互快照中的 ref 目标，必要时再回退视口坐标；收到 ELEMENT_STALE 时重新 observe。
 const first = observation.snapshot?.elements[0]
 if (observation.snapshot && first) {
-  await browser.request("page.click", {
-    target: { snapshotId: observation.snapshot.snapshotId, ref: first.ref },
-    confirm: Boolean(first.requiresConfirmation),
-  })
+  // 高影响控件（first.requiresConfirmation）须先取得明确确认，再传入 confirm: true。
+  const confirmed = first.requiresConfirmation ? await askUserToConfirm(first.name) : false
+  if (!first.requiresConfirmation || confirmed) {
+    await browser.page.click({
+      target: { snapshotId: observation.snapshot.snapshotId, ref: first.ref },
+      confirm: confirmed,
+    })
+  }
 } else {
-  await browser.request("page.click", { x: 640, y: 420, confirm: false })
+  await browser.page.click({ x: 640, y: 420, confirm: false })
 }
-await browser.request("page.wait", { kind: "text", text: "Saved", timeoutMs: 2_000 })
+await browser.page.wait({ kind: "text", text: "Saved", timeoutMs: 2_000 })
 browser.close()
 ```
+
+### 下游极简内容脚本接入
+
+下游 MV3 扩展无需复制 DOM 坐标命中、WeakRef 快照句柄或 MutationObserver 等待逻辑，可直接通过 `@browser-client/extension-sdk/dom-agent` 挂载隔离世界页面 Agent：
+
+```ts
+import { mountDomPageAgent } from "@browser-client/extension-sdk/dom-agent"
+import { PORT_NAME } from "@browser-client/extension-sdk/protocol"
+
+mountDomPageAgent({
+  connect: () => chrome.runtime.connect({ name: PORT_NAME }),
+  autoConnectOrigins: ["https://app.example.com"],
+  isProtectedTarget: (el) => el instanceof Element && isMyEditorElement(el),
+})
+```
+
+同样地，不使用起始 `workspace.*` 示例的下游扩展可在 `createBroker(...)` 中省略 `workspace` 与 `setWorkspace` 回调；`bridge.capabilities` 会自动剔除 `workspace.read`，`workspace.get` 返回 `UNSUPPORTED`，`workspace.set` 仍保持仅限扩展 UI 调用（非 UI 调用方返回 `FORBIDDEN`，UI 调用方在未配置 `setWorkspace` 时返回 `UNSUPPORTED`）。
 
 网站示例必须先在已安装扩展的界面中批准，文档才能观察或操作。工具适配器应把 `NOT_AUTHORIZED`、`PAUSED`、`CONFIRMATION_REQUIRED`、`SENSITIVE_FIELD`、`ELEMENT_STALE`、`TAB_CHANGED`、`DISCONNECTED`、`CANCELLED`、`TIMEOUT` 和 `BUSY` 作为结构化工具错误返回，不能对动作盲目重试。用户可随时在打包扩展界面的 **Active session controls** 栏一键暂停/恢复全部外部（`web` 与 `native`）自动化或一键吊销全部授权与外部连接（`control.state`、`control.pause`、`control.revokeAll`）。暂停会立即中止排队中与在途的外部页面动作（尽力发送 `agent.cancel`）并统一返回 `PAUSED`（不自动重试）；已经执行的浏览器副作用无法撤销。正常的模型循环是 observe → 选择一个动作 → wait/再次 observe；SDK 不运行自主模型，也不会重放结果不明确的动作。
 
@@ -147,6 +167,7 @@ MCP、OpenAI 和 LangChain 共用五个编辑器工具的定义。编辑器状�
 
 `@browser-client/browser-agent` 与 `@browser-client/extension-sdk` 在 `pnpm build` 时会在各自 `dist/` 目录产出独立的 ESM（`.mjs`）与 TypeScript 类型声明（`.d.mts`），并在外部打包时通过 `publishConfig.exports` 指向构建产物。
 
-- `@browser-client/extension-sdk/high-level`：构建在底层 `request()` 传输层之上的可选通用高层封装（`createBrowserAgentClient`、`classifyBridgeError`），提供 `access.ensure()`、`page.*`、`workspace.*` 及带 `needsReconcile()` / `reconcile()` 的 `editor.discover()` 句柄。
+- `@browser-client/extension-sdk/dom-agent`：可复用的隔离世界 DOM 处理器（`createDomPageHandlers`）与支持 BFCache 的单例挂载器（`mountDomPageAgent`），让扩展模板和下游项目保持极简内容脚本。
+- `@browser-client/extension-sdk/high-level`：构建在底层 `request()` 传输层之上的可选通用高层封装（`createBrowserAgentClient`、`classifyBridgeError`），提供 `bridge.capabilities()`、权威 `access.ensure()` / `access.status()`、`page.*`、`tabs.*`、`sites.*`、`control.*`、可选 `workspace.*` 及带 `needsReconcile()` / `reconcile()` 的 `editor.discover()` 句柄。
 - 脱敏诊断与可观测性：`createClient({ onDiagnostic })` 与 `client.diagnostics()` 报告连接状态变更、Worker epoch 变更、请求耗时、超时/取消/限流与编辑器冲突/未知结果计数，默认不记录页面正文、截图、URL 或原始载荷。
-- `@browser-client/extension-sdk/testing`：通用内存测试夹具（`createMemoryPortPair`、`createMemoryBridgeHarness`、`verifyEditorAdapterCompliance`），下游项目无需复制仓库工程脚本即可验证自定义适配器与授权流程。
+- `@browser-client/extension-sdk/testing`：通用内存测试夹具（`createMemoryPortPair`、`createMemoryBridgeHarness`、`verifyEditorAdapterCompliance`、`verifyEditorAdapterComplianceAsync`），下游项目无需复制仓库工程脚本即可验证自定义适配器（含同步/异步 `mainWorld` 自包含检查）与授权流程。

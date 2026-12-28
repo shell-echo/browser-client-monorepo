@@ -17,20 +17,25 @@
 ## 接入自己的 Agent
 
 ```ts
-import { createClient, chromeTransport, type PageObservation } from "@browser-client/extension-sdk"
-import { invokeBrowserAgentTool, type BrowserAgentRequest } from "@browser-client/browser-agent/tools"
+import { chromeTransport, type PageObservation } from "@browser-client/extension-sdk"
+import { createBrowserAgentClient } from "@browser-client/extension-sdk/high-level"
+import {
+  createMcpBrowserAgentTools,
+  invokeBrowserAgentTool,
+  type BrowserAgentRequest,
+} from "@browser-client/browser-agent/tools"
 
-const client = createClient({ connect: chromeTransport(extensionId) })
-await client.connect()
-await client.request("access.request", {
-  capabilities: ["page.observe", "page.click", "page.type", "page.scroll"],
-})
-// 用户在扩展 Connections 界面批准这个精确文档。
-const request: BrowserAgentRequest = (method, params, options) => client.request(method, params, options)
+const client = createBrowserAgentClient({ connect: chromeTransport(extensionId) })
+const { capabilities } = await client.bridge.capabilities()
+const tools = createMcpBrowserAgentTools({ capabilities })
+// 等待用户在扩展 Connections 界面批准这个精确文档（拒绝或过期会立即报错）。
+await client.access.ensure(["page.observe", "page.click", "page.type", "page.scroll"])
+const request: BrowserAgentRequest = (method, params, options) => client.raw.request(method, params, options)
 const frame = (await invokeBrowserAgentTool(request, "browser_page_observe", {
   includeScreenshot: true,
+  includeSnapshot: true,
 })) as PageObservation
-// 将 frame.screenshot 交给模型，再执行它选择的有界动作。
+// 将 frame.screenshot / frame.snapshot 交给模型，再执行它选择的有界动作。
 // 再次观察确认可见结果，结束后关闭 client。
 ```
 

@@ -13,9 +13,9 @@
 
 弹出页的 **Open side panel** 在所选标签页旁打开同样的控制界面。**Read selected page** 需要用户主动触发，并依赖 Chrome `activeTab`；受限制的浏览器页面无法读取。控制层通过 `page.observe` 暴露视口元数据、可选的有界交互元素快照（`includeSnapshot`，附带短 `ref` 句柄）和压缩的可见标签页截图，并提供有界点击/输入（支持坐标/聚焦或快照 `ref` 目标）、滚动、按键、声明式等待（`page.wait`）和确认后导航。不提供原始页面 HTML、cookie、任意脚本、调试器命令、网络代理或下载。敏感控件会从交互快照中省略、在 `page.wait` 文本匹配中 fail-closed，并在存在敏感字段或 iframe 时抑制截图；SDK 不会持久化截图。动作坐标使用 CSS 视口像素。截图长边最多 1280 像素，并保留 100,000 字符的图片上限。返回的宽高是编码后图片尺寸，`pixelRatio` 是图片宽度与 CSS 视口宽度之比；图片坐标通过 `x * viewport.width / screenshot.width` 和 `y * viewport.height / screenshot.height` 换算。
 
-## 工作区设置
+## 工作区设置（可选起始示例状态）
 
-已安装扩展将 `workspaceName` 保存在 `chrome.storage.local`。弹出页、设置页和服务于侧边栏及网站 SDK 的后台共用[同一个读取函数](../../templates/extension/src/lib/settings.ts)（每个扩展实例均包含独立副本，默认三端组合中位于 `apps/extension/src/lib/settings.ts`）。读取最多返回前 80 个 UTF-16 代码单元，与 JavaScript 字符串长度规则一致。缺失、非字符串或仅含空白的值使用既有默认名称 `Browser Client`；其他已有空白保持原样。
+起始扩展模板将 `workspaceName` 保存在 `chrome.storage.local` 中并向 `createBroker` 传入 `workspace` / `setWorkspace` 回调；不需要起始工作区语义的下游产品可直接省略这两个回调，`bridge.capabilities` 会自动排除 `workspace.read`。弹出页、设置页和服务于侧边栏及网站 SDK 的后台共用[同一个读取函数](../../templates/extension/src/lib/settings.ts)（每个扩展实例均包含独立副本，默认三端组合中位于 `apps/extension/src/lib/settings.ts`）。读取最多返回前 80 个 UTF-16 代码单元，与 JavaScript 字符串长度规则一致。缺失、非字符串或仅含空白的值使用既有默认名称 `Browser Client`；其他已有空白保持原样。
 
 读取不会改写存储值或更换存储键。已有的超长名称仍完整保留在存储中，各端看到相同的截取结果。显式保存沿用原有校验：去掉首尾空白，长度须为 1–80 个 UTF-16 代码单元。普通网页预览使用独立的 `browser-client-workspace-name` localStorage 键，读取规则相同。回归测试覆盖已有数据及读取时的数据保留；浏览器验收核对弹出页、设置页、侧边栏、网站订阅与 SDK 返回值，并检查原始存储值未变。
 
@@ -30,34 +30,34 @@ manifest 从策略生成 `externally_connectable.matches` 和初始 `content_scr
 ## SDK 使用
 
 ```ts
-import { chromeTransport, createClient } from "@browser-client/extension-sdk"
+import type { BrowserAgentCapability } from "@browser-client/browser-agent"
+import { chromeTransport } from "@browser-client/extension-sdk"
+import { createBrowserAgentClient } from "@browser-client/extension-sdk/high-level"
 
 // 网站传入已安装扩展的 ID；扩展界面省略此参数
-const sdk = createClient({ connect: chromeTransport(extensionId), reconnect: true })
-const requested = ["workspace.read", "page.observe", "page.click", "page.scroll", "page.type", "page.keypress"] as const
-const stopWorkspace = sdk.subscribe("workspace", (snapshot) => render(snapshot))
-const ready = new Promise<void>((resolve) => {
-  const stopAccess = sdk.subscribe("access", (snapshot) => {
-    const granted =
-      snapshot && typeof snapshot === "object" && !Array.isArray(snapshot) && Array.isArray(snapshot.capabilities)
-        ? snapshot.capabilities
-        : []
-    if (requested.every((cap) => granted.includes(cap))) {
-      stopAccess()
-      resolve()
-    }
-  })
-})
-const approval = await sdk.request("access.request", { capabilities: [...requested] })
-// 等待用户在扩展中批准后再观察或执行动作
-if (approval.status === "pending") await ready
-const observation = await sdk.request("page.observe", { includeScreenshot: true })
-await sdk.request("page.scroll", { deltaX: 0, deltaY: 480 })
-// 在选择下一次坐标前再次观察
+const sdk = createBrowserAgentClient({ connect: chromeTransport(extensionId), reconnect: true })
+const { capabilities } = await sdk.bridge.capabilities()
+const desired: BrowserAgentCapability[] = [
+  "workspace.read",
+  "page.observe",
+  "page.click",
+  "page.scroll",
+  "page.type",
+  "page.keypress",
+]
+const requested = desired.filter((cap) => capabilities.includes(cap))
+const stopWorkspace = requested.includes("workspace.read") ? sdk.workspace.subscribe((snapshot) => render(snapshot)) : () => {}
+// 等待扩展中权威审批结果（拒绝或过期时会立即报错）
+await sdk.access.ensure(requested)
+const observation = await sdk.page.observe({ includeScreenshot: true, includeSnapshot: true })
+await sdk.page.scroll({ deltaX: 0, deltaY: 480 })
+// 在选择下一次坐标或快照 ref 前再次观察
 // 组件卸载时释放
 stopWorkspace()
 sdk.close()
 ```
+
+扩展实例的隔离内容脚本（`src/content.ts`）只是 `@browser-client/extension-sdk/dom-agent`（`mountDomPageAgent`）的薄装配层，只负责接入站点白名单与可选受控编辑器钩子。
 
 每个挂载的应用上下文使用一个客户端，卸载时释放。`diagnostics()` 只报告有界的请求与等待数量，不暴露文档 ID 或载荷。SDK 可以在 SSR 时导入，连接前不调用 Chrome；Next.js 将其加入 `transpilePackages`。`apps/web/src/app/extension` 提供客户端组件示例。
 
@@ -71,15 +71,15 @@ sdk.close()
 
 Service Worker 同步注册监听器，可正常终止并从会话存储恢复文档授权。有活跃订阅的客户端最多进行五次指数退避并带抖动的重连，不轮询或保活，之后仍可由手动请求重新连接。内容脚本断开后，在显式、已授权的读取时重新引导。浏览器可信的 `pagehide` 暂停 Port，进入往返缓存的文档保留引导钩子，并在可信且 `persisted` 的 `pageshow` 时恢复；网站伪造的生命周期事件不能触发这些操作。关闭弹出页属于正常释放。
 
-| 限制               | 数值                                                      |
-| ------------------ | --------------------------------------------------------- |
-| JSON 消息          | 128KiB，深度 12，最多 4,096 个节点；截图最多 100,000 字符 |
-| 客户端等待         | 32 个请求，包含等待协商的调用；16 个连接观察者            |
-| 路由并发           | 每连接 8 个进行中请求；总共 64 个连接、每身份 4 个        |
-| 批准与授权         | 20 个待批准请求、64 条已存授权                            |
-| 连接及文档身份预算 | 突发 30 条，每秒补充 5 条；同文档多个 Port 共享文档预算   |
-| 全局预算           | 突发 120 条，每秒补充 100 条                              |
-| 事件合并           | 100ms；每连接最多一个进行中的快照，待更新主题集合有界     |
+| 限制               | 数值                                                                                                                           |
+| ------------------ | ------------------------------------------------------------------------------------------------------------------------------ |
+| JSON 消息          | 128KiB，深度 12，最多 4,096 个节点；截图最多 100,000 字符                                                                      |
+| 客户端等待         | 32 个请求，包含等待协商的调用；16 个连接观察者                                                                                 |
+| 路由并发           | 每连接 8 个进行中请求；总共 64 个连接、每身份 4 个                                                                             |
+| 批准与授权         | 20 个待批准请求、64 条已存授权                                                                                                 |
+| 连接及文档身份预算 | 外部连接/文档突发 30 条，每秒补充 5 条（同文档多个 Port 共享文档预算）；打包扩展 UI 管理界面独立预算突发 90 条，每秒补充 20 条 |
+| 全局预算           | 突发 120 条，每秒补充 100 条                                                                                                   |
+| 事件合并           | 100ms；每连接最多一个进行中的快照，待更新主题集合有界                                                                          |
 
 洪泛会关闭违规连接，无订阅时不发送快照。导航持久化也会合并处理，身份不明或格式错误的权限声明被拒绝。上述逻辑限制不是进程内存硬上限，也不能保证抵御已被攻陷的浏览器。未来的大数据通道必须保留相同的授权、文档绑定和背压，P2P 网状连接不会改善默认控制链路。
 

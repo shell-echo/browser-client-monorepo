@@ -13,9 +13,9 @@ The template's Chrome implementation is `@browser-client/extension-sdk`; its pub
 
 The popup's **Open side panel** button opens the same controls alongside the selected tab. **Read selected page** is an explicit user action and depends on Chrome's `activeTab` access. Restricted browser pages cannot be inspected. The control layer exposes viewport metadata, an optional bounded interactive element snapshot (`includeSnapshot` with short `ref` handles), and a compressed visible-tab screenshot through `page.observe`, plus bounded click/type (by coordinate/focus or snapshot `ref`), scroll, keypress, declarative `page.wait`, and confirmed navigation actions. It does not expose raw page HTML, cookies, arbitrary script execution, debugger commands, network proxies or downloads. Sensitive controls are omitted from snapshots, fail closed in `page.wait` text matching, and suppress screenshots alongside iframes; screenshots are never persisted by the SDK. Action coordinates use CSS viewport pixels. Screenshots are encoded at up to 1280 pixels on the long edge while retaining the 100,000-character image limit. The returned width/height describe the encoded image; `pixelRatio` is image width divided by CSS viewport width. Map image coordinates with `x * viewport.width / screenshot.width` and `y * viewport.height / screenshot.height`.
 
-## Workspace settings
+## Workspace settings (optional starter state)
 
-The installed extension stores `workspaceName` in `chrome.storage.local`. Popup/options views and the broker serving side panel and Web SDK clients share [the same read function](../templates/extension/src/lib/settings.ts) (copied into each Extension instance, such as `apps/extension/src/lib/settings.ts` in the default three-app composition). Reads expose at most the first 80 UTF-16 code units, matching JavaScript string length. Missing, non-string or whitespace-only values use the existing `Browser Client` default. Other existing whitespace is preserved.
+The starter extension stores `workspaceName` in `chrome.storage.local` and passes `workspace` / `setWorkspace` callbacks to `createBroker`. Downstream products that do not need starter workspace state can omit both callbacks; `bridge.capabilities` automatically excludes `workspace.read`. Popup/options views and the broker serving side panel and Web SDK clients share [the same read function](../templates/extension/src/lib/settings.ts) (copied into each Extension instance, such as `apps/extension/src/lib/settings.ts` in the default three-app composition). Reads expose at most the first 80 UTF-16 code units, matching JavaScript string length. Missing, non-string or whitespace-only values use the existing `Browser Client` default. Other existing whitespace is preserved.
 
 Reading never rewrites the stored value or changes its key. An existing longer name stays intact in storage while every view receives the same bounded name. Explicit saves keep the existing validation: trim surrounding whitespace and require 1–80 UTF-16 code units. Ordinary browser preview uses its separate `browser-client-workspace-name` localStorage key with the same read rule. Regression tests cover existing values and read-side data preservation; browser acceptance compares popup, options, side panel, Web subscriptions and SDK results against the original stored value.
 
@@ -30,34 +30,34 @@ Grant approval happens inside packaged extension UI, not in a webpage dialog. Gr
 ## SDK
 
 ```ts
-import { chromeTransport, createClient } from "@browser-client/extension-sdk"
+import type { BrowserAgentCapability } from "@browser-client/browser-agent"
+import { chromeTransport } from "@browser-client/extension-sdk"
+import { createBrowserAgentClient } from "@browser-client/extension-sdk/high-level"
 
 // Web supplies the installed extension ID. Extension UI omits this argument.
-const sdk = createClient({ connect: chromeTransport(extensionId), reconnect: true })
-const requested = ["workspace.read", "page.observe", "page.click", "page.scroll", "page.type", "page.keypress"] as const
-const stopWorkspace = sdk.subscribe("workspace", (snapshot) => render(snapshot))
-const ready = new Promise<void>((resolve) => {
-  const stopAccess = sdk.subscribe("access", (snapshot) => {
-    const granted =
-      snapshot && typeof snapshot === "object" && !Array.isArray(snapshot) && Array.isArray(snapshot.capabilities)
-        ? snapshot.capabilities
-        : []
-    if (requested.every((cap) => granted.includes(cap))) {
-      stopAccess()
-      resolve()
-    }
-  })
-})
-const approval = await sdk.request("access.request", { capabilities: [...requested] })
-// Wait for user approval inside the extension before observing or acting.
-if (approval.status === "pending") await ready
-const observation = await sdk.request("page.observe", { includeScreenshot: true })
-await sdk.request("page.scroll", { deltaX: 0, deltaY: 480 })
-// Observe again before choosing the next coordinate.
+const sdk = createBrowserAgentClient({ connect: chromeTransport(extensionId), reconnect: true })
+const { capabilities } = await sdk.bridge.capabilities()
+const desired: BrowserAgentCapability[] = [
+  "workspace.read",
+  "page.observe",
+  "page.click",
+  "page.scroll",
+  "page.type",
+  "page.keypress",
+]
+const requested = desired.filter((cap) => capabilities.includes(cap))
+const stopWorkspace = requested.includes("workspace.read") ? sdk.workspace.subscribe((snapshot) => render(snapshot)) : () => {}
+// Wait for authoritative user approval inside the extension (rejects immediately on denial or expiry).
+await sdk.access.ensure(requested)
+const observation = await sdk.page.observe({ includeScreenshot: true, includeSnapshot: true })
+await sdk.page.scroll({ deltaX: 0, deltaY: 480 })
+// Observe again before choosing the next coordinate or snapshot ref.
 // Component teardown:
 stopWorkspace()
 sdk.close()
 ```
+
+Each extension's isolated content script (`src/content.ts`) is a thin wrapper over `@browser-client/extension-sdk/dom-agent` (`mountDomPageAgent`), wiring only the site allowlist and optional controlled-editor hooks.
 
 Use one client per mounted application context and dispose it on teardown. `diagnostics()` reports bounded request/waiter counts without document IDs or payload data. The SDK is safe to import during SSR; calling Chrome is deferred until connecting. Next.js integrations keep it in `transpilePackages`. `apps/web/src/app/extension` is a client-component example. Web page control is limited to the explicitly granted observation/action capabilities. `workspace.set` and all `access.*` management methods except `access.request` require packaged UI identity. A Web request cannot name a different tab; UI control is limited to the currently selected tab, and code injection uses the packaged, isolated agent, never an arbitrary string supplied by a webpage.
 
@@ -69,7 +69,7 @@ Wire envelopes are versioned and runtime-validated; TypeScript types do not repl
 
 The worker registers listeners synchronously and can be terminated normally. Document grants reload from session storage. Clients with live subscriptions can attempt at most five exponential/jittered reconnects; there is no polling or keepalive. A manual request can reconnect afterwards. A disconnected page agent is bootstrapped on an explicit authorized read. Browser-trusted pagehide suspends its Port; a cached document retains its bootstrap hook and reconnects on a trusted persisted pageshow. Synthetic website lifecycle events cannot trigger reconnection or teardown. Popup closure is normal teardown.
 
-Limits are intentional: 128 KiB JSON envelopes (including a compressed viewport image capped at 100,000 characters), depth 12, 4,096 JSON nodes, 32 pending client calls (including callers waiting for negotiation), 16 connection observers, 8 in-flight calls per broker connection, 64 total connections, 4 per identity, 20 pending approvals and 64 stored grants. Token buckets allow a burst of 30 messages and replenish 5/second per connection and document identity; a global budget permits 120 burst and 100/second. Flooding closes the offending connection. Workspace/access events coalesce for 100 ms, with at most one in-flight snapshot per connection and a bounded set of dirty topics. No subscribers means no delivery. Navigation persistence is coalesced, and unknown or malformed authority is rejected.
+Limits are intentional: 128 KiB JSON envelopes (including a compressed viewport image capped at 100,000 characters), depth 12, 4,096 JSON nodes, 32 pending client calls (including callers waiting for negotiation), 16 connection observers, 8 in-flight calls per broker connection, 64 total connections, 4 per identity, 20 pending approvals and 64 stored grants. Token buckets allow a burst of 30 messages and replenish 5/second per external connection and document identity (packaged extension UI views use a separate 90 burst / 20-per-second management budget); global budgets permit 120 burst and 100/second. Flooding closes the offending connection. Workspace/access events coalesce for 100 ms, with at most one in-flight snapshot per connection and a bounded set of dirty topics. No subscribers means no delivery. Navigation persistence is coalesced, and unknown or malformed authority is rejected.
 
 Do not use these logical limits as a process memory cap or a guarantee against a compromised browser. Optional future bulk-data transports must preserve the same authorization, document binding and backpressure; a P2P mesh would not improve the default control path.
 

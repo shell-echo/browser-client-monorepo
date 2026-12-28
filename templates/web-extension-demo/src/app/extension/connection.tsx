@@ -1,11 +1,12 @@
 "use client"
 
-import { useEffect, useRef, useState, type FormEvent, type MouseEvent } from "react"
+import { useEffect, useMemo, useRef, useState, type FormEvent, type MouseEvent } from "react"
 import {
   createLangChainBrowserAgentTools,
   createMcpBrowserAgentTools,
   createOpenAiBrowserAgentTools,
   invokeBrowserAgentTool,
+  type BrowserAgentCapability,
 } from "@browser-client/browser-agent"
 import {
   chromeTransport,
@@ -19,14 +20,9 @@ import { Card, CardContent, CardDescription, CardHeader, CardTitle } from "@brow
 import { Input } from "@browser-client/ui/components/input"
 import { Label } from "@browser-client/ui/components/label"
 
-const mcpTools = createMcpBrowserAgentTools()
-const openAiTools = createOpenAiBrowserAgentTools()
-const langChainTools = createLangChainBrowserAgentTools(async () => undefined)
-const agentAdapters = [
-  { name: "MCP", tools: mcpTools, example: mcpTools[2]?.name ?? "" },
-  { name: "OpenAI", tools: openAiTools, example: openAiTools[2]?.function.name ?? "" },
-  { name: "LangChain", tools: langChainTools, example: langChainTools[2]?.name ?? "" },
-] as const
+const catalogMcpTools = createMcpBrowserAgentTools()
+const catalogOpenAiTools = createOpenAiBrowserAgentTools()
+const catalogLangChainTools = createLangChainBrowserAgentTools(async () => undefined)
 
 export function ExtensionConnection() {
   const current = useRef<BridgeClient | null>(null)
@@ -37,7 +33,23 @@ export function ExtensionConnection() {
   const logSequence = useRef(0)
   const [extensionId, setExtensionId] = useState("")
   const [status, setStatus] = useState("Disconnected")
+  const [discoveredCapabilities, setDiscoveredCapabilities] = useState<BrowserAgentCapability[] | null>(null)
   const [access, setAccess] = useState<string[]>([])
+  const agentAdapters = useMemo(() => {
+    const filter = discoveredCapabilities ? { capabilities: discoveredCapabilities } : undefined
+    const mcpTools = filter ? createMcpBrowserAgentTools(filter) : catalogMcpTools
+    const openAiTools = filter ? createOpenAiBrowserAgentTools(filter) : catalogOpenAiTools
+    const langChainTools = filter ? createLangChainBrowserAgentTools(async () => undefined, filter) : catalogLangChainTools
+    return [
+      { name: "MCP", tools: mcpTools, example: mcpTools[2]?.name ?? mcpTools[0]?.name ?? "" },
+      {
+        name: "OpenAI",
+        tools: openAiTools,
+        example: openAiTools[2]?.function.name ?? openAiTools[0]?.function.name ?? "",
+      },
+      { name: "LangChain", tools: langChainTools, example: langChainTools[2]?.name ?? langChainTools[0]?.name ?? "" },
+    ] as const
+  }, [discoveredCapabilities])
   const [workspace, setWorkspace] = useState("")
   const [page, setPage] = useState<PageInfo | null>(null)
   const [observation, setObservation] = useState<PageObservation | null>(null)
@@ -68,6 +80,7 @@ export function ExtensionConnection() {
     current.current = null
     setBusy(true)
     setStatus("Disconnected")
+    setDiscoveredCapabilities(null)
     setError("")
     setAccess([])
     setWorkspace("")
@@ -79,11 +92,25 @@ export function ExtensionConnection() {
       const sdk = createClient({ connect: chromeTransport(extensionId.trim()), reconnect: true })
       current.current = sdk
       let stopWorkspace: (() => void) | undefined
+      const refreshCapabilities = async () => {
+        try {
+          const { capabilities: runtimeCaps } = await sdk.request("bridge.capabilities", {})
+          if (current.current === sdk && generation.current === requestGeneration) {
+            setDiscoveredCapabilities(runtimeCaps)
+          }
+          return runtimeCaps
+        } catch {
+          return null
+        }
+      }
       const stopState = sdk.onState((next) => {
         if (current.current === sdk) {
           setStatus(next)
-          if (next !== "connected") {
+          if (next === "connected") {
+            void refreshCapabilities()
+          } else {
             accessRevision.current++
+            setDiscoveredCapabilities(null)
             setAccess([])
             setWorkspace("")
             setPage(null)
@@ -122,9 +149,24 @@ export function ExtensionConnection() {
         stopAccess()
         stopWorkspace?.()
       }
-      await sdk.request("access.request", {
-        capabilities: ["workspace.read", "page.read", "page.observe", "page.click", "page.scroll", "page.type", "page.wait"],
-      })
+      const { capabilities: runtimeCaps } = await sdk.request("bridge.capabilities", {})
+      if (current.current !== sdk || generation.current !== requestGeneration) return
+      setDiscoveredCapabilities(runtimeCaps)
+      const desired: BrowserAgentCapability[] = [
+        "workspace.read",
+        "page.read",
+        "page.observe",
+        "page.click",
+        "page.scroll",
+        "page.type",
+        "page.wait",
+      ]
+      const capabilitiesToRequest = desired.filter((cap) => runtimeCaps.includes(cap))
+      if (capabilitiesToRequest.length === 0) {
+        setError("This extension build does not advertise any demo capabilities.")
+        return
+      }
+      await sdk.request("access.request", { capabilities: capabilitiesToRequest })
     } catch (reason) {
       if (generation.current === requestGeneration) setError(reason instanceof Error ? reason.message : "Unable to connect")
     } finally {
@@ -211,6 +253,7 @@ export function ExtensionConnection() {
     current.current?.close()
     current.current = null
     setStatus("Disconnected")
+    setDiscoveredCapabilities(null)
     setAccess([])
     setWorkspace("")
     setPage(null)
@@ -247,6 +290,7 @@ export function ExtensionConnection() {
       </form>
       <p role="status">
         Connection: {status}. {access.length ? "Page access approved." : "Page access has not been approved."}
+        {discoveredCapabilities ? ` Discovered runtime capabilities: ${discoveredCapabilities.length}.` : ""}
       </p>
       <p className="min-h-6">
         {workspace && (
@@ -522,7 +566,9 @@ export function ExtensionConnection() {
           {agentAdapters.map(({ name, tools, example }) => (
             <div key={name} className="rounded-lg border bg-background p-3">
               <p className="font-medium">{name}</p>
-              <p className="mt-1 text-xs text-muted-foreground">{tools.length} shared tools</p>
+              <p className="mt-1 text-xs text-muted-foreground">
+                {tools.length} {discoveredCapabilities ? "runtime-filtered tools" : "shared tools"}
+              </p>
               <code className="mt-3 block text-xs break-all text-muted-foreground">{example}</code>
             </div>
           ))}

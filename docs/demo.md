@@ -17,20 +17,25 @@ This take is driven by an external Agent inspecting each returned image and writ
 ## Connect your agent
 
 ```ts
-import { createClient, chromeTransport, type PageObservation } from "@browser-client/extension-sdk"
-import { invokeBrowserAgentTool, type BrowserAgentRequest } from "@browser-client/browser-agent/tools"
+import { chromeTransport, type PageObservation } from "@browser-client/extension-sdk"
+import { createBrowserAgentClient } from "@browser-client/extension-sdk/high-level"
+import {
+  createMcpBrowserAgentTools,
+  invokeBrowserAgentTool,
+  type BrowserAgentRequest,
+} from "@browser-client/browser-agent/tools"
 
-const client = createClient({ connect: chromeTransport(extensionId) })
-await client.connect()
-await client.request("access.request", {
-  capabilities: ["page.observe", "page.click", "page.type", "page.scroll"],
-})
-// The user approves this exact document in the extension Connections UI.
-const request: BrowserAgentRequest = (method, params, options) => client.request(method, params, options)
+const client = createBrowserAgentClient({ connect: chromeTransport(extensionId) })
+const { capabilities } = await client.bridge.capabilities()
+const tools = createMcpBrowserAgentTools({ capabilities })
+// Authoritative wait for the user to approve this exact document in the extension Connections UI.
+await client.access.ensure(["page.observe", "page.click", "page.type", "page.scroll"])
+const request: BrowserAgentRequest = (method, params, options) => client.raw.request(method, params, options)
 const frame = (await invokeBrowserAgentTool(request, "browser_page_observe", {
   includeScreenshot: true,
+  includeSnapshot: true,
 })) as PageObservation
-// Give frame.screenshot to your model, then invoke its selected bounded action.
+// Give frame.screenshot / frame.snapshot to your model, then invoke its selected bounded action.
 // Observe again to check the visible result. Close the client when finished.
 ```
 

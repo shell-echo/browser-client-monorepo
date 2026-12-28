@@ -1384,13 +1384,14 @@ test("content entry retains its reconnect hook across persisted pagehide and pag
       type: "module",
       exports: {
         "./agent": "./agent.mjs",
+        "./dom-agent": "./dom-agent.mjs",
         "./protocol": "./protocol.mjs",
         "./editor": "./editor.mjs",
         "./page-policy": "./page-policy.mjs",
       },
     }),
   )
-  for (const name of ["agent", "protocol", "editor", "page-policy"]) {
+  for (const name of ["agent", "dom-agent", "protocol", "editor", "page-policy"]) {
     await writeFile(
       join(sdk, `${name}.mjs`),
       `export * from ${JSON.stringify(new URL(`../../packages/extension-sdk/src/${name}.mts`, import.meta.url).href)}\n`,
@@ -1555,13 +1556,14 @@ test("content agent requires confirmation for focused high-impact typing and nev
       type: "module",
       exports: {
         "./agent": "./agent.mjs",
+        "./dom-agent": "./dom-agent.mjs",
         "./protocol": "./protocol.mjs",
         "./editor": "./editor.mjs",
         "./page-policy": "./page-policy.mjs",
       },
     }),
   )
-  for (const name of ["agent", "protocol", "editor", "page-policy"]) {
+  for (const name of ["agent", "dom-agent", "protocol", "editor", "page-policy"]) {
     await writeFile(
       join(sdk, `${name}.mjs`),
       `export * from ${JSON.stringify(new URL(`../../packages/extension-sdk/src/${name}.mts`, import.meta.url).href)}\n`,

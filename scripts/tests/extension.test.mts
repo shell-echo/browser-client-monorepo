@@ -112,7 +112,11 @@ test("independent extension and web-extension-demo seeds retain full browser-age
   assert(
     background.includes("capturePage") && background.includes("navigatePage") && background.includes("createViewportCapture"),
   )
-  assert(content.includes("observe:") && content.includes("isRegisteredEditorTarget") && content.includes("hasSensitiveFields"))
+  assert(
+    content.includes("@browser-client/extension-sdk/dom-agent") &&
+      content.includes("mountDomPageAgent") &&
+      content.includes("isRegisteredEditorTarget"),
+  )
   assert(capture.includes("createViewportCapture") && captureTest.includes("createViewportCapture"))
   const demoRoot = new URL("../../templates/web-extension-demo/", import.meta.url)
   const connection = await readFile(new URL("src/app/extension/connection.tsx", demoRoot), "utf8")

@@ -17,6 +17,7 @@ import {
 } from "../../packages/browser-agent/src/index.mts"
 import { createBroker } from "../../packages/extension-sdk/src/broker.mts"
 import { BridgeError, createClient, type ClientDiagnosticEvent } from "../../packages/extension-sdk/src/client.mts"
+import { createDomPageHandlers, mountDomPageAgent } from "../../packages/extension-sdk/src/dom-agent.mts"
 import {
   boundedJson,
   decodeAgentObservation,
@@ -3018,4 +3019,157 @@ test("Codex round-4 edge cases: tabs.list revocation, cross-site pending permiss
   releaseWebAuth()
   await assert.rejects(focusReq, { code: "PAUSED" })
   assert.equal(focusCalls, 0)
+})
+
+test("broker makes workspace callbacks optional (B-01) and dom-agent mounts reusable isolated DOM handlers (D-02)", async (t) => {
+  // 1. Broker without workspace/setWorkspace omits workspace.read from bridge.capabilities and fails UNSUPPORTED cleanly.
+  const extensionId = "b".repeat(32)
+  const origin = "http://127.0.0.1:3000"
+  const broker = createBroker({
+    instance: extensionId,
+    policy: { extensionId, origins: [origin], incognito: false },
+    loadGrants: async () => undefined,
+    saveGrants: async () => undefined,
+    activeTab: async () => 1,
+    preparePage: async () => "doc-1",
+    authorizeOrigin: async () => true,
+  })
+  t.after(() => broker.close())
+
+  const uiPair = createMemoryPortPair()
+  broker.attach(uiPair.server, { id: extensionId, url: `chrome-extension://${extensionId}/options.html` }, false)
+  const uiClient = createClient({ connect: () => uiPair.client, timeoutMs: 1_500 })
+  t.after(() => uiClient.close())
+
+  const webPair = createMemoryPortPair()
+  broker.attach(
+    webPair.server,
+    {
+      url: `${origin}/`,
+      origin,
+      documentId: "doc-1",
+      documentLifecycle: "active",
+      frameId: 0,
+      tab: { id: 1, incognito: false },
+    },
+    true,
+  )
+  const webClient = createClient({ connect: () => webPair.client, timeoutMs: 1_500 })
+  t.after(() => webClient.close())
+
+  const webCaps = (await webClient.request("bridge.capabilities", {})).capabilities
+  assert(!webCaps.includes("workspace.read"))
+  assert(webCaps.includes("page.observe"))
+  const filteredMcp = createMcpBrowserAgentTools({ capabilities: webCaps })
+  assert(!filteredMcp.some((tool) => tool.name === "browser_workspace_get"))
+
+  await assert.rejects(webClient.request("access.request", { capabilities: ["workspace.read"] }), { code: "UNSUPPORTED" })
+  await assert.rejects(webClient.request("workspace.get", {}), { code: "UNSUPPORTED" })
+  await assert.rejects(webClient.request("workspace.set", { name: "Nope" }), { code: "FORBIDDEN" })
+  await assert.rejects(uiClient.request("workspace.get", {}), { code: "UNSUPPORTED" })
+  await assert.rejects(uiClient.request("workspace.set", { name: "Nope" }), { code: "UNSUPPORTED" })
+
+  // Non-workspace capabilities still approve and work normally.
+  const req = await webClient.request("access.request", { capabilities: ["page.read"] })
+  assert.equal(req.status, "pending")
+  await uiClient.request("access.decide", { id: req.id, allow: true })
+  assert.deepEqual(await webClient.request("access.status", { id: req.id }), { id: req.id, status: "granted" })
+
+  // 2. Reusable dom-agent subpath: createDomPageHandlers + mountDomPageAgent singleton & teardown.
+  class FakeElement {
+    tagName: string
+    isConnected = true
+    children: FakeElement[] = []
+    childNodes: unknown[] = []
+    parentElement: FakeElement | null = null
+    constructor(tagName: string) {
+      this.tagName = tagName
+    }
+    getAttribute() {
+      return null
+    }
+    hasAttribute() {
+      return false
+    }
+    closest() {
+      return null
+    }
+    getBoundingClientRect() {
+      return { left: 10, top: 20, width: 100, height: 30 }
+    }
+  }
+  const protectedEditor = new FakeElement("TEXTAREA")
+  const listeners = new Map<string, Set<unknown>>()
+  const prevGlobals = {
+    Element: (globalThis as Record<string, unknown>).Element,
+    document: (globalThis as Record<string, unknown>).document,
+    window: (globalThis as Record<string, unknown>).window,
+    location: (globalThis as Record<string, unknown>).location,
+  }
+  t.after(() => {
+    for (const [key, val] of Object.entries(prevGlobals)) {
+      if (val === undefined) delete (globalThis as Record<string, unknown>)[key]
+      else (globalThis as Record<string, unknown>)[key] = val
+    }
+  })
+  Object.assign(globalThis, {
+    Element: FakeElement,
+    location: { origin, pathname: "/demo" },
+    window: {
+      innerWidth: 1024,
+      innerHeight: 768,
+      scrollX: 0,
+      scrollY: 0,
+      devicePixelRatio: 1,
+      getSelection: () => null,
+      getComputedStyle: () => ({ display: "block", visibility: "visible" }),
+      addEventListener: (name: string, fn: unknown) => {
+        const set = listeners.get(name) ?? new Set()
+        set.add(fn)
+        listeners.set(name, set)
+      },
+      removeEventListener: (name: string, fn: unknown) => {
+        listeners.get(name)?.delete(fn)
+      },
+    },
+    document: {
+      title: "DOM Agent Demo",
+      activeElement: null,
+      elementFromPoint: () => protectedEditor,
+      querySelector: () => null,
+      querySelectorAll: () => [protectedEditor],
+    },
+  })
+
+  const handlers = createDomPageHandlers({
+    isProtectedTarget: (el) => el === protectedEditor,
+  })
+  assert.deepEqual(handlers.read(), { title: "DOM Agent Demo", url: `${origin}/demo`, selection: "" })
+  const obs = handlers.observe(undefined, { includeSnapshot: true })
+  assert.equal(obs.sensitiveFields, true)
+  assert.equal(obs.snapshot?.elements.length, 0)
+  assert.throws(() => handlers.action({ action: "click", x: 15, y: 25 }), { code: "CONFIRMATION_REQUIRED" })
+
+  let connectCount = 0
+  const key = `__testDomAgent_${Date.now()}`
+  const mounted1 = mountDomPageAgent({
+    globalKey: key,
+    connect: () => {
+      connectCount++
+      return createMemoryPortPair().client
+    },
+    autoConnectOrigins: [origin],
+  })
+  const mounted2 = mountDomPageAgent({
+    globalKey: key,
+    connect: () => {
+      connectCount++
+      return createMemoryPortPair().client
+    },
+    autoConnectOrigins: [origin],
+  })
+  assert.equal(mounted1, mounted2)
+  assert.equal(connectCount, 1)
+  mounted1.close()
+  assert.equal((globalThis as Record<string, unknown>)[key], undefined)
 })
