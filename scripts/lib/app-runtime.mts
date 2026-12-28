@@ -2,6 +2,7 @@ import { readFileSync } from "node:fs"
 import { dirname, basename, resolve, join } from "node:path"
 import { fileURLToPath } from "node:url"
 import assert from "node:assert/strict"
+import ts from "typescript"
 import { application, identityOf, parseAppsConfig, type AppIdentity } from "./apps.mts"
 import type { TemplateVersions } from "./contracts.mts"
 
@@ -49,5 +50,103 @@ export function identityPlugin(identity: AppIdentity) {
         )
       },
     },
+  }
+}
+
+const CRX_WORKER_LEGACY_URL_PATTERN =
+  /^const url = new URL\(req\.url\);\s*const requestHeaders = new Headers\(req\.headers\);\s*url\.protocol = ("https?"|'https?') \+ ":";\s*url\.host = "localhost";\s*url\.port = ("[^"]+"|'[^']+');$/
+
+function isAssignmentOperator(kind: ts.SyntaxKind): boolean {
+  return kind >= ts.SyntaxKind.FirstAssignment && kind <= ts.SyntaxKind.LastAssignment
+}
+
+function isProtocolTarget(expr: ts.Expression): boolean {
+  let target = expr
+  while (ts.isParenthesizedExpression(target)) target = target.expression
+  if (ts.isPropertyAccessExpression(target)) return target.name.text === "protocol"
+  if (ts.isElementAccessExpression(target)) {
+    const arg = target.argumentExpression
+    return (ts.isStringLiteral(arg) || ts.isNoSubstitutionTemplateLiteral(arg)) && arg.text === "protocol"
+  }
+  return false
+}
+
+function hasProtocolAssignment(sourceFile: ts.SourceFile): boolean {
+  let found = false
+  const visit = (node: ts.Node) => {
+    if (found) return
+    if (ts.isBinaryExpression(node) && isAssignmentOperator(node.operatorToken.kind) && isProtocolTarget(node.left)) {
+      found = true
+      return
+    }
+    ts.forEachChild(node, visit)
+  }
+  visit(sourceFile)
+  return found
+}
+
+function findLegacyCrxSpans(
+  sourceFile: ts.SourceFile,
+  code: string,
+): Array<{ start: number; end: number; replacement: string }> {
+  const spans: Array<{ start: number; end: number; replacement: string }> = []
+  const inspectList = (statements: ts.NodeArray<ts.Statement>) => {
+    for (let i = 0; i <= statements.length - 5; i++) {
+      const start = statements[i].getStart(sourceFile)
+      const end = statements[i + 4].getEnd()
+      const snippet = code.slice(start, end)
+      const match = CRX_WORKER_LEGACY_URL_PATTERN.exec(snippet)
+      if (match) {
+        spans.push({
+          start,
+          end,
+          // Keep the exact same outer-scope bindings (`url` and `requestHeaders`) so
+          // rewriting never collides with an existing `parsedUrl` identifier in scope.
+          replacement: `const url = ((parsedUrl) => new URL(\`\${parsedUrl.pathname}\${parsedUrl.search}\`, \`\${${match[1]}}://localhost:\${${match[2]}}\`))(new URL(req.url));\n  const requestHeaders = new Headers(req.headers);`,
+        })
+        i += 4
+      }
+    }
+  }
+  const visit = (node: ts.Node) => {
+    if (ts.isBlock(node) || ts.isSourceFile(node)) inspectList(node.statements)
+    else if (ts.isCaseClause(node) || ts.isDefaultClause(node)) inspectList(node.statements)
+    ts.forEachChild(node, visit)
+  }
+  visit(sourceFile)
+  return spans
+}
+
+export function transformCrxWorkerUrl(code: string, id: string) {
+  if (id.split("?")[0] !== "/@crx/client-worker") return undefined
+  // Chromium 160+ enforces the WHATWG URL rule that mutating url.protocol
+  // from chrome-extension: to http:/https: is a no-op.
+  const sourceFile = ts.createSourceFile("/@crx/client-worker.js", code, ts.ScriptTarget.Latest, true, ts.ScriptKind.JS)
+  if (!hasProtocolAssignment(sourceFile)) return undefined
+  const spans = findLegacyCrxSpans(sourceFile, code).sort((a, b) => b.start - a.start)
+  let rewritten = code
+  for (const { start, end, replacement } of spans) {
+    rewritten = rewritten.slice(0, start) + replacement + rewritten.slice(end)
+  }
+  const rewrittenAst = ts.createSourceFile("/@crx/client-worker.js", rewritten, ts.ScriptTarget.Latest, true, ts.ScriptKind.JS)
+  const diagnostics = (rewrittenAst as ts.SourceFile & { parseDiagnostics?: readonly ts.Diagnostic[] }).parseDiagnostics
+  if (diagnostics && diagnostics.length > 0) {
+    throw new Error("CRXJS /@crx/client-worker rewrite produced invalid JavaScript")
+  }
+  // Always inspect the post-rewrite AST so mixed files containing both a legacy
+  // block and an unrecognized protocol assignment cannot slip through silently.
+  if (hasProtocolAssignment(rewrittenAst)) {
+    throw new Error(
+      "CRXJS /@crx/client-worker mutates url.protocol in an unrecognized format; update crxWorkerUrlPlugin before upgrading @crxjs/vite-plugin",
+    )
+  }
+  return rewritten === code ? undefined : { code: rewritten, map: null }
+}
+
+export function crxWorkerUrlPlugin() {
+  return {
+    name: "browser-client:crx-worker-url",
+    apply: "serve" as const,
+    transform: transformCrxWorkerUrl,
   }
 }

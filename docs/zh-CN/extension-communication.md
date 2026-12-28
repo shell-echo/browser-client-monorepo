@@ -21,7 +21,7 @@
 
 ## 配置可信网站
 
-每个扩展的 `src/bridge-policy.ts` 管理自己的静态白名单，独立扩展种子也有自己的策略。默认只允许 `http://127.0.0.1:3000` 和 `http://localhost:3000`。需要网页通过 `externally_connectable` 主动连接时，自定义网站端口或生产 HTTPS 来源必须主动加入并重建扩展，不能自动信任全部注册实例或使用生产来源通配 `host_permissions`。同时，manifest 声明按需的 `optional_host_permissions`（`https://*/*`、`http://127.0.0.1/*`、`http://localhost/*`），允许用户在打包的扩展 **Connections** 界面显式按精确 origin 授权或撤销动态站点（`sites.list`、`sites.allow`、`sites.revoke`），全程无需添加静态宽泛主机权限或 Chrome `"tabs"` 权限。撤销动态站点时会移除其可选浏览器主机权限（若未与其他已允许 origin 共用模式）并立即吊销该站点的全部活跃文档授权。
+每个扩展的 `src/bridge-policy.ts` 管理自己的静态白名单，独立扩展种子也有自己的策略。默认只允许 `http://127.0.0.1:3000` 和 `http://localhost:3000`。需要网页通过 `externally_connectable` 主动连接时，自定义网站端口或生产 HTTPS 来源必须主动加入并重建扩展，不能自动信任全部注册实例或使用生产来源通配 `host_permissions`。同时，manifest 声明按需的 `optional_host_permissions`（`https://*/*`、`http://127.0.0.1/*`、`http://localhost/*`），允许用户在打包的扩展 **Connections** 界面显式按精确 origin 授权或撤销动态站点（`sites.list`、`sites.allow`、`sites.revoke`），全程无需添加静态宽泛主机权限或 Chrome `"tabs"` 权限。若 **Connections** 界面确认本次操作为新授予的浏览器主机权限且后续路由器内 `sites.allow` 失败（如权限校验异常、动态来源数量超限、存储持久化失败或路由器内取消），路由器会在串行站点队列（以及同配置内的 `withSiteLock` / Web Locks）内检查并仅在没有任何静态 origin、同配置其他端口或另一配置动态 origin 共用该 host 模式时回滚该主机权限（原有权限、状态未知或请求到达路由器前断开连接均保持主机权限不变；若回退写入失败，路由器会降级调用 `clearDynamicOrigins` 清除该配置动态来源键以防止被取消来源在跨配置重新授权后复活，仅在清除同样失败且主机权限仍存在时令内存状态与持久化存储保持一致；在 Chrome 无痕分拆上下文间，`chrome.permissions.onRemoved` 通过 `broker.revokeOriginPatterns` 协调异步浏览器级权限移除）。撤销动态站点时会移除其可选浏览器主机权限（若未与其他已允许 origin 共用模式）并立即吊销该站点的全部活跃文档授权。
 
 manifest 从策略生成 `externally_connectable.matches` 和初始 `content_scripts.matches`。Chrome 匹配模式通常比精确来源更宽，尤其是端口；路由器另外校验精确 `MessageSender.origin`、URL、顶层 frame、标签页、当前 document ID 和浏览器配置身份。匹配 manifest 本身不授予能力，浏览器权限和业务批准必须同时满足。内容脚本即使具有相同扩展 ID，也不能调用界面管理方法。
 

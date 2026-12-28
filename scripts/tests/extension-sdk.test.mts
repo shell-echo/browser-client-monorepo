@@ -885,10 +885,10 @@ for (const change of ["legacy", "scroll", "resize"] as const) {
           return {
             page: { title: "Page", url: `${origin}/`, selection: "" },
             viewport: {
-              width: change === "resize" && observations >= 3 ? 500 : 400,
+              width: change === "resize" && observations >= 2 ? 500 : 400,
               height: 300,
               scrollX: 0,
-              scrollY: change === "scroll" && observations >= 3 ? 100 : 0,
+              scrollY: change === "scroll" && observations >= 2 ? 100 : 0,
               devicePixelRatio: 2,
             },
             sensitiveFields: false,
@@ -901,6 +901,7 @@ for (const change of ["legacy", "scroll", "resize"] as const) {
       assert.equal(screenshot?.width, 800)
       assert.equal(screenshot?.height, 600)
       assert.equal(screenshot?.pixelRatio, 2)
+      assert.equal(observations, 2, "Screenshot observation should perform 1 pre-capture and 1 post-capture IPC")
     } else await assert.rejects(site.request("page.observe", {}), { code: "PAGE_CHANGED" })
   })
 }

@@ -2417,16 +2417,115 @@ test("MCP server emits native image blocks for screenshots, fits 128 KiB bridge 
   for (const sample of [
     "https://example.test:0",
     "https://example.test:0443",
+    "https://example.test:/path",
     "https://example.test:443",
     "https://example.test:65535",
     "https://example.test:65536",
     "https://example.test:99999",
     "https://example.test/a\u00a0b",
+    "https://example.test/a\u00a0",
+    "https://example.test/a\u0085b",
+    "https://example.test/a\u009fb",
+    "https://example.test/%C2%A0",
     "https://[::1]:3000/path",
     "https://user:pass@example.test/",
   ]) {
     assert.equal(regex.test(sample), isBrowserNavigationUrl(sample), `Schema/runtime mismatch for ${sample}`)
   }
+  assert.equal(isBrowserNavigationUrl("https://example.test:/path"), false)
+  assert.equal(isBrowserNavigationUrl("https://example.test/a\u00a0b"), false)
+  assert.equal(isBrowserNavigationUrl("https://example.test/a\u00a0"), false)
+  assert.equal(isBrowserNavigationUrl("https://example.test/a\u0085b"), false)
+  assert.equal(isBrowserNavigationUrl("https://example.test/a\u009fb"), false)
+  assert.equal(isBrowserNavigationUrl("https://example.test/%C2%A0"), true)
+
+  // Semantic JSON Schema evaluator verifying click & wait oneOf/not/pattern rules against runtime validation (R-06).
+  const evalSchema = (schema: Record<string, unknown>, value: unknown): boolean => {
+    if ("const" in schema && value !== schema.const) return false
+    if (Array.isArray(schema.enum) && !schema.enum.includes(value)) return false
+    if (schema.type === "string") {
+      if (typeof value !== "string") return false
+      if (typeof schema.minLength === "number" && value.length < schema.minLength) return false
+      if (typeof schema.maxLength === "number" && value.length > schema.maxLength) return false
+      if (typeof schema.pattern === "string" && !new RegExp(schema.pattern).test(value)) return false
+    } else if (schema.type === "number" || schema.type === "integer") {
+      if (typeof value !== "number" || !Number.isFinite(value)) return false
+      if (schema.type === "integer" && !Number.isInteger(value)) return false
+      if (typeof schema.minimum === "number" && value < schema.minimum) return false
+      if (typeof schema.maximum === "number" && value > schema.maximum) return false
+    } else if (schema.type === "boolean") {
+      if (typeof value !== "boolean") return false
+    } else if (schema.type === "object" || schema.properties || schema.required) {
+      if (!value || typeof value !== "object" || Array.isArray(value)) return false
+      const rec = value as Record<string, unknown>
+      const props = (schema.properties ?? {}) as Record<string, Record<string, unknown>>
+      if (schema.additionalProperties === false && Object.keys(rec).some((k) => !(k in props))) return false
+      if (Array.isArray(schema.required) && schema.required.some((k) => !(String(k) in rec))) return false
+      for (const [k, sub] of Object.entries(props)) {
+        if (k in rec && !evalSchema(sub, rec[k])) return false
+      }
+    }
+    if (schema.not && evalSchema(schema.not as Record<string, unknown>, value)) return false
+    if (Array.isArray(schema.anyOf) && !schema.anyOf.some((sub) => evalSchema(sub as Record<string, unknown>, value)))
+      return false
+    if (
+      Array.isArray(schema.oneOf) &&
+      schema.oneOf.filter((sub) => evalSchema(sub as Record<string, unknown>, value)).length !== 1
+    )
+      return false
+    return true
+  }
+
+  const clickSchema = tools.find((t) => t.name === "browser_page_click")!.inputSchema as unknown as Record<string, unknown>
+  const target = { snapshotId: "snap_valid_1", ref: "e1" }
+  for (const [candidate, expected] of [
+    [{ x: 10, y: 20 }, true],
+    [{ target }, true],
+    [{ target, confirm: true }, true],
+    [{ x: 10 }, false],
+    [{ y: 20 }, false],
+    [{}, false],
+    [{ x: 10, y: 20, target }, false],
+    [{ x: 10, target }, false],
+  ] as const) {
+    assert.equal(evalSchema(clickSchema, candidate), expected, `clickSchema mismatch for ${JSON.stringify(candidate)}`)
+  }
+
+  const waitSchema = tools.find((t) => t.name === "browser_page_wait")!.inputSchema as unknown as Record<string, unknown>
+  for (const [candidate, expected] of [
+    [{ kind: "text", text: "Ready" }, true],
+    [{ kind: "text", text: "\nReady" }, true],
+    [{ kind: "text", text: " \r\nReady" }, true],
+    [{ kind: "text", text: "Ready\n" }, true],
+    [{ kind: "text", text: "Ready", present: false, timeoutMs: 500 }, true],
+    [{ kind: "text", text: " " }, false],
+    [{ kind: "text", text: "\t\n" }, false],
+    [{ kind: "text", text: "\n  \r\n" }, false],
+    [{ kind: "text" }, false],
+    [{ kind: "text", text: "Ready", ref: "e1" }, false],
+    [{ kind: "ref", snapshotId: "snap_valid_1", ref: "e1", state: "enabled" }, true],
+    [{ kind: "ref", snapshotId: "snap_valid_1", ref: "e1" }, false],
+    [{ kind: "ref", snapshotId: "snap_valid_1", ref: "e1", state: "enabled", text: "Ready" }, false],
+    [{ kind: "ref", snapshotId: "snap_valid_1", ref: "e1", state: "enabled", present: true }, false],
+  ] as const) {
+    assert.equal(evalSchema(waitSchema, candidate), expected, `waitSchema mismatch for ${JSON.stringify(candidate)}`)
+  }
+
+  // OpenAI function calling forbids top-level `oneOf` / `not` / `anyOf` / `allOf` combinators on `parameters`,
+  // while MCP tools retain the full JSON Schema constraints.
+  const openAiTools = createOpenAiBrowserAgentTools()
+  assert.equal(openAiTools.length, tools.length)
+  for (const tool of openAiTools) {
+    const params = tool.function.parameters as unknown as Record<string, unknown>
+    assert.equal(params.type, "object")
+    assert.equal("oneOf" in params, false, `OpenAI tool ${tool.function.name} must not emit top-level oneOf`)
+    assert.equal("not" in params, false, `OpenAI tool ${tool.function.name} must not emit top-level not`)
+    assert.equal("anyOf" in params, false, `OpenAI tool ${tool.function.name} must not emit top-level anyOf`)
+    assert.equal("allOf" in params, false, `OpenAI tool ${tool.function.name} must not emit top-level allOf`)
+  }
+  assert(tools.find((t) => t.name === "browser_page_click")?.inputSchema.oneOf?.length === 2)
+  assert(tools.find((t) => t.name === "browser_page_wait")?.inputSchema.oneOf?.length === 2)
+  assert(Boolean(tools.find((t) => t.name === "browser_page_scroll")?.inputSchema.not))
 
   // 2. Valid ~129.7 KiB Port observation succeeds through MCP and returns native MCP image + text content blocks.
   const payload = {
@@ -3172,4 +3271,559 @@ test("broker makes workspace callbacks optional (B-01) and dom-agent mounts reus
   assert.equal(connectCount, 1)
   mounted1.close()
   assert.equal((globalThis as Record<string, unknown>)[key], undefined)
+})
+
+test("broker serializes sites.allow permission rollback and preserves preexisting or concurrently committed sibling origins (S-08)", async (t) => {
+  // 1. Pre-existing permission (rollbackPermissionOnFailure omitted) is NOT revoked on save failure,
+  //    whereas newly granted permission (rollbackPermissionOnFailure: true) IS revoked when unshared.
+  const permittedHosts = new Set<string>(["https://preexisting.example", "https://new-fail.example"])
+  const revoked: string[] = []
+  const harness1 = createMemoryBridgeHarness({
+    brokerOverrides: {
+      authorizeOrigin: async (origin) => permittedHosts.has(new URL(origin).origin),
+      saveDynamicOrigins: async () => {
+        throw new Error("Simulated storage failure")
+      },
+      revokeOriginPermission: async (origin) => {
+        revoked.push(origin)
+        permittedHosts.delete(new URL(origin).origin)
+      },
+    },
+  })
+  t.after(() => harness1.close())
+  await assert.rejects(harness1.admin.request("sites.allow", { origin: "https://preexisting.example" }), {
+    code: "INTERNAL",
+  })
+  assert.deepEqual(revoked, [])
+  assert.equal(permittedHosts.has("https://preexisting.example"), true)
+
+  await assert.rejects(
+    harness1.admin.request("sites.allow", { origin: "https://new-fail.example", rollbackPermissionOnFailure: true }),
+    { code: "INTERNAL" },
+  )
+  assert.deepEqual(revoked, ["https://new-fail.example"])
+  assert.equal(permittedHosts.has("https://new-fail.example"), false)
+
+  // 2. Interleaved concurrency (Order A: Page B commits first -> Page A fails on sibling port -> permission stays intact).
+  const hostPattern = (origin: string) => {
+    const u = new URL(origin)
+    return `${u.protocol}//${u.hostname}/*`
+  }
+  const heldPatterns2 = new Set<string>(["https://race.example/*"])
+  const revoked2: string[] = []
+  let saved2: string[] = []
+  let releaseSaveB!: () => void
+  let markSaveBStarted!: () => void
+  const waitSaveBStarted = new Promise<void>((resolve) => {
+    markSaveBStarted = resolve
+  })
+  const saveBGate = new Promise<void>((resolve) => {
+    releaseSaveB = resolve
+  })
+  const harness2 = createMemoryBridgeHarness({
+    brokerOverrides: {
+      authorizeOrigin: async (origin) => heldPatterns2.has(hostPattern(origin)),
+      saveDynamicOrigins: async (origins) => {
+        if (origins.includes("https://race.example:9443") && !origins.includes("https://race.example:8443")) {
+          markSaveBStarted()
+          await saveBGate
+          saved2 = [...origins]
+          return
+        }
+        throw new Error("Simulated Page A write failure")
+      },
+      revokeOriginPermission: async (origin) => {
+        revoked2.push(origin)
+        heldPatterns2.delete(hostPattern(origin))
+      },
+    },
+  })
+  t.after(() => harness2.close())
+  const reqB = harness2.admin.request("sites.allow", {
+    origin: "https://race.example:9443",
+    rollbackPermissionOnFailure: true,
+  })
+  await waitSaveBStarted
+  const reqA = harness2.admin.request("sites.allow", {
+    origin: "https://race.example:8443",
+    rollbackPermissionOnFailure: true,
+  })
+  releaseSaveB()
+  assert.deepEqual(await reqB, { origin: "https://race.example:9443", added: true })
+  await assert.rejects(reqA, { code: "INTERNAL" })
+  assert.deepEqual(revoked2, [])
+  assert.equal(heldPatterns2.has("https://race.example/*"), true)
+  assert.deepEqual(saved2, ["https://race.example:9443"])
+
+  // 3. Interleaved concurrency (Order B: Page A fails & rolls back first -> Page B checks authorizeOrigin -> clean FORBIDDEN).
+  const heldPatterns3 = new Set<string>(["https://race2.example/*"])
+  const revoked3: string[] = []
+  let markSaveAStarted!: () => void
+  const waitSaveAStarted = new Promise<void>((resolve) => {
+    markSaveAStarted = resolve
+  })
+  let releaseSaveA!: () => void
+  const saveAGate = new Promise<void>((resolve) => {
+    releaseSaveA = resolve
+  })
+  const harness3 = createMemoryBridgeHarness({
+    brokerOverrides: {
+      authorizeOrigin: async (origin) => heldPatterns3.has(hostPattern(origin)),
+      saveDynamicOrigins: async (origins) => {
+        if (origins.includes("https://race2.example:8443")) {
+          markSaveAStarted()
+          await saveAGate
+          throw new Error("Simulated Page A failure first")
+        }
+      },
+      revokeOriginPermission: async (origin) => {
+        revoked3.push(origin)
+        heldPatterns3.delete(hostPattern(origin))
+      },
+    },
+  })
+  t.after(() => harness3.close())
+  const reqA3 = harness3.admin.request("sites.allow", {
+    origin: "https://race2.example:8443",
+    rollbackPermissionOnFailure: true,
+  })
+  await waitSaveAStarted
+  const reqB3 = harness3.admin.request("sites.allow", {
+    origin: "https://race2.example:9443",
+    rollbackPermissionOnFailure: true,
+  })
+  releaseSaveA()
+  await assert.rejects(reqA3, { code: "INTERNAL" })
+  await assert.rejects(reqB3, { code: "FORBIDDEN" })
+  assert.deepEqual(revoked3, ["https://race2.example:8443"])
+  assert.equal(heldPatterns3.has("https://race2.example/*"), false)
+
+  // 4. authorizeOrigin throwing inside broker triggers rollback when rollbackPermissionOnFailure=true.
+  const revoked4: string[] = []
+  const harness4 = createMemoryBridgeHarness({
+    brokerOverrides: {
+      authorizeOrigin: async () => {
+        throw new Error("permissions.contains failed")
+      },
+      revokeOriginPermission: async (origin) => {
+        revoked4.push(origin)
+      },
+    },
+  })
+  t.after(() => harness4.close())
+  await assert.rejects(
+    harness4.admin.request("sites.allow", { origin: "https://auth-err.example", rollbackPermissionOnFailure: true }),
+    { code: "INTERNAL" },
+  )
+  assert.deepEqual(revoked4, ["https://auth-err.example"])
+
+  // 5. Split regular + incognito contexts sharing chrome.permissions & chrome.storage.local keys:
+  //    Regular broker A starts saving -> Incognito broker B commits sibling port to :private ->
+  //    Broker A fails & revoker inspects BOTH :regular and :private keys -> shared host permission stays intact.
+  const sharedStorage: Record<string, string[]> = {
+    "bridge:dynamic-origins:v1:regular": [],
+    "bridge:dynamic-origins:v1:private": [],
+  }
+  const sharedPatterns = new Set<string>(["https://split.example/*"])
+  const splitRevoker = async (origin: string) => {
+    const pattern = hostPattern(origin)
+    for (const key of ["bridge:dynamic-origins:v1:regular", "bridge:dynamic-origins:v1:private"] as const) {
+      if (sharedStorage[key].some((item) => hostPattern(item) === pattern)) return
+    }
+    sharedPatterns.delete(pattern)
+  }
+  let markSplitAStarted!: () => void
+  const waitSplitAStarted = new Promise<void>((resolve) => {
+    markSplitAStarted = resolve
+  })
+  let releaseSplitA!: () => void
+  const splitAGate = new Promise<void>((resolve) => {
+    releaseSplitA = resolve
+  })
+  const regularBroker = createMemoryBridgeHarness({
+    brokerOverrides: {
+      authorizeOrigin: async (origin) => sharedPatterns.has(hostPattern(origin)),
+      saveDynamicOrigins: async () => {
+        markSplitAStarted()
+        await splitAGate
+        throw new Error("Regular save failed")
+      },
+      revokeOriginPermission: splitRevoker,
+    },
+  })
+  const incognitoBroker = createMemoryBridgeHarness({
+    brokerOverrides: {
+      authorizeOrigin: async (origin) => sharedPatterns.has(hostPattern(origin)),
+      saveDynamicOrigins: async (origins) => {
+        sharedStorage["bridge:dynamic-origins:v1:private"] = [...origins]
+      },
+      revokeOriginPermission: splitRevoker,
+    },
+  })
+  t.after(() => {
+    regularBroker.close()
+    incognitoBroker.close()
+  })
+  const splitReqA = regularBroker.admin.request("sites.allow", {
+    origin: "https://split.example:8443",
+    rollbackPermissionOnFailure: true,
+  })
+  await waitSplitAStarted
+  assert.deepEqual(
+    await incognitoBroker.admin.request("sites.allow", {
+      origin: "https://split.example:9443",
+      rollbackPermissionOnFailure: true,
+    }),
+    { origin: "https://split.example:9443", added: true },
+  )
+  releaseSplitA()
+  await assert.rejects(splitReqA, { code: "INTERNAL" })
+  assert.equal(sharedPatterns.has("https://split.example/*"), true)
+  assert.deepEqual(sharedStorage["bridge:dynamic-origins:v1:private"], ["https://split.example:9443"])
+
+  // 6. Reverse split-profile interleaving: Incognito pauses inside save -> Regular fails & removes shared
+  //    permission -> Incognito finishes save -> broker re-checks authorizeOrigin -> reverts :private storage
+  //    and rejects with FORBIDDEN so storage and Chrome permission stay consistent.
+  const revStorage: Record<string, string[]> = {
+    "bridge:dynamic-origins:v1:regular": [],
+    "bridge:dynamic-origins:v1:private": [],
+  }
+  const revPatterns = new Set<string>(["https://split-rev.example/*"])
+  const revRevoker = async (origin: string) => {
+    const pattern = hostPattern(origin)
+    for (const key of ["bridge:dynamic-origins:v1:regular", "bridge:dynamic-origins:v1:private"] as const) {
+      if (revStorage[key].some((item) => hostPattern(item) === pattern)) return
+    }
+    revPatterns.delete(pattern)
+  }
+  let markPrivateSaveStarted!: () => void
+  const waitPrivateSaveStarted = new Promise<void>((resolve) => {
+    markPrivateSaveStarted = resolve
+  })
+  let releasePrivateSave!: () => void
+  const privateSaveGate = new Promise<void>((resolve) => {
+    releasePrivateSave = resolve
+  })
+  let privateSaveCount = 0
+  const regularRevBroker = createMemoryBridgeHarness({
+    brokerOverrides: {
+      authorizeOrigin: async (origin) => revPatterns.has(hostPattern(origin)),
+      saveDynamicOrigins: async () => {
+        throw new Error("Regular save failed")
+      },
+      revokeOriginPermission: revRevoker,
+    },
+  })
+  const incognitoRevBroker = createMemoryBridgeHarness({
+    brokerOverrides: {
+      authorizeOrigin: async (origin) => revPatterns.has(hostPattern(origin)),
+      saveDynamicOrigins: async (origins) => {
+        privateSaveCount++
+        if (privateSaveCount === 1) {
+          markPrivateSaveStarted()
+          await privateSaveGate
+        }
+        revStorage["bridge:dynamic-origins:v1:private"] = [...origins]
+      },
+      revokeOriginPermission: revRevoker,
+    },
+  })
+  t.after(() => {
+    regularRevBroker.close()
+    incognitoRevBroker.close()
+  })
+  const privateReq = incognitoRevBroker.admin.request("sites.allow", {
+    origin: "https://split-rev.example:9443",
+    rollbackPermissionOnFailure: true,
+  })
+  await waitPrivateSaveStarted
+  await assert.rejects(
+    regularRevBroker.admin.request("sites.allow", {
+      origin: "https://split-rev.example:8443",
+      rollbackPermissionOnFailure: true,
+    }),
+    { code: "INTERNAL" },
+  )
+  assert.equal(revPatterns.has("https://split-rev.example/*"), false)
+  releasePrivateSave()
+  await assert.rejects(privateReq, { code: "FORBIDDEN" })
+  assert.deepEqual(revStorage["bridge:dynamic-origins:v1:private"], [])
+  assert.deepEqual((await incognitoRevBroker.admin.request("sites.list", {})).dynamicOrigins, [])
+  assert.equal(revPatterns.has("https://split-rev.example/*"), false)
+
+  // 7. Cancellation while saveDynamicOrigins is in flight reverts persisted storage, keeps in-memory
+  //    dynamicOrigins clean, and rolls back the newly granted host permission.
+  let persistedCancel: string[] = []
+  let cancelPermissionHeld = true
+  let markCancelSaveStarted!: () => void
+  const waitCancelSaveStarted = new Promise<void>((resolve) => {
+    markCancelSaveStarted = resolve
+  })
+  let releaseCancelSave!: () => void
+  const cancelSaveGate = new Promise<void>((resolve) => {
+    releaseCancelSave = resolve
+  })
+  let markCancelRemoved!: () => void
+  const waitCancelRemoved = new Promise<void>((resolve) => {
+    markCancelRemoved = resolve
+  })
+  let cancelSaveCalls = 0
+  const cancelHarness = createMemoryBridgeHarness({
+    brokerOverrides: {
+      authorizeOrigin: async () => cancelPermissionHeld,
+      saveDynamicOrigins: async (origins) => {
+        cancelSaveCalls++
+        if (cancelSaveCalls === 1) {
+          markCancelSaveStarted()
+          await cancelSaveGate
+        }
+        persistedCancel = [...origins]
+      },
+      revokeOriginPermission: async () => {
+        cancelPermissionHeld = false
+        markCancelRemoved()
+      },
+    },
+  })
+  t.after(() => cancelHarness.close())
+  const controller = new AbortController()
+  const cancelReq = cancelHarness.admin.request(
+    "sites.allow",
+    { origin: "https://cancel-save.example", rollbackPermissionOnFailure: true },
+    { signal: controller.signal },
+  )
+  await waitCancelSaveStarted
+  controller.abort()
+  await assert.rejects(cancelReq, { code: "CANCELLED" })
+  await new Promise((resolve) => setTimeout(resolve, 10))
+  releaseCancelSave()
+  await waitCancelRemoved
+  assert.deepEqual(persistedCancel, [])
+  assert.deepEqual((await cancelHarness.admin.request("sites.list", {})).dynamicOrigins, [])
+  assert.equal(cancelPermissionHeld, false)
+
+  // 8. Cancellation while the second (post-save) authorizeOrigin check is in flight also reverts storage,
+  //    keeps dynamicOrigins clean, and rolls back the newly granted host permission.
+  let persistedCancel2: string[] = []
+  let cancelPermissionHeld2 = true
+  let authCalls2 = 0
+  let markSecondAuthStarted!: () => void
+  const waitSecondAuthStarted = new Promise<void>((resolve) => {
+    markSecondAuthStarted = resolve
+  })
+  let releaseSecondAuth!: () => void
+  const secondAuthGate = new Promise<void>((resolve) => {
+    releaseSecondAuth = resolve
+  })
+  let markCancelRemoved2!: () => void
+  const waitCancelRemoved2 = new Promise<void>((resolve) => {
+    markCancelRemoved2 = resolve
+  })
+  const cancelHarness2 = createMemoryBridgeHarness({
+    brokerOverrides: {
+      authorizeOrigin: async () => {
+        authCalls2++
+        if (authCalls2 === 2) {
+          markSecondAuthStarted()
+          await secondAuthGate
+        }
+        return cancelPermissionHeld2
+      },
+      saveDynamicOrigins: async (origins) => {
+        persistedCancel2 = [...origins]
+      },
+      revokeOriginPermission: async () => {
+        cancelPermissionHeld2 = false
+        markCancelRemoved2()
+      },
+    },
+  })
+  t.after(() => cancelHarness2.close())
+  const controller2 = new AbortController()
+  const cancelReq2 = cancelHarness2.admin.request(
+    "sites.allow",
+    { origin: "https://cancel-auth2.example", rollbackPermissionOnFailure: true },
+    { signal: controller2.signal },
+  )
+  await waitSecondAuthStarted
+  controller2.abort()
+  await assert.rejects(cancelReq2, { code: "CANCELLED" })
+  await new Promise((resolve) => setTimeout(resolve, 10))
+  releaseSecondAuth()
+  await waitCancelRemoved2
+  assert.deepEqual(persistedCancel2, [])
+  assert.deepEqual((await cancelHarness2.admin.request("sites.list", {})).dynamicOrigins, [])
+  assert.equal(cancelPermissionHeld2, false)
+
+  // 9. clearDynamicOriginsFallback aborts in-flight grantless Native operations on cleared dynamic origins,
+  //    and revokeOriginPatterns(["<all_urls>"]) / revokeAll() also falls back to clearDynamicOrigins on write failure.
+  const dynA = "https://clear-a.example"
+  const dynB = "https://clear-b.example"
+  let clearDisk = [dynA, dynB]
+  let clearHeld = true
+  let clearCount = 0
+  let markNativeStarted!: (sig: AbortSignal) => void
+  const waitNativeStarted = new Promise<AbortSignal>((resolve) => {
+    markNativeStarted = resolve
+  })
+  let releaseNative!: () => void
+  const nativeGate = new Promise<void>((resolve) => {
+    releaseNative = resolve
+  })
+  let nativeActed = false
+  const nativeFallbackHarness = createMemoryBridgeHarness({
+    brokerOverrides: {
+      loadDynamicOrigins: async () => clearDisk,
+      saveDynamicOrigins: async () => {
+        throw new Error("Simulated storage.set failure")
+      },
+      clearDynamicOrigins: async () => {
+        clearDisk = []
+        clearCount++
+      },
+      authorizeOrigin: async () => clearHeld,
+      activeTab: async () => 9,
+      preparePage: async () => "doc-dyn-clear",
+      nativeHosts: { "com.example.clear": ["page.click", "page.read"] },
+    },
+  })
+  t.after(() => nativeFallbackHarness.close())
+  nativeFallbackHarness.attachAgent(
+    {
+      read: () => ({ title: "Dyn B", url: `${dynB}/`, selection: "" }),
+      action: async (act, signal) => {
+        assert(signal)
+        markNativeStarted(signal)
+        await nativeGate
+        if (!signal.aborted) nativeActed = true
+        return { accepted: true, action: act.action }
+      },
+    },
+    {
+      url: `${dynB}/`,
+      origin: dynB,
+      documentId: "doc-dyn-clear",
+      documentLifecycle: "active",
+      frameId: 0,
+      tab: { id: 9, incognito: false },
+    },
+  )
+  const nativePort = createMemoryPortPair()
+  nativeFallbackHarness.broker.attachNative(nativePort.server, "com.example.clear")
+  const nativeClient = createClient({ connect: () => nativePort.client, timeoutMs: 2_000 })
+  t.after(() => nativeClient.close())
+  const pendingNative = nativeClient.request("page.click", { x: 10, y: 10 })
+  const nativeSignal = await waitNativeStarted
+  await nativeFallbackHarness.admin.request("sites.revoke", { origin: dynA })
+  assert.equal(clearCount, 1)
+  assert.deepEqual(clearDisk, [])
+  assert.equal(nativeSignal.aborted, true, "clearDynamicOriginsFallback must abort in-flight Native operations")
+  releaseNative()
+  await assert.rejects(pendingNative, { code: "NOT_AUTHORIZED" })
+  assert.equal(nativeActed, false)
+
+  // revokeOriginPatterns(["<all_urls>"]) -> revokeAll() falls back to clearDynamicOrigins on storage.set failure.
+  clearDisk = [dynA]
+  clearCount = 0
+  clearHeld = true
+  const revokeAllHarness = createMemoryBridgeHarness({
+    brokerOverrides: {
+      loadDynamicOrigins: async () => clearDisk,
+      saveDynamicOrigins: async () => {
+        throw new Error("Simulated storage.set failure during revokeAll")
+      },
+      clearDynamicOrigins: async () => {
+        clearDisk = []
+        clearCount++
+      },
+      authorizeOrigin: async () => clearHeld,
+    },
+  })
+  t.after(() => revokeAllHarness.close())
+  assert.deepEqual((await revokeAllHarness.admin.request("sites.list", {})).dynamicOrigins, [dynA])
+  clearHeld = false
+  await revokeAllHarness.broker.revokeOriginPatterns(["<all_urls>"])
+  assert.equal(clearCount, 1)
+  assert.deepEqual(clearDisk, [])
+  clearHeld = true
+  const restartedAfterRevokeAll = createMemoryBridgeHarness({
+    brokerOverrides: {
+      loadDynamicOrigins: async () => clearDisk,
+      authorizeOrigin: async () => clearHeld,
+    },
+  })
+  t.after(() => restartedAfterRevokeAll.close())
+  assert.deepEqual((await restartedAfterRevokeAll.admin.request("sites.list", {})).dynamicOrigins, [])
+
+  // 10. Cold-start revocation paths:
+  //     (a) <all_urls> revocation arriving before loadDynamicOrigins resolves still clears persisted origins;
+  //     (b) cold-start pruning saveDynamicOrigins failure falls back to clearDynamicOrigins instead of poisoning `ready`.
+  let coldDisk1 = [dynA]
+  let coldClear1 = 0
+  let releaseColdLoad!: () => void
+  const coldLoadGate = new Promise<void>((resolve) => {
+    releaseColdLoad = resolve
+  })
+  let coldHeld1 = false
+  const coldHarness1 = createMemoryBridgeHarness({
+    brokerOverrides: {
+      loadDynamicOrigins: async () => {
+        await coldLoadGate
+        return coldDisk1
+      },
+      saveDynamicOrigins: async () => {
+        throw new Error("Simulated cold-start storage.set failure")
+      },
+      clearDynamicOrigins: async () => {
+        coldDisk1 = []
+        coldClear1++
+      },
+      authorizeOrigin: async () => coldHeld1,
+    },
+  })
+  t.after(() => coldHarness1.close())
+  const pendingColdRevoke = coldHarness1.broker.revokeOriginPatterns(["<all_urls>"])
+  releaseColdLoad()
+  await pendingColdRevoke
+  assert.equal(coldClear1, 1)
+  assert.deepEqual(coldDisk1, [])
+  coldHeld1 = true
+  const restartedCold1 = createMemoryBridgeHarness({
+    brokerOverrides: {
+      loadDynamicOrigins: async () => coldDisk1,
+      authorizeOrigin: async () => coldHeld1,
+    },
+  })
+  t.after(() => restartedCold1.close())
+  assert.deepEqual((await restartedCold1.admin.request("sites.list", {})).dynamicOrigins, [])
+
+  let coldDisk2 = [dynA]
+  let coldClear2 = 0
+  let coldHeld2 = false
+  const coldHarness2 = createMemoryBridgeHarness({
+    brokerOverrides: {
+      loadDynamicOrigins: async () => coldDisk2,
+      saveDynamicOrigins: async () => {
+        throw new Error("Simulated cold-start prune write failure")
+      },
+      clearDynamicOrigins: async () => {
+        coldDisk2 = []
+        coldClear2++
+      },
+      authorizeOrigin: async () => coldHeld2,
+    },
+  })
+  t.after(() => coldHarness2.close())
+  assert.deepEqual((await coldHarness2.admin.request("sites.list", {})).dynamicOrigins, [])
+  assert.equal(coldClear2, 1)
+  assert.deepEqual(coldDisk2, [])
+  coldHeld2 = true
+  const restartedCold2 = createMemoryBridgeHarness({
+    brokerOverrides: {
+      loadDynamicOrigins: async () => coldDisk2,
+      authorizeOrigin: async () => coldHeld2,
+    },
+  })
+  t.after(() => restartedCold2.close())
+  assert.deepEqual((await restartedCold2.admin.request("sites.list", {})).dynamicOrigins, [])
 })

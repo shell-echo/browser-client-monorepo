@@ -1,4 +1,5 @@
 import {
+  browserOriginMatchPattern,
   browserSnapshotLimits,
   browserTabsLimits,
   editorCapabilities,
@@ -94,7 +95,10 @@ export interface BrokerOptions {
   navigatePage?(tabId: number, url: string): Promise<void>
   loadDynamicOrigins?(): Promise<unknown>
   saveDynamicOrigins?(origins: string[]): Promise<void>
+  /** Optional fallback invoked to erase persisted dynamic origins if a revert or revocation write fails. */
+  clearDynamicOrigins?(): Promise<void>
   revokeOriginPermission?(origin: string): Promise<void>
+  withSiteLock?<T>(action: () => Promise<T>): Promise<T>
   listTabs?(): Promise<
     Array<{ tabId: number; url?: string; pendingUrl?: string; title?: string; active: boolean; windowId?: number }>
   >
@@ -181,21 +185,31 @@ export function createBroker(options: BrokerOptions) {
   let revokedDuringLoad = false
   const ready = (async () => {
     const rawDynamic = options.loadDynamicOrigins ? await options.loadDynamicOrigins() : undefined
-    if (!revokedDuringLoad && Array.isArray(rawDynamic)) {
-      let pruned = false
-      for (const item of rawDynamic) {
-        if (dynamicOrigins.size >= browserTabsLimits.maxDynamicOrigins) {
-          pruned = true
-          break
+    if (Array.isArray(rawDynamic)) {
+      if (revokedDuringLoad) {
+        if (rawDynamic.length > 0) dynamicOriginsDirty = true
+      } else {
+        let pruned = false
+        for (const item of rawDynamic) {
+          if (dynamicOrigins.size >= browserTabsLimits.maxDynamicOrigins) {
+            pruned = true
+            break
+          }
+          if (isBrowserDynamicOrigin(item) && !options.policy.origins.includes(item) && !dynamicOrigins.has(item)) {
+            if (await options.authorizeOrigin(item)) dynamicOrigins.add(item)
+            else pruned = true
+          } else {
+            pruned = true
+          }
         }
-        if (isBrowserDynamicOrigin(item) && !options.policy.origins.includes(item) && !dynamicOrigins.has(item)) {
-          if (await options.authorizeOrigin(item)) dynamicOrigins.add(item)
-          else pruned = true
-        } else {
-          pruned = true
+        if (pruned && options.saveDynamicOrigins) {
+          try {
+            await options.saveDynamicOrigins([...dynamicOrigins])
+          } catch {
+            if (!(await clearDynamicOriginsFallback())) dynamicOriginsDirty = true
+          }
         }
       }
-      if (pruned && options.saveDynamicOrigins) await options.saveDynamicOrigins([...dynamicOrigins])
     }
     const value = await options.loadGrants()
     if (value !== undefined) {
@@ -223,6 +237,40 @@ export function createBroker(options: BrokerOptions) {
   }
   function liveDynamicOrigins() {
     return [...dynamicOrigins].filter((origin) => !revokedDynamicOrigins.has(origin))
+  }
+  async function clearDynamicOriginsFallback(): Promise<boolean> {
+    if (!options.clearDynamicOrigins) return false
+    try {
+      await options.clearDynamicOrigins()
+      const cleared = new Set([...dynamicOrigins].filter((origin) => !options.policy.origins.includes(origin)))
+      dynamicOrigins.clear()
+      revokedDynamicOrigins.clear()
+      dynamicOriginsDirty = false
+      if (cleared.size > 0) {
+        // Always cancel in-flight Native/UI/Web operations and editor approvals for cleared
+        // dynamic origins even when no Web grant exists (e.g., Native sessions).
+        for (const approval of editorApprovals.values()) {
+          if (cleared.has(approval.session.identity.origin))
+            approval.finish(new BridgeError("NOT_AUTHORIZED", "Dynamic origins were cleared to persist revocation"))
+        }
+        abortOpsForPredicate((op) => opMatchesOrigin(op, (candidate) => cleared.has(candidate)), "NOT_AUTHORIZED")
+        for (const session of [...sessions]) {
+          if (session.identity.kind === "web" && cleared.has(session.identity.origin)) session.dispose()
+        }
+        const affected = grants.filter((g) => cleared.has(g.origin))
+        if (affected.length > 0) {
+          for (const g of affected) revokedGrantIds.add(g.id)
+          revokeEpoch++
+          const nextGrants = grants.filter((g) => !revokedGrantIds.has(g.id))
+          await persistRevocation(nextGrants, paused).catch(() => {})
+        }
+      }
+      grantRevision++
+      changed("access")
+      return true
+    } catch {
+      return false
+    }
   }
   async function persist(receipts = liveGrants(), pausedState = paused) {
     const value = { version: 1, ...(pausedState ? { paused: true } : {}), grants: receipts }
@@ -622,28 +670,9 @@ export function createBroker(options: BrokerOptions) {
         assertAuthorized()
         return { ...fallbackObs, screenshotSuppressedReason: "unavailable" as const }
       }
-      const beforeCapture = await requestAgent(
-        agent,
-        { v: VERSION, kind: "agent.observe", id: crypto.randomUUID() },
-        decodeAgentObservation,
-        op.signal,
-      )
-      assertAuthorized()
-      if (beforeCapture.sensitiveFields) {
-        const sensitiveObs =
-          params.includeSnapshot === true
-            ? await requestAgent(
-                agent,
-                { v: VERSION, kind: "agent.observe", id: crypto.randomUUID(), ...snapshotOpts },
-                decodeAgentObservation,
-                op.signal,
-              )
-            : beforeCapture
-        assertAuthorized()
-        return { ...sensitiveObs, screenshotSuppressedReason: "sensitive-fields" as const }
-      }
-      if (agents.get(agentKey(tabId, agent.identity.documentId)) !== agent)
-        fail("FORBIDDEN", "The approved page navigated during observation")
+      // Reuse the pre-capture observation already fetched above (no async gap between checks),
+      // while keeping the post-capture observation to verify sensitivity, origin, and viewport stability.
+      const beforeCapture = observation
       let latestObservation = beforeCapture
       try {
         const screenshot = await options.capturePage(tabId, { signal: op.signal, assertAuthorized })
@@ -1455,94 +1484,196 @@ export function createBroker(options: BrokerOptions) {
         return { staticOrigins: [...options.policy.origins], dynamicOrigins: [...dynamicOrigins] }
       case "sites.allow":
         requireUI(session)
-        return serial(async () => {
-          if (signal.aborted) fail("CANCELLED", "Request cancelled")
-          const origin = String(params.origin)
-          if (!isBrowserDynamicOrigin(origin)) fail("INVALID_INPUT", "Invalid site origin")
-          if (!(await options.authorizeOrigin(origin)))
-            fail("FORBIDDEN", "Grant browser host permission for this site before enabling it")
-          if (signal.aborted) fail("CANCELLED", "Request cancelled")
-          if (options.policy.origins.includes(origin) || (dynamicOrigins.has(origin) && !revokedDynamicOrigins.has(origin)))
-            return { origin, added: false }
-          const next = [...new Set([...liveDynamicOrigins(), origin])]
-          if (next.length > browserTabsLimits.maxDynamicOrigins) fail("BUSY", "Revoke an existing dynamic site origin first")
-          await options.saveDynamicOrigins?.(next)
-          for (const stale of [...revokedDynamicOrigins]) dynamicOrigins.delete(stale)
-          revokedDynamicOrigins.clear()
-          pendingPermissionRevokes.delete(origin)
-          dynamicOriginsDirty = false
-          dynamicOrigins.add(origin)
-          grantRevision++
-          changed("access")
-          return { origin, added: true }
-        })
+        return serial(() =>
+          (options.withSiteLock ?? ((action) => action()))(async () => {
+            const origin = String(params.origin)
+            const rollbackOnFailure = params.rollbackPermissionOnFailure === true
+            if (!isBrowserDynamicOrigin(origin)) fail("INVALID_INPUT", "Invalid site origin")
+            // Compensate inside the broker's serialized queue (and optional cross-context lock)
+            // so concurrent UI pages cannot interleave sites.allow and chrome.permissions.remove.
+            // Never exclude `origin` itself from liveDynamicOrigins: an already-committed duplicate
+            // origin must not lose its host permission if a second sites.allow attempt fails.
+            const rollbackIfUnshared = async (): Promise<boolean> => {
+              if (!rollbackOnFailure || !options.revokeOriginPermission) return false
+              const pattern = browserOriginMatchPattern(origin)
+              const shared = [...options.policy.origins, ...liveDynamicOrigins()].some((item) => {
+                try {
+                  return browserOriginMatchPattern(item) === pattern
+                } catch {
+                  return false
+                }
+              })
+              if (shared) return false
+              try {
+                await options.revokeOriginPermission(origin)
+                return true
+              } catch {
+                return false
+              }
+            }
+            if (signal.aborted) {
+              await rollbackIfUnshared()
+              fail("CANCELLED", "Request cancelled")
+            }
+            let authorized: boolean
+            try {
+              authorized = await options.authorizeOrigin(origin)
+            } catch (error) {
+              await rollbackIfUnshared()
+              throw error
+            }
+            if (!authorized) fail("FORBIDDEN", "Grant browser host permission for this site before enabling it")
+            if (signal.aborted) {
+              await rollbackIfUnshared()
+              fail("CANCELLED", "Request cancelled")
+            }
+            if (options.policy.origins.includes(origin) || (dynamicOrigins.has(origin) && !revokedDynamicOrigins.has(origin)))
+              return { origin, added: false }
+            const previousDynamic = liveDynamicOrigins()
+            const next = [...new Set([...previousDynamic, origin])]
+            if (next.length > browserTabsLimits.maxDynamicOrigins) {
+              await rollbackIfUnshared()
+              fail("BUSY", "Revoke an existing dynamic site origin first")
+            }
+            const revertDynamicSave = async (): Promise<boolean> => {
+              if (!options.saveDynamicOrigins) return true
+              try {
+                await options.saveDynamicOrigins(previousDynamic)
+                return true
+              } catch {
+                // Security beats convenience: fall back to clearing persisted dynamic origins
+                // so a cancelled origin cannot stay on disk and resurrect if the host is re-granted.
+                return clearDynamicOriginsFallback()
+              }
+            }
+            const finalizeCommittedOrigin = () => {
+              for (const stale of [...revokedDynamicOrigins]) dynamicOrigins.delete(stale)
+              revokedDynamicOrigins.clear()
+              pendingPermissionRevokes.delete(origin)
+              dynamicOriginsDirty = false
+              dynamicOrigins.add(origin)
+              grantRevision++
+              changed("access")
+            }
+            const undoAfterSave = async (revokePermission: boolean) => {
+              const reverted = await revertDynamicSave()
+              if (revokePermission) await rollbackIfUnshared()
+              if (!reverted) {
+                const permissionStillHeld = await options.authorizeOrigin(origin).catch(() => true)
+                if (!permissionStillHeld) {
+                  // Host permission is confirmed gone, so startup loadDynamicOrigins will prune the stale entry.
+                  revokedDynamicOrigins.add(origin)
+                  dynamicOriginsDirty = true
+                } else {
+                  // Storage already durably holds `next` and Chrome host permission remains held
+                  // (preexisting or shared across ports/profiles). Keep live state aligned with
+                  // durable storage so UI and restarts never diverge into a hidden ghost grant.
+                  finalizeCommittedOrigin()
+                }
+              }
+            }
+            try {
+              await options.saveDynamicOrigins?.(next)
+            } catch (error) {
+              await rollbackIfUnshared()
+              throw error
+            }
+            if (signal.aborted) {
+              await undoAfterSave(true)
+              fail("CANCELLED", "Request cancelled")
+            }
+            // Re-check host permission after persistence so split regular/incognito rollbacks
+            // cannot leave a committed origin without its underlying Chrome host permission.
+            let stillAuthorized: boolean
+            try {
+              stillAuthorized = await options.authorizeOrigin(origin)
+            } catch (error) {
+              await undoAfterSave(true)
+              throw error
+            }
+            if (signal.aborted) {
+              await undoAfterSave(true)
+              fail("CANCELLED", "Request cancelled")
+            }
+            if (!stillAuthorized) {
+              await undoAfterSave(false)
+              fail("FORBIDDEN", "Browser host permission was removed while enabling this site")
+            }
+            finalizeCommittedOrigin()
+            return { origin, added: true }
+          }),
+        )
       case "sites.revoke":
         requireUI(session)
-        return serial(async () => {
-          if (signal.aborted) fail("CANCELLED", "Request cancelled")
-          const origin = String(params.origin)
-          if (options.policy.origins.includes(origin))
-            fail("FORBIDDEN", "Static origins configured in bridge-policy.ts cannot be revoked dynamically")
-          const wasDynamic = dynamicOrigins.has(origin)
-          const hadPendingPermRevoke = pendingPermissionRevokes.has(origin)
-          if (wasDynamic) {
-            revokedDynamicOrigins.add(origin)
-            // Record pending host-permission removal immediately so another site's successful saveDynamicOrigins
-            // cannot erase the need to revoke Chrome host permission for this origin.
-            if (options.revokeOriginPermission) pendingPermissionRevokes.add(origin)
-          }
-          const affectedGrants = grants.filter((g) => g.origin === origin)
-          const affectedKeys = new Set(affectedGrants.map((g) => g.key))
-          for (const g of affectedGrants) revokedGrantIds.add(g.id)
-          for (const approval of editorApprovals.values())
-            if (affectedKeys.has(approval.session.identity.key) || approval.session.identity.origin === origin)
-              approval.finish(new BridgeError("NOT_AUTHORIZED", "Site permission was revoked"))
-          abortOpsForPredicate(
-            (op) => affectedKeys.has(op.session.identity.key) || opMatchesOrigin(op, (candidate) => candidate === origin),
-            "NOT_AUTHORIZED",
-          )
-          const needsDynamicPersist = wasDynamic || revokedDynamicOrigins.has(origin) || dynamicOriginsDirty
-          if (needsDynamicPersist) {
-            const nextDynamic = liveDynamicOrigins()
-            if (options.saveDynamicOrigins) {
-              try {
-                await options.saveDynamicOrigins(nextDynamic)
+        return serial(() =>
+          (options.withSiteLock ?? ((action) => action()))(async () => {
+            if (signal.aborted) fail("CANCELLED", "Request cancelled")
+            const origin = String(params.origin)
+            if (options.policy.origins.includes(origin))
+              fail("FORBIDDEN", "Static origins configured in bridge-policy.ts cannot be revoked dynamically")
+            const wasDynamic = dynamicOrigins.has(origin)
+            const hadPendingPermRevoke = pendingPermissionRevokes.has(origin)
+            if (wasDynamic) {
+              revokedDynamicOrigins.add(origin)
+              // Record pending host-permission removal immediately so another site's successful saveDynamicOrigins
+              // cannot erase the need to revoke Chrome host permission for this origin.
+              if (options.revokeOriginPermission) pendingPermissionRevokes.add(origin)
+            }
+            const affectedGrants = grants.filter((g) => g.origin === origin)
+            const affectedKeys = new Set(affectedGrants.map((g) => g.key))
+            for (const g of affectedGrants) revokedGrantIds.add(g.id)
+            for (const approval of editorApprovals.values())
+              if (affectedKeys.has(approval.session.identity.key) || approval.session.identity.origin === origin)
+                approval.finish(new BridgeError("NOT_AUTHORIZED", "Site permission was revoked"))
+            abortOpsForPredicate(
+              (op) => affectedKeys.has(op.session.identity.key) || opMatchesOrigin(op, (candidate) => candidate === origin),
+              "NOT_AUTHORIZED",
+            )
+            const needsDynamicPersist = wasDynamic || revokedDynamicOrigins.has(origin) || dynamicOriginsDirty
+            if (needsDynamicPersist) {
+              const nextDynamic = liveDynamicOrigins()
+              if (options.saveDynamicOrigins) {
+                try {
+                  await options.saveDynamicOrigins(nextDynamic)
+                  for (const stale of [...revokedDynamicOrigins]) dynamicOrigins.delete(stale)
+                  revokedDynamicOrigins.clear()
+                  dynamicOriginsDirty = false
+                } catch (error) {
+                  if (!(await clearDynamicOriginsFallback())) {
+                    dynamicOriginsDirty = true
+                    grantRevision++
+                    changed("access")
+                    throw error
+                  }
+                }
+              } else {
                 for (const stale of [...revokedDynamicOrigins]) dynamicOrigins.delete(stale)
                 revokedDynamicOrigins.clear()
                 dynamicOriginsDirty = false
+              }
+            }
+            if (affectedGrants.length > 0 || persistenceDirty) {
+              const nextGrants = grants.filter((g) => g.origin !== origin && !revokedGrantIds.has(g.id))
+              await persistRevocation(nextGrants, paused)
+            }
+            if ((wasDynamic || hadPendingPermRevoke) && options.revokeOriginPermission) {
+              try {
+                await options.revokeOriginPermission(origin)
+                pendingPermissionRevokes.delete(origin)
               } catch (error) {
-                dynamicOriginsDirty = true
+                pendingPermissionRevokes.add(origin)
                 grantRevision++
                 changed("access")
                 throw error
               }
-            } else {
-              for (const stale of [...revokedDynamicOrigins]) dynamicOrigins.delete(stale)
-              revokedDynamicOrigins.clear()
-              dynamicOriginsDirty = false
             }
-          }
-          if (affectedGrants.length > 0 || persistenceDirty) {
-            const nextGrants = grants.filter((g) => g.origin !== origin && !revokedGrantIds.has(g.id))
-            await persistRevocation(nextGrants, paused)
-          }
-          if ((wasDynamic || hadPendingPermRevoke) && options.revokeOriginPermission) {
-            try {
-              await options.revokeOriginPermission(origin)
-              pendingPermissionRevokes.delete(origin)
-            } catch (error) {
-              pendingPermissionRevokes.add(origin)
+            if (wasDynamic || hadPendingPermRevoke || affectedGrants.length > 0) {
               grantRevision++
               changed("access")
-              throw error
             }
-          }
-          if (wasDynamic || hadPendingPermRevoke || affectedGrants.length > 0) {
-            grantRevision++
-            changed("access")
-          }
-          return { origin, removed: wasDynamic || hadPendingPermRevoke }
-        })
+            return { origin, removed: wasDynamic || hadPendingPermRevoke }
+          }),
+        )
       case "control.state": {
         requireUI(session)
         let web = 0
@@ -2014,10 +2145,12 @@ export function createBroker(options: BrokerOptions) {
               revokedDynamicOrigins.clear()
               dynamicOriginsDirty = false
             } catch (error) {
-              dynamicOriginsDirty = true
-              grantRevision++
-              changed("access")
-              throw error
+              if (!(await clearDynamicOriginsFallback())) {
+                dynamicOriginsDirty = true
+                grantRevision++
+                changed("access")
+                throw error
+              }
             }
           } else {
             for (const stale of [...revokedDynamicOrigins]) dynamicOrigins.delete(stale)
@@ -2080,10 +2213,12 @@ export function createBroker(options: BrokerOptions) {
             revokedDynamicOrigins.clear()
             dynamicOriginsDirty = false
           } catch (error) {
-            dynamicOriginsDirty = true
-            grantRevision++
-            changed("access")
-            throw error
+            if (!(await clearDynamicOriginsFallback())) {
+              dynamicOriginsDirty = true
+              grantRevision++
+              changed("access")
+              throw error
+            }
           }
         } else {
           for (const stale of [...revokedDynamicOrigins]) dynamicOrigins.delete(stale)

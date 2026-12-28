@@ -44,6 +44,8 @@ patchedDependencies:
 # Keep transitive tooling dependencies on the first upstream releases that
 # contain the fixes reported by the dependency audit. The minimatch selector
 # is limited to the v10 range; older v3 consumers retain their compatible API.
+# See docs/security.md for per-entry scope and exit criteria across overrides,
+# peer relaxations, and minimumReleaseAgeExclude.
 overrides:
   "cross-spawn@^7.0.0": 7.1.2
   "css-what@^6.1.0": 8.1.0

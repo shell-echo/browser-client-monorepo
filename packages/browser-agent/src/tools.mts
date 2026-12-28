@@ -37,6 +37,7 @@ export interface BrowserAgentJsonSchema {
   properties: Record<string, Record<string, unknown>>
   required?: readonly string[]
   not?: Record<string, unknown>
+  oneOf?: readonly Record<string, unknown>[]
   additionalProperties: false
 }
 
@@ -172,6 +173,10 @@ const clickSchema = deepFreeze({
     target: elementTargetSchema,
     confirm: { type: "boolean", description: "Required for submit, send, purchase, delete and other high-impact controls." },
   },
+  oneOf: [
+    { required: ["x", "y"], not: { required: ["target"] } },
+    { required: ["target"], not: { anyOf: [{ required: ["x"] }, { required: ["y"] }] } },
+  ],
   additionalProperties: false,
 } satisfies BrowserAgentJsonSchema)
 const scrollSchema = Object.freeze({
@@ -224,8 +229,10 @@ const keypressSchema = Object.freeze({
   required: ["key"],
   additionalProperties: false,
 } satisfies BrowserAgentJsonSchema)
+// Lexical URL pre-filter shared by navigate and tabs.open schemas; runtime
+// isBrowserNavigationUrl() additionally enforces WHATWG URL host/IPv6 semantics.
 const NAVIGATION_URL_PATTERN =
-  "^[Hh][Tt][Tt][Pp][Ss]?://(?:\\[[0-9A-Fa-f:.]+\\]|[^\\x00-\\x20\\x7f@\\\\/?#:]+)(?::(?:[1-9][0-9]{0,3}|[1-5][0-9]{4}|6[0-4][0-9]{3}|65[0-4][0-9]{2}|655[0-2][0-9]|6553[0-5]))?(?:[/?#][^\\x00-\\x20\\x7f]*)?$"
+  "^[Hh][Tt][Tt][Pp][Ss]?://(?:\\[[0-9A-Fa-f:.]+\\]|[^\\s\\x00-\\x1f\\x7f-\\x9f@\\\\/?#:]+)(?::(?:[1-9][0-9]{0,3}|[1-5][0-9]{4}|6[0-4][0-9]{3}|65[0-4][0-9]{2}|655[0-2][0-9]|6553[0-5]))?(?:[/?#][^\\s\\x00-\\x1f\\x7f-\\x9f]*)?$"
 
 const navigateSchema = deepFreeze({
   type: "object",
@@ -236,7 +243,7 @@ const navigateSchema = deepFreeze({
       maxLength: browserActionLimits.navigationUrlLength,
       pattern: NAVIGATION_URL_PATTERN,
       description:
-        "An HTTP or HTTPS URL without embedded credentials, ASCII whitespace/control characters, or port 0 / leading-zero ports (up to 2048 UTF-16 code units).",
+        "An HTTP or HTTPS URL without embedded credentials, whitespace/control characters, empty ports, or port 0 / leading-zero ports (up to 2048 UTF-16 code units).",
     },
     confirm: {
       type: "boolean",
@@ -259,8 +266,8 @@ const waitSchema = deepFreeze({
       type: "string",
       minLength: 1,
       maxLength: browserSnapshotLimits.maxWaitTextLength,
-      pattern: "^[^\\u0000]*$",
-      description: "Non-empty visible text to wait for when kind='text' (up to 200 UTF-16 code units).",
+      pattern: "^(?=[\\s\\S]*\\S)[^\\u0000]*$",
+      description: "Non-empty, non-whitespace visible text to wait for when kind='text' (up to 200 UTF-16 code units).",
     },
     present: {
       type: "boolean",
@@ -293,6 +300,18 @@ const waitSchema = deepFreeze({
     },
   },
   required: ["kind"],
+  oneOf: [
+    {
+      properties: { kind: { const: "text" } },
+      required: ["kind", "text"],
+      not: { anyOf: [{ required: ["snapshotId"] }, { required: ["ref"] }, { required: ["state"] }] },
+    },
+    {
+      properties: { kind: { const: "ref" } },
+      required: ["kind", "snapshotId", "ref", "state"],
+      not: { anyOf: [{ required: ["text"] }, { required: ["present"] }] },
+    },
+  ],
   additionalProperties: false,
 } satisfies BrowserAgentJsonSchema)
 const referenceSchema = deepFreeze({
@@ -374,7 +393,7 @@ const tabsOpenSchema = Object.freeze({
       maxLength: browserActionLimits.navigationUrlLength,
       pattern: NAVIGATION_URL_PATTERN,
       description:
-        "HTTP or HTTPS URL within an allowed origin (no credentials, ASCII control/space, or port 0 / leading-zero ports). Web sessions are restricted to their approved origin; new tabs do not inherit grants.",
+        "HTTP or HTTPS URL within an allowed origin (no credentials, whitespace/control characters, empty ports, or port 0 / leading-zero ports). Web sessions are restricted to their approved origin; new tabs do not inherit grants.",
     },
     active: {
       type: "boolean",
@@ -670,10 +689,20 @@ export function createMcpBrowserAgentTools(options?: BrowserAgentToolFilterOptio
   }))
 }
 
+function toOpenAiParameters(schema: BrowserAgentJsonSchema): BrowserAgentJsonSchema {
+  // OpenAI function calling rejects top-level JSON Schema combinators (`oneOf`, `not`).
+  // Preserve `type: "object"`, `properties`, `required`, and `additionalProperties: false`
+  // while runtime `validateInput()` continues enforcing exact mutual exclusion.
+  const copy = structuredClone(schema)
+  delete copy.oneOf
+  delete copy.not
+  return copy
+}
+
 export function createOpenAiBrowserAgentTools(options?: BrowserAgentToolFilterOptions): readonly OpenAiBrowserAgentTool[] {
   return filteredDefinitions(options).map(({ name, description, inputSchema }) => ({
     type: "function",
-    function: { name, description, parameters: structuredClone(inputSchema) },
+    function: { name, description, parameters: toOpenAiParameters(inputSchema) },
   }))
 }
 

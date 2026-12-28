@@ -239,7 +239,7 @@ export interface Methods {
   "tabs.focus": { params: { tabId: number }; result: BrowserTabFocusResult }
   "tabs.open": { params: { url: string; active?: boolean; confirm?: boolean }; result: BrowserTabOpenResult }
   "sites.list": { params: Record<string, never>; result: BrowserSiteOriginsResult }
-  "sites.allow": { params: { origin: string }; result: BrowserSiteAllowResult }
+  "sites.allow": { params: { origin: string; rollbackPermissionOnFailure?: boolean }; result: BrowserSiteAllowResult }
   "sites.revoke": { params: { origin: string }; result: BrowserSiteRevokeResult }
   "control.state": { params: Record<string, never>; result: BrowserControlState }
   "control.pause": { params: { paused: boolean }; result: BrowserControlPauseResult }
@@ -450,6 +450,11 @@ export function decodeIncoming(value: unknown): Incoming {
         (p.confirm === undefined || typeof p.confirm === "boolean")
       break
     case "sites.allow":
+      valid =
+        exact(p, ["origin", "rollbackPermissionOnFailure"]) &&
+        isBrowserDynamicOrigin(p.origin) &&
+        (p.rollbackPermissionOnFailure === undefined || typeof p.rollbackPermissionOnFailure === "boolean")
+      break
     case "sites.revoke":
       valid = exact(p, ["origin"]) && isBrowserDynamicOrigin(p.origin)
       break

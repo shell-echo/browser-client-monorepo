@@ -6,6 +6,97 @@ import { join } from "node:path"
 import { tmpdir } from "node:os"
 import { assertCompatible } from "../check-extension-compat.mts"
 import { assetPath, checkExtension } from "../check-extension.mts"
+import { crxWorkerUrlPlugin, transformCrxWorkerUrl } from "../lib/app-runtime.mts"
+
+test("CRX worker URL patch enforces 3-state contract (legacy rewrite, upstream fix passthrough, unrecognized mutation fails) (E-04)", () => {
+  const plugin = crxWorkerUrlPlugin()
+  assert.equal(plugin.name, "browser-client:crx-worker-url")
+  assert.equal(plugin.apply, "serve")
+
+  // Unrelated modules pass through untouched.
+  assert.equal(transformCrxWorkerUrl('url.protocol = "http:";', "/src/main.tsx"), undefined)
+
+  // State 1: Legacy CRXJS client-worker snippet is rewritten cleanly.
+  const legacyCode = [
+    "function handle(req) {",
+    "  const url = new URL(req.url);",
+    "  const requestHeaders = new Headers(req.headers);",
+    '  url.protocol = "http" + ":";',
+    '  url.host = "localhost";',
+    '  url.port = "5174";',
+    "  return { url, requestHeaders };",
+    "}",
+  ].join("\n")
+  const rewritten = transformCrxWorkerUrl(legacyCode, "/@crx/client-worker?v=123")
+  assert(rewritten && typeof rewritten.code === "string")
+  assert(rewritten.code.includes('new URL(`${parsedUrl.pathname}${parsedUrl.search}`, `${"http"}://localhost:${"5174"}`)'))
+  assert.equal(/\burl\.protocol\s*=/.test(rewritten.code), false)
+
+  // State 1b: Existing `parsedUrl` identifier in the same scope does not cause a redeclaration SyntaxError,
+  // and multiple legacy blocks across different scopes are rewritten into valid executable JavaScript.
+  const shadowedScopeCode = [
+    'const parsedUrl = "existing";',
+    "const url = new URL(req.url);",
+    "const requestHeaders = new Headers(req.headers);",
+    'url.protocol = "http" + ":";',
+    'url.host = "localhost";',
+    'url.port = "5174";',
+    "return { parsedUrl, href: url.href };",
+  ].join("\n")
+  const rewrittenShadowed = transformCrxWorkerUrl(shadowedScopeCode, "/@crx/client-worker")
+  assert(rewrittenShadowed && typeof rewrittenShadowed.code === "string")
+  const evaluated = new Function("req", rewrittenShadowed.code)({
+    url: "chrome-extension://abcdefghijklmnop/src/main.tsx?t=1",
+    headers: {},
+  }) as { parsedUrl: string; href: string }
+  assert.equal(evaluated.parsedUrl, "existing")
+  assert.equal(evaluated.href, "http://localhost:5174/src/main.tsx?t=1")
+
+  const multiScopeCode = [
+    legacyCode,
+    "const url = new URL(req.url);",
+    "const requestHeaders = new Headers(req.headers);",
+    "url.protocol = 'https' + \":\";",
+    'url.host = "localhost";',
+    "url.port = '5174';",
+  ].join("\n")
+  const rewrittenMulti = transformCrxWorkerUrl(multiScopeCode, "/@crx/client-worker")
+  assert(rewrittenMulti && typeof rewrittenMulti.code === "string")
+  assert.equal((rewrittenMulti.code.match(/\(\(parsedUrl\) => new URL\(/g) ?? []).length, 2)
+  assert.equal(/\burl\.protocol\s*=/.test(rewrittenMulti.code), false)
+
+  // State 2: Upstream native fix (no protocol assignment, even with comments, comparisons, regexes, or template literals) passes through.
+  const upstreamFixed = [
+    "function handle(req) {",
+    "  // url.protocol = old",
+    "  /* url.protocol = old */",
+    "  const marker = /x.protocol =/;",
+    `  const templateSample = \`${legacyCode}\`;`,
+    "  const parsed = new URL(req.url);",
+    '  if (parsed.protocol === "https:" || parsed.protocol == "http:") {}',
+    '  const url = new URL(parsed.pathname + parsed.search, "http://localhost:5174");',
+    '  const note = "url.protocol = http:";',
+    "  return { url, note, marker, templateSample };",
+    "}",
+  ].join("\n")
+  assert.equal(transformCrxWorkerUrl(upstreamFixed, "/@crx/client-worker"), undefined)
+
+  // State 3: Unrecognized protocol assignments (any variable name, regex quote before assignment, spaced member, bracket access, or mixed code) fail loudly.
+  for (const snippet of [
+    'const url = new URL(req.url); url.protocol = "https:";',
+    'const workerUrl = new URL(req.url); workerUrl.protocol = "http:";',
+    'const quote = /"/; worker.protocol = "http:";',
+    'const url = new URL(req.url); url .protocol = "http:";',
+    'const url = new URL(req.url); url["protocol"] = "http:";',
+    `${legacyCode}\nfunction extra(u) { u.protocol = "https:"; }`,
+  ]) {
+    assert.throws(
+      () => transformCrxWorkerUrl(snippet, "/@crx/client-worker"),
+      /mutates url\.protocol in an unrecognized format/,
+      `Expected unrecognized protocol mutation to throw for: ${snippet}`,
+    )
+  }
+})
 
 test("unsupported Vite upgrades are rejected before promotion", () => {
   const crx = { version: "3.0.0", peerDependencies: { vite: "^8.0.0" } }

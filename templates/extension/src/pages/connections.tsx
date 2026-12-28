@@ -1,5 +1,5 @@
 import { useEffect, useRef, useState, type FormEvent } from "react"
-import { browserOriginMatchPattern, isBrowserDynamicOrigin } from "@browser-client/browser-agent"
+import { browserOriginMatchPattern } from "@browser-client/browser-agent"
 import {
   chromeTransport,
   createClient,
@@ -17,10 +17,13 @@ import { Input } from "@browser-client/ui/components/input"
 import { Label } from "@browser-client/ui/components/label"
 import { ThemeSwitcher } from "@browser-client/ui/components/theme-switcher"
 import { isExtensionContext } from "../lib/settings"
+import { authorizeDynamicSite, parseDynamicSiteOrigin } from "../lib/site-authorization"
 
 export function ConnectionPanel() {
   const client = useRef<BridgeClient | null>(null)
   const generationRef = useRef(0)
+  const heldOriginsRef = useRef<Set<string>>(new Set())
+  const permissionsReadyRef = useRef(false)
   const [requests, setRequests] = useState<AccessRequest[]>([])
   const [writes, setWrites] = useState<EditorWriteApproval[]>([])
   const [expandedWrites, setExpandedWrites] = useState<Record<string, boolean>>({})
@@ -39,6 +42,25 @@ export function ConnectionPanel() {
   useEffect(() => {
     if (!isExtensionContext()) return
     let current = true
+    const permissions = chrome.permissions
+    const onPermissionsAdded = (added: chrome.permissions.Permissions) => {
+      for (const origin of added.origins ?? []) heldOriginsRef.current.add(origin)
+    }
+    const onPermissionsRemoved = (removed: chrome.permissions.Permissions) => {
+      for (const origin of removed.origins ?? []) heldOriginsRef.current.delete(origin)
+    }
+    permissions?.onAdded?.addListener(onPermissionsAdded)
+    permissions?.onRemoved?.addListener(onPermissionsRemoved)
+    void permissions
+      ?.getAll?.()
+      .then((all) => {
+        if (!current) return
+        heldOriginsRef.current = new Set(all.origins ?? [])
+        permissionsReadyRef.current = true
+      })
+      .catch(() => {
+        permissionsReadyRef.current = false
+      })
     let hasRequests = false
     let grantCount = 0
     let grantRevision = -1
@@ -163,6 +185,9 @@ export function ConnectionPanel() {
     client.current = sdk
     return () => {
       current = false
+      permissions?.onAdded?.removeListener(onPermissionsAdded)
+      permissions?.onRemoved?.removeListener(onPermissionsRemoved)
+      permissionsReadyRef.current = false
       if (client.current === sdk) client.current = null
       stopAccess()
       stopWorkspace()
@@ -187,30 +212,36 @@ export function ConnectionPanel() {
   }
   async function authorizeSite(event: FormEvent<HTMLFormElement>) {
     event.preventDefault()
-    const trimmed = siteInput.trim()
     let normalized = ""
     try {
-      normalized = new URL(trimmed).origin
-    } catch {
-      setError("Enter a valid HTTPS or localhost origin (for example https://example.com)")
-      return
-    }
-    if (!isBrowserDynamicOrigin(normalized)) {
-      setError("Dynamic site authorization supports HTTPS origins and localhost HTTP origins only")
+      normalized = parseDynamicSiteOrigin(siteInput)
+    } catch (reason) {
+      setError(reason instanceof Error ? reason.message : "Enter a valid HTTPS or localhost origin")
       return
     }
     const pattern = browserOriginMatchPattern(normalized)
+    const hadPermission = permissionsReadyRef.current ? heldOriginsRef.current.has(pattern) : undefined
     await act(async (sdk, isCurrent) => {
-      const granted = await chrome.permissions.request({ origins: [pattern] })
-      if (!granted) {
+      const result = await authorizeDynamicSite(
+        normalized,
+        chrome.permissions,
+        {
+          allowSite: (origin, opts) =>
+            sdk.request("sites.allow", {
+              origin,
+              ...(opts?.rollbackPermissionOnFailure ? { rollbackPermissionOnFailure: true } : {}),
+            }),
+          listSites: () => sdk.request("sites.list", {}),
+        },
+        { hadPermission },
+      )
+      if (!result.granted) {
         if (isCurrent()) setError("Browser site permission request was declined")
         return
       }
-      await sdk.request("sites.allow", { origin: normalized })
-      const updated = await sdk.request("sites.list", {})
       if (isCurrent()) {
-        setStaticOrigins(updated.staticOrigins)
-        setDynamicOrigins(updated.dynamicOrigins)
+        setStaticOrigins(result.staticOrigins)
+        setDynamicOrigins(result.dynamicOrigins)
         setSiteInput("")
       }
     })
