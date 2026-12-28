@@ -35,7 +35,7 @@
 - `native-messaging`：可选的外部宿主传输（Chrome Native Messaging 4 字节小端长度前缀 JSON，提供 `nativeMessagingTransport`、`createNativeHostPort` 与 `broker.attachNative`）。默认扩展模板**不**声明 `"nativeMessaging"` 权限，也不默认接入 Native Messaging 宿主；下游扩展按需声明 `"nativeMessaging"`，并优先通过 `nativeHosts` 配置精确 `hostId` 白名单与按宿主最小能力集合（存在时优先于 `nativeCapabilities`），否则使用 `nativeCapabilities`（默认空集合 fail-closed）；
 - `document-scoped`：授权绑定精确来源、标签页和文档身份。
 
-能力目录保持保守。本模板不会公开任意脚本执行、调试器、Cookie、网络代理、下载或持久写入任务。`@browser-client/extension-sdk/page-policy` 为选区读取（`page.read`）、视口观察与交互元素快照（`page.observe`）、声明式等待（`page.wait`）和页面动作（`page.click`、`page.type`、`page.keypress`）提供统一的隐私与高影响操作策略。交互快照中的短 `ref` 句柄仅在隔离内容脚本内通过 `WeakRef<Element>` 映射解析（`pagehide` 时清空、新快照生成时覆盖旧快照），会自动省略敏感元素及包含敏感后代的交互控件（含 Shadow DOM 宿主，仅回报 `suppressedCount`），跳过受污染的 `label` / `aria-labelledby` 引用节点，在根遍历被截断时 fail-closed，不泄露非按钮输入框的 `value`，并在执行动作前实时复核可见性、敏感性与高影响确认规则。截图只覆盖当前视口、经过压缩，并且 SDK 不会持久化；识别到敏感控件（密码/支付/验证码/密钥属性、`[data-browser-client-sensitive]` 或扩展配置的自定义规则）时会抑制选区读取、省略快照条目、让 `page.wait` 文本匹配 fail-closed、拒绝交互并在页面存在敏感控件或 `iframe` 时抑制截图（顶层 Agent 无法检查跨源内容）。该保护覆盖已识别或扩展显式配置的控件，不承诺自动识别任意未标记的自定义 DOM 组件。截图尺寸是编码后图片的像素数，Chrome 适配器将长边限制为 1280 像素。`pixelRatio` 是图片宽度与 CSS 视口宽度之比，`viewport.devicePixelRatio` 仍是屏幕 DPR。图片坐标通过 `x * viewport.width / screenshot.width` 和 `y * viewport.height / screenshot.height` 换算；动作使用 CSS 视口像素。高影响页面动作（`page.click`、`page.type`、`page.keypress`、`page.navigate`）采用**调用方参数确认**（`confirm: true`，可通过 `createPagePrivacyPolicy` 钩子扩展自定义组件和多语言文案），而受控编辑器写入要求在打包的扩展界面内完成**独立的人工审批**。Web 导航限制在已批准来源内。新增能力前，必须先定义权限、身份、取消、限额、审计和浏览器覆盖，再加入公开目录并实现。
+能力目录保持保守。本模板不会公开任意脚本执行、调试器、Cookie、网络代理、下载或持久写入任务。`@browser-client/extension-sdk/page-policy` 为选区读取（`page.read`）、视口观察与交互元素快照（`page.observe`）、声明式等待（`page.wait`）和页面动作（`page.click`、`page.type`、`page.keypress`）提供统一的隐私与高影响操作策略。交互快照中的短 `ref` 句柄仅在隔离内容脚本内通过 `WeakRef<Element>` 映射解析（`pagehide` 时清空、新快照生成时覆盖旧快照），会自动省略敏感元素及包含敏感后代的交互控件（含 Shadow DOM 宿主，仅回报 `suppressedCount`），跳过受污染的 `label` / `aria-labelledby` 引用节点，在根遍历被截断时 fail-closed，不泄露非按钮输入框的 `value`，并在执行动作前实时复核可见性、敏感性与高影响确认规则。截图只覆盖当前视口、经过压缩，并且 SDK 不会持久化；识别到敏感控件（密码/支付/验证码/密钥属性、`[data-browser-client-sensitive]` 或扩展配置的自定义规则）时会抑制选区读取、省略快照条目、让 `page.wait` 文本匹配 fail-closed、拒绝交互并在页面存在敏感控件或 `iframe` 时抑制截图（顶层 Agent 无法检查跨源内容）。该保护覆盖已识别或扩展显式配置的控件，不承诺自动识别任意未标记的自定义 DOM 组件、closed Shadow DOM 或 `<canvas>` 像素内容。由于 Chrome `captureVisibleTab` API 本身不接受 `documentId`，截图依赖捕获前后的可见性、来源、敏感性与视口一致性检查，而非内核原子级文档绑定；面向高敏感业务视图的下游扩展可通过 `createBroker({ allowScreenshots: false })` 在策略层统一禁用截图。截图尺寸是编码后图片的像素数，Chrome 适配器将长边限制为 1280 像素。`pixelRatio` 是图片宽度与 CSS 视口宽度之比，`viewport.devicePixelRatio` 仍是屏幕 DPR。图片坐标通过 `x * viewport.width / screenshot.width` 和 `y * viewport.height / screenshot.height` 换算；动作使用 CSS 视口像素。高影响页面动作（`page.click`、`page.type`、`page.keypress`、`page.navigate`）采用**调用方参数确认**（`confirm: true`，可通过 `createPagePrivacyPolicy` 钩子扩展自定义组件和多语言文案），而受控编辑器写入要求在打包的扩展界面内完成**独立的人工审批**。Web 导航限制在已批准来源内。新增能力前，必须先定义权限、身份、取消、限额、审计和浏览器覆盖，再加入公开目录并实现。
 
 ## Agent 接入边界
 
@@ -53,14 +53,20 @@ Agent / 工具框架
 
 模板的 `/extension` 页面只是申请权限的参考界面。生产产品可以替换这个页面，但必须保留运行时约束：扩展界面内明确批准、精确文档绑定、导航或权限移除时撤销、消息有界，以及不自动重放结果不明确的写操作。
 
+`@browser-client/extension-sdk` 运行时连续性与发现机制说明：
+
+- **暂停与撤销连续性**：暂停状态随会话授权一并持久化在 `version: 1` 授权信封中（持久化内容损坏时自动 fail-closed 为 `paused: true` 且清空授权）。若授权撤销持久化失败，当前 Worker 会话会立即 fail-closed，未暂停时尝试通过 `clearGrants`（或在暂停时写入空授权暂停信封）确保撤销跨重启生效，未落盘撤销保持可重试。动态站点撤销在存储写入与 Chrome 主机权限移除两阶段同样遵循 fail-closed 与可重试语义。
+- **v1 向后兼容的能力发现**：`bridge.info` 与 `access` 快照严格保留原有的 v1 字段集合，确保旧版 v1 客户端连接新版路由器时握手与订阅完全兼容；新版客户端调用新增可选方法（`bridge.capabilities`、`access.status` 或 `createBrowserAgentClient().access.ensure()`）需要对应版本的路由器支持。
+- **权威的 `access.ensure()`**：`access.ensure()` 默认超时 125 秒，绑定 `access.request` 返回的请求 ID，忽略发起请求前的本地缓存快照，并通过 `access.status` 校验当前实时授权状态（仅在对应授权仍然有效时返回成功；拒绝时立即以 `NOT_AUTHORIZED` 失败，已撤销或主动审批过期定时器触发时立即以 `EXPIRED` 失败）。
+
 ## 工具适配器
 
 能力包提供三种常见 Agent 接入的无依赖描述：
 
-- `createMcpBrowserAgentTools()` 返回 MCP 风格的 `name`、`description` 和 `inputSchema`；
-- `createMcpBrowserAgentServer(request, options?)` 提供零依赖的**单请求** MCP JSON-RPC 2.0 处理器（`initialize`、`ping`、`tools/list`、`tools/call`），便于外部宿主（stdio / Native Messaging / IDE 客户端）直接把本机 MCP 客户端接入扩展路由器，无需在扩展内引入第三方 MCP 或 LLM SDK；显式拒绝数组批处理请求（对齐新版 MCP 规范），强制校验 128 KiB / 深度 12 / 4,096 节点以及方法名、工具名和 ID 长度上限（`mcpJsonRpcLimits`），未知方法固定返回 `"Method not found"`（不回显原始输入），并验证最终响应有界性；
-- `createOpenAiBrowserAgentTools()` 返回 OpenAI 兼容的 function tool 定义；
-- `createLangChainBrowserAgentTools(request)` 返回带 JSON Schema 和 `invoke` 方法的工具对象，接入方可以自行包装为 LangChain `StructuredTool`，扩展运行时不需要安装 LangChain。
+- `createMcpBrowserAgentTools(options?)` 返回 MCP 风格的 `name`、`description` 和 `inputSchema`（可传入 `{ capabilities }` 按运行时能力集合裁剪；省略时默认公开全部目录）；
+- `createMcpBrowserAgentServer(request, options?)` 提供零依赖的**单请求** MCP JSON-RPC 2.0 处理器（`initialize`、`ping`、`tools/list`、`tools/call`），便于外部宿主（stdio / Native Messaging / IDE 客户端）直接把本机 MCP 客户端接入扩展路由器，无需在扩展内引入第三方 MCP 或 LLM SDK；显式拒绝数组批处理请求（对齐新版 MCP 规范），强制校验入站请求 128 KiB / 出站响应 144 KiB（`mcpJsonRpcLimits.maxMessageBytes` / `maxResponseBytes`，深度 12、4,096 节点以及方法名、工具名和 ID 长度上限），将 `browser_page_observe` 截图拆分为剥离 `dataUrl` 的元数据 `text` 块与原生 MCP `image` 内容块，传入 `{ capabilities }` 时同时裁剪 `tools/list` 与 `tools/call`，未知方法固定返回 `"Method not found"`（不回显原始输入），并验证最终响应有界性；
+- `createOpenAiBrowserAgentTools(options?)` 返回 OpenAI 兼容的 function tool 定义（支持可选 `{ capabilities }` 过滤）；
+- `createLangChainBrowserAgentTools(request, options?)` 返回带 JSON Schema 和 `invoke` 方法的工具对象，接入方可以自行包装为 LangChain `StructuredTool`，扩展运行时不需要安装 LangChain（支持可选 `{ capabilities }` 过滤）。
 
 三种适配器共享同一份能力目录。`invokeBrowserAgentTool` 会在调用 SDK 前校验每个动作的有界参数。适配器不会授予权限、重试命令，也不会绕过扩展批准、文档绑定、敏感字段保护和限额。
 

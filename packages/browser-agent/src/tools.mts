@@ -76,6 +76,11 @@ export type BrowserAgentRequest = (
   options?: BrowserAgentRequestOptions,
 ) => Promise<unknown>
 
+export interface BrowserAgentToolFilterOptions {
+  /** Restrict exported tools to capabilities actually supported by the connected runtime (always retains capability-free `browser_bridge_info`). */
+  capabilities?: readonly BrowserAgentCapability[]
+}
+
 export interface McpBrowserAgentTool {
   name: BrowserAgentToolName
   description: string
@@ -219,6 +224,9 @@ const keypressSchema = Object.freeze({
   required: ["key"],
   additionalProperties: false,
 } satisfies BrowserAgentJsonSchema)
+const NAVIGATION_URL_PATTERN =
+  "^[Hh][Tt][Tt][Pp][Ss]?://(?:\\[[0-9A-Fa-f:.]+\\]|[^\\x00-\\x20\\x7f@\\\\/?#:]+)(?::(?:[1-9][0-9]{0,3}|[1-5][0-9]{4}|6[0-4][0-9]{3}|65[0-4][0-9]{2}|655[0-2][0-9]|6553[0-5]))?(?:[/?#][^\\x00-\\x20\\x7f]*)?$"
+
 const navigateSchema = deepFreeze({
   type: "object",
   properties: {
@@ -226,8 +234,9 @@ const navigateSchema = deepFreeze({
       type: "string",
       format: "uri",
       maxLength: browserActionLimits.navigationUrlLength,
-      pattern: "^[Hh][Tt][Tt][Pp][Ss]?://[^\\s@\\\\/?#]+(?:[/?#][^\\s]*)?$",
-      description: "An HTTP or HTTPS URL without embedded credentials, whitespace, or port 0 (up to 2048 UTF-16 code units).",
+      pattern: NAVIGATION_URL_PATTERN,
+      description:
+        "An HTTP or HTTPS URL without embedded credentials, ASCII whitespace/control characters, or port 0 / leading-zero ports (up to 2048 UTF-16 code units).",
     },
     confirm: {
       type: "boolean",
@@ -360,11 +369,12 @@ const tabsOpenSchema = Object.freeze({
   properties: {
     url: {
       type: "string",
+      format: "uri",
       minLength: 1,
       maxLength: browserActionLimits.navigationUrlLength,
-      pattern: "^[Hh][Tt][Tt][Pp][Ss]?://[^\\x00-\\x20\\x7f@\\\\/?#]+(?:[/?#][^\\x00-\\x20\\x7f]*)?$",
+      pattern: NAVIGATION_URL_PATTERN,
       description:
-        "HTTP or HTTPS URL within an allowed origin. Web sessions are restricted to their approved origin; new tabs do not inherit grants.",
+        "HTTP or HTTPS URL within an allowed origin (no credentials, ASCII control/space, or port 0 / leading-zero ports). Web sessions are restricted to their approved origin; new tabs do not inherit grants.",
     },
     active: {
       type: "boolean",
@@ -646,28 +656,37 @@ function validateInput(item: BrowserAgentToolDefinition, input: unknown): Record
   return Object.fromEntries(Object.entries(value).filter(([, entry]) => entry !== undefined))
 }
 
-export function createMcpBrowserAgentTools(): readonly McpBrowserAgentTool[] {
-  return browserAgentToolDefinitions.map(({ name, description, inputSchema }) => ({
+function filteredDefinitions(options?: BrowserAgentToolFilterOptions): readonly BrowserAgentToolDefinition[] {
+  if (!options?.capabilities) return browserAgentToolDefinitions
+  const allowed = new Set<BrowserAgentCapability>(options.capabilities)
+  return browserAgentToolDefinitions.filter((item) => item.capability === undefined || allowed.has(item.capability))
+}
+
+export function createMcpBrowserAgentTools(options?: BrowserAgentToolFilterOptions): readonly McpBrowserAgentTool[] {
+  return filteredDefinitions(options).map(({ name, description, inputSchema }) => ({
     name,
     description,
     inputSchema: structuredClone(inputSchema),
   }))
 }
 
-export function createOpenAiBrowserAgentTools(): readonly OpenAiBrowserAgentTool[] {
-  return browserAgentToolDefinitions.map(({ name, description, inputSchema }) => ({
+export function createOpenAiBrowserAgentTools(options?: BrowserAgentToolFilterOptions): readonly OpenAiBrowserAgentTool[] {
+  return filteredDefinitions(options).map(({ name, description, inputSchema }) => ({
     type: "function",
     function: { name, description, parameters: structuredClone(inputSchema) },
   }))
 }
 
-export function createLangChainBrowserAgentTools(request: BrowserAgentRequest): readonly LangChainBrowserAgentTool[] {
-  return browserAgentToolDefinitions.map((item) => ({
+export function createLangChainBrowserAgentTools(
+  request: BrowserAgentRequest,
+  options?: BrowserAgentToolFilterOptions,
+): readonly LangChainBrowserAgentTool[] {
+  return filteredDefinitions(options).map((item) => ({
     name: item.name,
     description: item.description,
     schema: structuredClone(item.inputSchema),
-    async invoke(input, options) {
-      return request(item.method, validateInput(item, input), options)
+    async invoke(input, callOptions) {
+      return request(item.method, validateInput(item, input), callOptions)
     },
   }))
 }
@@ -696,7 +715,7 @@ export interface McpJsonRpcResponse {
   error?: { code: number; message: string }
 }
 
-export interface McpBrowserAgentServerOptions {
+export interface McpBrowserAgentServerOptions extends BrowserAgentToolFilterOptions {
   name?: string
   version?: string
   protocolVersion?: string
@@ -704,6 +723,8 @@ export interface McpBrowserAgentServerOptions {
 
 export const mcpJsonRpcLimits = Object.freeze({
   maxMessageBytes: 131_072,
+  /** Response budget includes 16 KiB of JSON-RPC / MCP content framing headroom above the 128 KiB bridge payload cap. */
+  maxResponseBytes: 147_456,
   maxDepth: 12,
   maxNodes: 4_096,
   maxMethodLength: 64,
@@ -711,17 +732,17 @@ export const mcpJsonRpcLimits = Object.freeze({
   maxIdLength: 128,
 })
 
-function boundedMcpJson(value: unknown): boolean {
+function boundedMcpJson(value: unknown, maxBytes: number = mcpJsonRpcLimits.maxMessageBytes): boolean {
   try {
     let nodes = 0
     let budget = 0
     const charge = (chars: number): boolean => {
       budget += chars
-      return budget <= mcpJsonRpcLimits.maxMessageBytes
+      return budget <= maxBytes
     }
     const visit = (item: unknown, depth: number): boolean => {
       if (++nodes > mcpJsonRpcLimits.maxNodes || depth > mcpJsonRpcLimits.maxDepth) return false
-      if (typeof item === "string") return item.length <= mcpJsonRpcLimits.maxMessageBytes && charge(item.length + 2)
+      if (typeof item === "string") return item.length <= maxBytes && charge(item.length + 2)
       if (item === null || typeof item === "boolean") return charge(5)
       if (typeof item === "number") return Number.isFinite(item) && charge(24)
       if (Array.isArray(item)) {
@@ -733,15 +754,44 @@ function boundedMcpJson(value: unknown): boolean {
       return Object.entries(item).every(
         ([key, child]) =>
           !["__proto__", "constructor", "prototype"].includes(key) &&
-          key.length <= mcpJsonRpcLimits.maxMessageBytes &&
+          key.length <= maxBytes &&
           charge(key.length + 4) &&
           visit(child, depth + 1),
       )
     }
-    return visit(value, 0) && new TextEncoder().encode(JSON.stringify(value)).length <= mcpJsonRpcLimits.maxMessageBytes
+    return visit(value, 0) && new TextEncoder().encode(JSON.stringify(value)).length <= maxBytes
   } catch {
     return false
   }
+}
+
+function buildMcpToolContent(toolName: string, result: unknown): Array<Record<string, unknown>> {
+  if (
+    toolName === "browser_page_observe" &&
+    result &&
+    typeof result === "object" &&
+    !Array.isArray(result) &&
+    "screenshot" in result
+  ) {
+    const obs = result as Record<string, unknown>
+    const shot = obs.screenshot
+    if (shot && typeof shot === "object" && !Array.isArray(shot)) {
+      const shotRec = shot as Record<string, unknown>
+      const dataUrl = typeof shotRec.dataUrl === "string" ? shotRec.dataUrl : ""
+      const match = /^data:(image\/(?:jpeg|png));base64,([A-Za-z0-9+/=]+)$/.exec(dataUrl)
+      if (match) {
+        const [, mimeType, base64Data] = match
+        const shotMeta = Object.fromEntries(Object.entries(shotRec).filter(([key]) => key !== "dataUrl"))
+        const metadata = { ...obs, screenshot: shotMeta }
+        return [
+          { type: "text", text: JSON.stringify(metadata) },
+          { type: "image", data: base64Data, mimeType },
+        ]
+      }
+    }
+  }
+  const serialized = JSON.stringify(result)
+  return [{ type: "text", text: typeof serialized === "string" ? serialized : "null" }]
 }
 
 function isRpcId(value: unknown): value is string | number | null {
@@ -773,9 +823,11 @@ export function createMcpBrowserAgentServer(request: BrowserAgentRequest, option
     version: options.version ?? "0.1.0",
   }
   const protocolVersion = options.protocolVersion ?? "2024-11-05"
+  const filterOptions = options.capabilities ? { capabilities: Object.freeze([...options.capabilities]) } : undefined
+  const enabledToolNames = new Set(filteredDefinitions(filterOptions).map((item) => item.name))
 
   function finalize(response: McpJsonRpcResponse): McpJsonRpcResponse {
-    if (boundedMcpJson(response)) return response
+    if (boundedMcpJson(response, mcpJsonRpcLimits.maxResponseBytes)) return response
     return { jsonrpc: "2.0", id: response.id, error: { code: -32603, message: "Response exceeds size limit" } }
   }
 
@@ -823,7 +875,7 @@ export function createMcpBrowserAgentServer(request: BrowserAgentRequest, option
       case "ping":
         return finalize({ jsonrpc: "2.0", id, result: {} })
       case "tools/list":
-        return finalize({ jsonrpc: "2.0", id, result: { tools: createMcpBrowserAgentTools() } })
+        return finalize({ jsonrpc: "2.0", id, result: { tools: createMcpBrowserAgentTools(filterOptions) } })
       case "tools/call": {
         const params = raw.params
         if (!params || typeof params !== "object" || Array.isArray(params)) {
@@ -838,17 +890,32 @@ export function createMcpBrowserAgentServer(request: BrowserAgentRequest, option
           return finalize({ jsonrpc: "2.0", id, error: { code: -32602, message: "Invalid tool name" } })
         }
         try {
-          const result = await invokeBrowserAgentTool(request, record.name, record.arguments ?? {}, callOptions)
-          const serialized = JSON.stringify(result)
+          const item = definition(record.name)
+          if (!enabledToolNames.has(item.name)) {
+            return finalize({
+              jsonrpc: "2.0",
+              id,
+              result: {
+                content: [
+                  {
+                    type: "text",
+                    text: JSON.stringify({ code: "UNSUPPORTED", message: `Tool ${item.name} is not enabled for this runtime` }),
+                  },
+                ],
+                isError: true,
+              },
+            })
+          }
+          const result = await invokeBrowserAgentTool(request, item.name, record.arguments ?? {}, callOptions)
           const okResponse: McpJsonRpcResponse = {
             jsonrpc: "2.0",
             id,
             result: {
-              content: [{ type: "text", text: typeof serialized === "string" ? serialized : "null" }],
+              content: buildMcpToolContent(item.name, result),
               isError: false,
             },
           }
-          if (boundedMcpJson(okResponse)) return okResponse
+          if (boundedMcpJson(okResponse, mcpJsonRpcLimits.maxResponseBytes)) return okResponse
           return finalize({
             jsonrpc: "2.0",
             id,
@@ -882,6 +949,6 @@ export function createMcpBrowserAgentServer(request: BrowserAgentRequest, option
 
   return {
     handleMessage,
-    listTools: createMcpBrowserAgentTools,
+    listTools: () => createMcpBrowserAgentTools(filterOptions),
   }
 }

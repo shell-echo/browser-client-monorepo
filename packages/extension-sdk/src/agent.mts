@@ -3,10 +3,10 @@ import {
   BridgeError,
   decodeAction,
   decodeActionResult,
+  decodeAgentObservation,
   decodeEditorIdentity,
   decodeEditorCommit,
   decodeEditorResult,
-  decodeObservation,
   decodePage,
   decodeWaitCondition,
   decodeWaitResult,
@@ -17,12 +17,12 @@ import {
 import { isBrowserMaxElements } from "@browser-client/browser-agent"
 import type { BrowserWaitCondition, BrowserWaitResult, EditorWriteResult } from "@browser-client/browser-agent"
 import type {
+  AgentPageObservation,
   EditorCommitOperation,
   EditorIdentity,
   PageAction,
   PageActionResult,
   PageInfo,
-  PageObservation,
   PageObserveOptions,
   Port,
 } from "./protocol.mts"
@@ -31,7 +31,7 @@ export interface PageAgentHandlers {
   editorCommit?(operation: EditorCommitOperation): EditorWriteResult
   editorIdentity?(): EditorIdentity | null
   read(): PageInfo
-  observe?(signal?: AbortSignal, options?: PageObserveOptions): PageObservation | Promise<PageObservation>
+  observe?(signal?: AbortSignal, options?: PageObserveOptions): AgentPageObservation | Promise<AgentPageObservation>
   action?(action: PageAction, signal?: AbortSignal): PageActionResult | Promise<PageActionResult>
   wait?(condition: BrowserWaitCondition, signal?: AbortSignal): BrowserWaitResult | Promise<BrowserWaitResult>
 }
@@ -152,7 +152,7 @@ export function attachPageAgent(port: Port, value: PageAgentHandlers | (() => Pa
         })
         .then((observation) => {
           if (controller.signal.aborted) return
-          port.postMessage({ v: VERSION, kind: "agent.result", id, value: decodeObservation(observation) })
+          port.postMessage({ v: VERSION, kind: "agent.result", id, value: decodeAgentObservation(observation) })
         })
         .catch((reason) => {
           if (!controller.signal.aborted) sendError(id, reason)

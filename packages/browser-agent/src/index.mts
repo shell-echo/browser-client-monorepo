@@ -58,6 +58,7 @@ export type {
   BrowserAgentRequest,
   BrowserAgentRequestOptions,
   BrowserAgentToolDefinition,
+  BrowserAgentToolFilterOptions,
   BrowserAgentToolName,
   LangChainBrowserAgentTool,
   McpBrowserAgentServerOptions,

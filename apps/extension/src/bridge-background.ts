@@ -19,6 +19,9 @@ const broker = createBroker({
   saveGrants: async (value) => {
     await chrome.storage.session.set({ [grantKey]: value })
   },
+  clearGrants: async () => {
+    await chrome.storage.session.remove(grantKey)
+  },
   loadDynamicOrigins: async () => (await chrome.storage.local.get(dynamicOriginsKey))[dynamicOriginsKey],
   saveDynamicOrigins: async (origins) => {
     await chrome.storage.local.set({ [dynamicOriginsKey]: origins })

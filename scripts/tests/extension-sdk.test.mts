@@ -1440,6 +1440,202 @@ test("content entry retains its reconnect hook across persisted pagehide and pag
   assert.equal(connections.length, 2)
 })
 
+test("content agent requires confirmation for focused high-impact typing and never falsely passes indeterminate negative waits", async (t) => {
+  const root = await mkdtemp(join(tmpdir(), "browser-client-content-policy-"))
+  const keys = [
+    "chrome",
+    "window",
+    "document",
+    "location",
+    "Element",
+    "HTMLElement",
+    "HTMLInputElement",
+    "HTMLTextAreaElement",
+    "InputEvent",
+    "__browserClientPageAgent",
+  ] as const
+  const previous = new Map(keys.map((key) => [key, Object.getOwnPropertyDescriptor(globalThis, key)]))
+  const connections: ReturnType<typeof pair>[] = []
+  t.after(async () => {
+    for (const connection of connections) connection.client.disconnect()
+    await delay(0)
+    for (const key of keys) {
+      const descriptor = previous.get(key)
+      if (descriptor) Object.defineProperty(globalThis, key, descriptor)
+      else Reflect.deleteProperty(globalThis, key)
+    }
+    await rm(root, { recursive: true, force: true })
+  })
+
+  class FakeElement {
+    tagName: string
+    textContent: string | null = ""
+    attrs: Record<string, string>
+    constructor(tagName: string, attrs: Record<string, string> = {}) {
+      this.tagName = tagName
+      this.attrs = attrs
+    }
+    hasAttribute(name: string) {
+      return Object.hasOwn(this.attrs, name)
+    }
+    getAttribute(name: string) {
+      return Object.hasOwn(this.attrs, name) ? this.attrs[name]! : null
+    }
+    closest(selector: string) {
+      if (selector === "[data-browser-client-high-impact]" && this.hasAttribute("data-browser-client-high-impact")) return this
+      return null
+    }
+  }
+  class FakeHTMLElement extends FakeElement {
+    isContentEditable = false
+    dispatched: string[] = []
+    dispatchEvent(event: { type: string }) {
+      this.dispatched.push(event.type)
+      return true
+    }
+  }
+  class FakeHTMLInputElement extends FakeHTMLElement {
+    type = "text"
+    value = ""
+    selectionStart = 0
+    selectionEnd = 0
+    setRangeText(text: string, start: number, end: number) {
+      this.value = this.value.slice(0, start) + text + this.value.slice(end)
+      this.selectionStart = start + text.length
+      this.selectionEnd = this.selectionStart
+    }
+  }
+  class FakeHTMLTextAreaElement extends FakeHTMLElement {}
+  class FakeInputEvent {
+    type: string
+    constructor(type: string) {
+      this.type = type
+    }
+  }
+
+  const highImpactInput = new FakeHTMLInputElement("INPUT", { "data-browser-client-high-impact": "" })
+  const hugeElements = Array.from({ length: 20_050 }, () => new FakeElement("DIV"))
+
+  Object.assign(globalThis, {
+    Element: FakeElement,
+    HTMLElement: FakeHTMLElement,
+    HTMLInputElement: FakeHTMLInputElement,
+    HTMLTextAreaElement: FakeHTMLTextAreaElement,
+    InputEvent: FakeInputEvent,
+    chrome: {
+      runtime: {
+        connect() {
+          const ports = pair()
+          connections.push(ports)
+          return ports.client
+        },
+      },
+    },
+    window: {
+      addEventListener() {},
+      removeEventListener() {},
+      getSelection: () => null,
+      getComputedStyle: () => ({ display: "block", visibility: "visible" }),
+    },
+    document: {
+      title: "High impact page",
+      activeElement: highImpactInput,
+      querySelector: () => null,
+      querySelectorAll: (sel: string) => (sel === "*" ? hugeElements : []),
+    },
+    location: { origin, pathname: "/" },
+  })
+  Reflect.deleteProperty(globalThis, "__browserClientPageAgent")
+
+  const sdk = join(root, "node_modules/@browser-client/extension-sdk")
+  await mkdir(sdk, { recursive: true })
+  await writeFile(
+    join(sdk, "package.json"),
+    JSON.stringify({
+      type: "module",
+      exports: {
+        "./agent": "./agent.mjs",
+        "./protocol": "./protocol.mjs",
+        "./editor": "./editor.mjs",
+        "./page-policy": "./page-policy.mjs",
+      },
+    }),
+  )
+  for (const name of ["agent", "protocol", "editor", "page-policy"]) {
+    await writeFile(
+      join(sdk, `${name}.mjs`),
+      `export * from ${JSON.stringify(new URL(`../../packages/extension-sdk/src/${name}.mts`, import.meta.url).href)}\n`,
+    )
+  }
+  const capabilityPackage = join(root, "node_modules/@browser-client/browser-agent")
+  await mkdir(capabilityPackage, { recursive: true })
+  await writeFile(join(capabilityPackage, "package.json"), JSON.stringify({ type: "module", exports: "./index.mjs" }))
+  await writeFile(
+    join(capabilityPackage, "index.mjs"),
+    `export * from ${JSON.stringify(new URL("../../packages/browser-agent/src/index.mts", import.meta.url).href)}\n`,
+  )
+  await mkdir(join(root, "lib"))
+  await writeFile(
+    join(root, "lib/editor-adapters.ts"),
+    await readFile(new URL("../../templates/extension/src/lib/editor-adapters.ts", import.meta.url)),
+  )
+  await writeFile(
+    join(root, "bridge-policy.ts"),
+    await readFile(new URL("../../templates/extension/src/bridge-policy.ts", import.meta.url)),
+  )
+  await writeFile(
+    join(root, "content.ts"),
+    await readFile(new URL("../../templates/extension/src/content.ts", import.meta.url)),
+  )
+  await import(pathToFileURL(join(root, "content.ts")).href)
+  assert.equal(connections.length, 1)
+
+  const serverPort = connections[0]!.server
+  const sendAndWait = (msg: Record<string, unknown>) =>
+    new Promise<Record<string, unknown>>((resolve) => {
+      const onMessage = (value: unknown) => {
+        const rec = value as Record<string, unknown>
+        if (rec.id === msg.id) {
+          serverPort.onMessage.removeListener(onMessage)
+          resolve(rec)
+        }
+      }
+      serverPort.onMessage.addListener(onMessage)
+      serverPort.postMessage(msg)
+    })
+
+  // 1. Focused typing into high-impact field without confirm=true fails with CONFIRMATION_REQUIRED (S-07).
+  const blocked = await sendAndWait({
+    v: 1,
+    kind: "agent.action",
+    id: "type_no_confirm",
+    action: { action: "type", text: "1000" },
+  })
+  assert.equal(blocked.kind, "agent.error")
+  assert.equal(blocked.code, "CONFIRMATION_REQUIRED")
+  assert.equal(highImpactInput.value, "")
+
+  // 2. With confirm=true, focused typing succeeds.
+  const allowed = await sendAndWait({
+    v: 1,
+    kind: "agent.action",
+    id: "type_confirmed",
+    action: { action: "type", text: "1000", confirm: true },
+  })
+  assert.equal(allowed.kind, "agent.result")
+  assert.equal(highImpactInput.value, "1000")
+
+  // 3. On a truncated (>20,000 element) document, negative wait (present=false) must NOT falsely succeed immediately (A-02).
+  const negWait = await sendAndWait({
+    v: 1,
+    kind: "agent.wait",
+    id: "wait_indeterminate",
+    condition: { kind: "text", text: "Loading", present: false, timeoutMs: 120 },
+  })
+  assert.equal(negWait.kind, "agent.error")
+  assert.equal(negWait.code, "TIMEOUT")
+})
+
 test("invalidated Chrome event objects cannot prevent SDK pending-call cleanup", async (t) => {
   const ports = pair()
   const sdk = createClient({ connect: () => ports.client, timeoutMs: 1000 })

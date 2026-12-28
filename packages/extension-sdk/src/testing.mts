@@ -1,4 +1,4 @@
-import { editorJsonMatches } from "@browser-client/browser-agent"
+import { editorJsonMatches, editorLimits } from "@browser-client/browser-agent"
 import { attachPageAgent } from "./agent.mts"
 import type { PageAgentHandlers } from "./agent.mts"
 import { createBroker } from "./broker.mts"
@@ -161,12 +161,59 @@ export function createMemoryBridgeHarness(options: MemoryBridgeHarnessOptions = 
   }
 }
 
-export function verifyEditorAdapterCompliance(adapter: EditorAdapterRegistration) {
-  createEditorPageHandlers([adapter])
-  const runtime = createEditorRuntime([adapter], async () => ({}))
-  const source = Function.prototype.toString.call(adapter.mainWorld)
+function compileSelfContainedMainWorld(fn: (...args: never[]) => unknown) {
+  const source = Function.prototype.toString.call(fn).trim()
   if (source.includes("[native code]"))
     throw new Error("Editor adapter mainWorld function must be serializable (cannot be bound or native)")
+  let expression: string
+  if (
+    /^async\s+function\b/.test(source) ||
+    /^function\b/.test(source) ||
+    /^async\s*\(/.test(source) ||
+    /^\(/.test(source) ||
+    /^(?:async\s+)?[A-Za-z_$][\w$]*\s*=>/.test(source)
+  ) {
+    expression = `(${source})`
+  } else if (/^async\s+[A-Za-z_$][\w$]*\s*\(/.test(source)) {
+    expression = `(async function ${source.slice("async".length).trimStart()})`
+  } else if (/^[A-Za-z_$][\w$]*\s*\(/.test(source)) {
+    expression = `(function ${source})`
+  } else {
+    throw new Error("Editor adapter mainWorld function must be serializable (unsupported function form)")
+  }
+  const browserGlobals = [
+    "window",
+    "self",
+    "document",
+    "location",
+    "navigator",
+    "Element",
+    "HTMLElement",
+    "HTMLTextAreaElement",
+    "HTMLInputElement",
+    "Node",
+    "Document",
+    "Selection",
+    "Range",
+    "MutationObserver",
+    "Event",
+    "CustomEvent",
+    "InputEvent",
+  ] as const
+  try {
+    const factory = new Function(...browserGlobals, `"use strict"; return ${expression};`)
+    return factory as (...args: unknown[]) => (operation: unknown, limits: typeof editorLimits) => unknown
+  } catch (error) {
+    throw new Error("Editor adapter mainWorld function must be serializable (syntax error after serialization)", {
+      cause: error,
+    })
+  }
+}
+
+function prepareComplianceCheck(adapter: EditorAdapterRegistration) {
+  createEditorPageHandlers([adapter])
+  const runtime = createEditorRuntime([adapter], async () => ({}))
+  const mainWorldFactory = compileSelfContainedMainWorld(adapter.mainWorld as (...args: never[]) => unknown)
   const rawIdentity: unknown = adapter.identity()
   const identity = decodeEditorIdentity(rawIdentity)
   if (identity !== null && (identity.id !== adapter.descriptor.id || identity.version !== adapter.descriptor.version))
@@ -184,21 +231,100 @@ export function verifyEditorAdapterCompliance(adapter: EditorAdapterRegistration
     origin: adapter.descriptor.origins[0],
     instanceId: "instance_compliance",
   }
+  // Smoke-test the serialized mainWorld function against a fresh function scope with stubbed browser globals
+  // so captured outer closures or hoisted bundler helpers fail fast. Intended for trusted adapter tests (not an untrusted sandbox).
+  const fakeWindow = {}
+  const fakeDoc = {
+    activeElement: null,
+    querySelector: () => null,
+    querySelectorAll: () => [],
+  }
+  const fakeLocation = { origin: sampleReference.origin, pathname: "/", href: `${sampleReference.origin}/` }
+  class StubNode {}
+  class StubElement extends StubNode {}
+  class StubHTMLElement extends StubElement {}
+  class StubHTMLTextAreaElement extends StubHTMLElement {}
+  class StubHTMLInputElement extends StubHTMLElement {}
+  const isolatedMainWorld = mainWorldFactory(
+    fakeWindow,
+    fakeWindow,
+    fakeDoc,
+    fakeLocation,
+    {},
+    StubElement,
+    StubHTMLElement,
+    StubHTMLTextAreaElement,
+    StubHTMLInputElement,
+    StubNode,
+    class StubDocument {},
+    class StubSelection {},
+    class StubRange {},
+    class StubMutationObserver {},
+    class StubEvent {},
+    class StubCustomEvent {},
+    class StubInputEvent {},
+  )
   for (const method of adapter.mainWorldMethods) {
     const sampleOperation = {
       method: method.name,
       reference: sampleReference,
-      expiresAt: Date.now() + 1_000,
+      expiresAt: Date.now() + 60_000,
       salt: "compliance-salt",
     }
     if (!editorJsonMatches(method.inputSchema, sampleOperation))
       throw new Error(`Editor adapter inputSchema for ${method.name} rejects a valid EditorOperation`)
   }
-  return {
+  const probeOperation = {
+    method: "editor.state.read",
+    reference: sampleReference,
+    expiresAt: Date.now() + 60_000,
+    salt: "compliance-salt",
+  }
+  const summary = {
     descriptor: runtime.descriptors[0],
     writable: adapter.descriptor.capabilities.some(
       (capability) => capability === "editor.content.insert" || capability === "editor.content.replace",
     ),
     identity,
   }
+  return { isolatedMainWorld, probeOperation, summary }
+}
+
+/**
+ * Synchronous adapter compliance check. For adapters whose `mainWorld` function is `async`,
+ * use `verifyEditorAdapterComplianceAsync` so rejected `ReferenceError`s from outer closures are awaited and reported.
+ */
+export function verifyEditorAdapterCompliance(adapter: EditorAdapterRegistration) {
+  const { isolatedMainWorld, probeOperation, summary } = prepareComplianceCheck(adapter)
+  try {
+    const probe = isolatedMainWorld(probeOperation, editorLimits)
+    if (probe && typeof (probe as PromiseLike<unknown>).then === "function") {
+      void Promise.resolve(probe).catch(() => undefined)
+    }
+  } catch (error) {
+    if (error instanceof ReferenceError) {
+      throw new Error(`Editor adapter mainWorld function must be self-contained without outer closures (${error.message})`, {
+        cause: error,
+      })
+    }
+  }
+  return summary
+}
+
+/**
+ * Asynchronous adapter compliance check that also awaits async `mainWorld` probes so outer-closure
+ * `ReferenceError` rejections fail fast with a clear compliance error.
+ */
+export async function verifyEditorAdapterComplianceAsync(adapter: EditorAdapterRegistration) {
+  const { isolatedMainWorld, probeOperation, summary } = prepareComplianceCheck(adapter)
+  try {
+    await isolatedMainWorld(probeOperation, editorLimits)
+  } catch (error) {
+    if (error instanceof ReferenceError) {
+      throw new Error(`Editor adapter mainWorld function must be self-contained without outer closures (${error.message})`, {
+        cause: error,
+      })
+    }
+  }
+  return summary
 }

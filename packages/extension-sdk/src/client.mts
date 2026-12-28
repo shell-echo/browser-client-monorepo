@@ -27,6 +27,7 @@ import type { Json, Method, Methods, Port, Topic } from "./protocol.mts"
 export { BridgeError } from "./protocol.mts"
 export type {
   AccessRequest,
+  AgentPageObservation,
   BrowserControlPauseResult,
   BrowserControlRevokeAllResult,
   BrowserControlState,

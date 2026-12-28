@@ -4,13 +4,13 @@ import { createPagePrivacyPolicy } from "@browser-client/extension-sdk/page-poli
 import type { PageElementLike } from "@browser-client/extension-sdk/page-policy"
 import { BridgeError, PORT_NAME } from "@browser-client/extension-sdk/protocol"
 import type {
+  AgentPageObservation,
   BrowserElementTarget,
   BrowserWaitCondition,
   BrowserWaitResult,
   PageAction,
   PageActionResult,
   PageInfo,
-  PageObservation,
   PageObserveOptions,
 } from "@browser-client/extension-sdk/protocol"
 import { webOrigins } from "./bridge-policy.ts"
@@ -56,7 +56,10 @@ function isControlDisabled(element: Element): boolean {
 // ISOLATED world only. No window.postMessage/CustomEvent bridge into page scripts.
 const scope = globalThis as typeof globalThis & { __browserClientPageAgent?: { connect(): void } }
 if (!scope.__browserClientPageAgent) {
-  const privacy = createPagePrivacyPolicy()
+  const privacy = createPagePrivacyPolicy({
+    // Registered editors require explicit editor.* grants rather than general page selection, screenshots, or waits.
+    isSensitiveElement: (element) => element instanceof Element && isRegisteredEditorTarget(element),
+  })
   let activeSnapshot: { id: string; refs: Map<string, WeakRef<Element>> } | null = null
   const pageInfo = (): PageInfo => ({
     title: document.title.slice(0, 512),
@@ -87,13 +90,15 @@ if (!scope.__browserClientPageAgent) {
     return element
   }
 
-  const typeIntoElement = (active: HTMLElement, text: string, replace: boolean | undefined) => {
+  const typeIntoElement = (active: HTMLElement, text: string, replace: boolean | undefined, confirm: boolean | undefined) => {
     if (isRegisteredEditorTarget(active))
       throw new BridgeError("CONFIRMATION_REQUIRED", "Use the editor write tools for this field")
     const editable = active.isContentEditable
     if (!(active instanceof HTMLInputElement || active instanceof HTMLTextAreaElement || editable))
       throw new BridgeError("NO_TEXT_TARGET", "Focus a text field before typing")
     if (sensitive(active)) throw new BridgeError("SENSITIVE_FIELD", "Sensitive fields cannot be controlled")
+    if (requiresConfirmation(active) && confirm !== true)
+      throw new BridgeError("CONFIRMATION_REQUIRED", "This action requires explicit confirmation")
     if (active instanceof HTMLInputElement && !["text", "search", "email", "url", "tel", "number"].includes(active.type))
       throw new BridgeError("NO_TEXT_TARGET", "The focused control does not accept text")
     if (isControlDisabled(active)) throw new BridgeError("ACTION_FAILED", "The text control is disabled")
@@ -145,13 +150,13 @@ if (!scope.__browserClientPageAgent) {
         if (!(resolved instanceof HTMLElement))
           throw new BridgeError("NO_TEXT_TARGET", "The target control does not accept text")
         resolved.focus({ preventScroll: true })
-        typeIntoElement(resolved, value.text, value.replace)
+        typeIntoElement(resolved, value.text, value.replace, value.confirm)
         return { accepted: true, action: "type", ref: value.target.ref }
       }
       const focused = deepActiveElement()
       const active = focused instanceof HTMLElement ? focused : null
       if (!active) throw new BridgeError("NO_TEXT_TARGET", "Focus a text field before typing")
-      typeIntoElement(active, value.text, value.replace)
+      typeIntoElement(active, value.text, value.replace, value.confirm)
       return { accepted: true, action: "type" }
     }
     if (value.action === "keypress") {
@@ -179,8 +184,12 @@ if (!scope.__browserClientPageAgent) {
     const timeoutMs = condition.timeoutMs ?? browserSnapshotLimits.defaultWaitMs
     const evaluate = (): boolean => {
       if (condition.kind === "text") {
-        const present = privacy.hasVisibleNonSensitiveText(document, condition.text, { isHidden: isElementHidden })
-        return condition.present === false ? !present : present
+        const match = privacy.evaluateVisibleNonSensitiveText(document, condition.text, {
+          isHidden: isElementHidden,
+          isExcluded: (element) => element instanceof Element && isRegisteredEditorTarget(element),
+        })
+        if (match === "indeterminate") return false
+        return condition.present === false ? match === "not-found" : match === "found"
       }
       if (!activeSnapshot || activeSnapshot.id !== condition.snapshotId)
         throw new BridgeError("ELEMENT_STALE", "Snapshot expired; call page.observe again")
@@ -254,7 +263,7 @@ if (!scope.__browserClientPageAgent) {
     editorIdentity,
     editorCommit,
     read: pageInfo,
-    observe: (_signal?: AbortSignal, options?: PageObserveOptions): PageObservation => {
+    observe: (_signal?: AbortSignal, options?: PageObserveOptions): AgentPageObservation => {
       const viewport = {
         width: Math.max(1, Math.min(8192, window.innerWidth)),
         height: Math.max(1, Math.min(8192, window.innerHeight)),
@@ -262,7 +271,7 @@ if (!scope.__browserClientPageAgent) {
         scrollY: window.scrollY,
         devicePixelRatio: Math.max(0.1, Math.min(8, window.devicePixelRatio || 1)),
       }
-      const observation: PageObservation = {
+      const observation: AgentPageObservation = {
         page: pageInfo(),
         viewport,
         sensitiveFields: hasSensitiveFields(),

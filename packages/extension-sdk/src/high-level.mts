@@ -236,6 +236,8 @@ export interface RequestCallOptions {
 export interface WaitForAccessOptions {
   signal?: AbortSignal
   timeoutMs?: number
+  /** Optional access request ID from `access.request`; if denied or expired, waiting rejects immediately. */
+  requestId?: string
 }
 
 export interface EditorInsertProposal {
@@ -268,6 +270,8 @@ export interface EditorHandle {
 function isBridgeClient(value: ClientOptions | BridgeClient): value is BridgeClient {
   return typeof (value as BridgeClient).request === "function" && typeof (value as BridgeClient).subscribe === "function"
 }
+
+const DEFAULT_ACCESS_ENSURE_TIMEOUT_MS = 125_000
 
 function grantedCapabilitiesFromSnapshot(snapshot: Json): readonly Capability[] {
   if (!snapshot || typeof snapshot !== "object" || Array.isArray(snapshot)) return []
@@ -335,17 +339,34 @@ function createEditorHandle(raw: BridgeClient, initialState: EditorState): Edito
 export function createBrowserAgentClient(source: ClientOptions | BridgeClient) {
   const raw = isBridgeClient(source) ? source : createClient(source)
 
-  function waitForAccess(required: readonly Capability[], options: WaitForAccessOptions = {}): Promise<readonly Capability[]> {
-    if (options.signal?.aborted) return Promise.reject(new BridgeError("CANCELLED", "Access wait cancelled"))
-    if (raw.getState() === "closed") return Promise.reject(new BridgeError("CLOSED", "SDK client disposed"))
-    let timeoutMs: number | undefined
-    try {
-      timeoutMs = normalizeTimeoutMs(options.timeoutMs)
-    } catch (error) {
-      return Promise.reject(error)
-    }
-    return new Promise((resolve, reject) => {
+  function createAccessWaiter(
+    required: readonly Capability[],
+    options: WaitForAccessOptions & { requireBoundRequest?: boolean } = {},
+  ) {
+    let expectedRequestId = options.requestId
+    let latestPostBindGranted: readonly Capability[] | undefined
+    let checkStatus: (() => void) | undefined
+
+    const promise = new Promise<readonly Capability[]>((resolve, reject) => {
+      if (options.signal?.aborted) {
+        reject(new BridgeError("CANCELLED", "Access wait cancelled"))
+        return
+      }
+      if (raw.getState() === "closed") {
+        reject(new BridgeError("CLOSED", "SDK client disposed"))
+        return
+      }
+      let timeoutMs: number | undefined
+      try {
+        timeoutMs = normalizeTimeoutMs(options.timeoutMs)
+      } catch (error) {
+        reject(error)
+        return
+      }
+
       let settled = false
+      let checkingStatus = false
+      let recheckStatus = false
       let timer: ReturnType<typeof setTimeout> | undefined
       let stopSubscription: (() => void) | undefined
       let stopState: (() => void) | undefined
@@ -359,6 +380,42 @@ export function createBrowserAgentClient(source: ClientOptions | BridgeClient) {
         stopState?.()
         if (error) reject(error)
         else resolve(value ?? [])
+      }
+
+      checkStatus = () => {
+        if (settled || !expectedRequestId) return
+        if (checkingStatus) {
+          recheckStatus = true
+          return
+        }
+        checkingStatus = true
+        const requestId = expectedRequestId
+        void raw
+          .request("access.status", { id: requestId }, { signal: options.signal })
+          .then((result) => {
+            if (settled) return
+            if (result.status === "granted") {
+              finish(
+                latestPostBindGranted && required.every((cap) => latestPostBindGranted!.includes(cap))
+                  ? latestPostBindGranted
+                  : [...required],
+              )
+            } else if (result.status === "denied") {
+              finish(undefined, new BridgeError("NOT_AUTHORIZED", "Access request was denied in the extension"))
+            } else if (result.status === "expired") {
+              finish(undefined, new BridgeError("EXPIRED", "Access request expired before approval"))
+            }
+          })
+          .catch(() => {
+            // Transient errors or disconnects are handled by state/timeout listeners; keep waiting until settled.
+          })
+          .finally(() => {
+            checkingStatus = false
+            if (!settled && recheckStatus) {
+              recheckStatus = false
+              checkStatus?.()
+            }
+          })
       }
 
       const onAbort = () => finish(undefined, new BridgeError("CANCELLED", "Access wait cancelled"))
@@ -381,13 +438,36 @@ export function createBrowserAgentClient(source: ClientOptions | BridgeClient) {
         }
         stopSubscription = raw.subscribe("access", (snapshot) => {
           const granted = grantedCapabilitiesFromSnapshot(snapshot)
-          if (required.every((cap) => granted.includes(cap))) finish(granted)
+          // When awaiting a specific access.request (ensure), ignore snapshots delivered before
+          // access.request binds its requestId so stale cached pre-revocation snapshots never resolve.
+          if (options.requireBoundRequest && !expectedRequestId) return
+          if (expectedRequestId) {
+            latestPostBindGranted = granted
+            checkStatus?.()
+            return
+          }
+          if (required.every((cap) => granted.includes(cap))) {
+            finish(granted)
+          }
         })
         if (settled) stopSubscription()
+        else if (expectedRequestId) checkStatus()
       } catch (error) {
         finish(undefined, error instanceof Error ? error : new BridgeError("CLOSED", "Subscription is unavailable"))
       }
     })
+
+    return {
+      promise,
+      bindRequestId(id: string) {
+        expectedRequestId = id
+        checkStatus?.()
+      },
+    }
+  }
+
+  function waitForAccess(required: readonly Capability[], options: WaitForAccessOptions = {}): Promise<readonly Capability[]> {
+    return createAccessWaiter(required, options).promise
   }
 
   return {
@@ -398,29 +478,38 @@ export function createBrowserAgentClient(source: ClientOptions | BridgeClient) {
     diagnostics: () => raw.diagnostics(),
     close: () => raw.close(),
 
+    bridge: {
+      info(options?: RequestCallOptions) {
+        return raw.request("bridge.info", {}, options)
+      },
+      capabilities(options?: RequestCallOptions) {
+        return raw.request("bridge.capabilities", {}, options)
+      },
+    },
+
     access: {
       request(capabilities: Capability[], options?: RequestCallOptions) {
         return raw.request("access.request", { capabilities }, options)
+      },
+      status(id: string, options?: RequestCallOptions) {
+        return raw.request("access.status", { id }, options)
       },
       waitFor: waitForAccess,
       async ensure(capabilities: Capability[], options?: WaitForAccessOptions) {
         if (options?.signal?.aborted) throw new BridgeError("CANCELLED", "Access wait cancelled")
         if (raw.getState() === "closed") throw new BridgeError("CLOSED", "SDK client disposed")
-        const timeoutMs = normalizeTimeoutMs(options?.timeoutMs)
+        const timeoutMs = normalizeTimeoutMs(options?.timeoutMs) ?? DEFAULT_ACCESS_ENSURE_TIMEOUT_MS
         const controller = new AbortController()
         let timedOut = false
-        let timer: ReturnType<typeof setTimeout> | undefined
         const forwardAbort = () => controller.abort()
         options?.signal?.addEventListener("abort", forwardAbort, { once: true })
-        if (timeoutMs !== undefined) {
-          timer = setTimeout(() => {
-            timedOut = true
-            controller.abort()
-          }, timeoutMs)
-        }
-        const waiting = waitForAccess(capabilities, { signal: controller.signal })
+        const timer = setTimeout(() => {
+          timedOut = true
+          controller.abort()
+        }, timeoutMs)
+        const waiter = createAccessWaiter(capabilities, { signal: controller.signal, requireBoundRequest: true })
         // Attach a passive rejection handler immediately so a timeout during access.request never becomes unhandled.
-        void waiting.catch(() => {})
+        void waiter.promise.catch(() => {})
         try {
           const result = await raw.request("access.request", { capabilities }, { signal: controller.signal })
           if (timedOut) throw new BridgeError("TIMEOUT", "Timed out waiting for extension approval")
@@ -428,7 +517,8 @@ export function createBrowserAgentClient(source: ClientOptions | BridgeClient) {
             controller.abort()
             return [...capabilities]
           }
-          return await waiting
+          waiter.bindRequestId(result.id)
+          return await waiter.promise
         } catch (error) {
           controller.abort()
           if (timedOut) throw new BridgeError("TIMEOUT", "Timed out waiting for extension approval")

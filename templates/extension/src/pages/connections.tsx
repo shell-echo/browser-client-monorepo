@@ -60,7 +60,7 @@ export function ConnectionPanel() {
         const revisionChanged = snapshot.grantRevision !== undefined && snapshot.grantRevision !== grantRevision
         const needGrants = snapshot.grants > 0 && (hasRequests || snapshot.grants !== grantCount || revisionChanged)
         const needWrites = snapshot.grants > 0 || hasWrites
-        const needSites = !hasSites
+        const needSites = !hasSites || revisionChanged
         const needControl = !hasControlState || revisionChanged
         const [pending, approved, pendingWrites, siteList, sessionControl] = await Promise.all([
           needRequests ? sdk.request("access.pending", {}) : Promise.resolve({ requests: [] as AccessRequest[] }),

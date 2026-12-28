@@ -4,6 +4,7 @@ import type { InteractiveElementSnapshot, PageInteractiveSnapshot } from "@brows
 export interface PageShadowRootLike {
   host?: PageElementLike | null
   activeElement?: PageElementLike | null
+  childNodes?: Iterable<PageNodeLike>
   getElementById?(id: string): PageElementLike | null
   querySelector(selector: string): PageElementLike | null
   querySelectorAll(selector: string): Iterable<PageElementLike>
@@ -25,6 +26,8 @@ export interface PageElementLike {
   getAttribute(name: string): string | null
   closest(selector: string): PageElementLike | null
   parentElement?: PageElementLike | null
+  children?: Iterable<PageElementLike>
+  childNodes?: Iterable<PageNodeLike>
   shadowRoot?: PageShadowRootLike | null
   getRootNode?(): unknown
   getBoundingClientRect?(): PageElementRectLike
@@ -44,6 +47,8 @@ export interface PageElementLike {
 export interface PageNodeLike {
   nodeType: number
   parentElement: PageElementLike | null
+  nodeValue?: string | null
+  textContent?: string | null
 }
 
 export interface PageRangeLike {
@@ -52,6 +57,8 @@ export interface PageRangeLike {
 
 export interface PageDocumentLike {
   activeElement: PageElementLike | null
+  body?: PageElementLike | null
+  documentElement?: PageElementLike | null
   getElementById?(id: string): PageElementLike | null
   querySelector(selector: string): PageElementLike | null
   querySelectorAll(selector: string): Iterable<PageElementLike>
@@ -65,6 +72,8 @@ export interface PageSelectionLike {
   toString(): string
 }
 
+export type VisibleTextMatchResult = "found" | "not-found" | "indeterminate"
+
 export interface PagePrivacyPolicyOptions {
   /** Extension-configured hook to classify custom or domain-specific sensitive elements. */
   isSensitiveElement?: (element: PageElementLike) => boolean
@@ -74,6 +83,8 @@ export interface PagePrivacyPolicyOptions {
   isHighImpactElement?: (element: PageElementLike) => boolean
   /** Additional pattern matched against control text, aria-label, name, value, alt and title. Stateful g/y flags are stripped automatically. */
   extraHighImpactPattern?: RegExp
+  /** Maximum elements scanned per privacy pass before failing closed (1..100000, default 20000). */
+  maxScannedElements?: number
 }
 
 const SENSITIVE_FIELD_SELECTOR = 'input, textarea, select, [role="textbox"], [contenteditable]:not([contenteditable="false"])'
@@ -85,7 +96,8 @@ const SENSITIVE_AUTOCOMPLETE = /\b(current-password|new-password|one-time-code|c
 const SENSITIVE_METADATA = /password|passcode|secret|otp|token|card|cvv|cvc|security.?code|iban|ssn/i
 const DEFAULT_HIGH_IMPACT = /\b(submit|send|purchase|buy|pay|delete|remove|transfer|publish|confirm)\b/i
 const MAX_SHADOW_DEPTH = 8
-const MAX_SCANNED_ELEMENTS = 4096
+const DEFAULT_MAX_SCANNED_ELEMENTS = 20_000
+const MAX_CONFIGURABLE_SCANNED_ELEMENTS = 100_000
 
 function isElementLike(node: PageNodeLike | null): node is PageNodeLike & PageElementLike {
   return Boolean(node && node.nodeType === 1 && typeof (node as unknown as PageElementLike).closest === "function")
@@ -162,22 +174,32 @@ function statelessPattern(pattern: RegExp | undefined): RegExp | undefined {
   return new RegExp(pattern.source, flags)
 }
 
-function collectRoots(doc: PageDocumentLike): {
+function collectRoots(
+  doc: PageDocumentLike,
+  maxScannedElements: number,
+): {
   roots: Array<PageDocumentLike | PageShadowRootLike>
+  rootElements: Map<PageDocumentLike | PageShadowRootLike, PageElementLike[]>
   parentRoots: Map<PageShadowRootLike, PageDocumentLike | PageShadowRootLike>
+  rootHosts: Map<PageShadowRootLike, PageElementLike>
   truncated: boolean
 } {
   const roots: Array<PageDocumentLike | PageShadowRootLike> = [doc]
+  const rootElements = new Map<PageDocumentLike | PageShadowRootLike, PageElementLike[]>()
   const parentRoots = new Map<PageShadowRootLike, PageDocumentLike | PageShadowRootLike>()
+  const rootHosts = new Map<PageShadowRootLike, PageElementLike>()
   const seen = new Set<PageDocumentLike | PageShadowRootLike>([doc])
   let scanned = 0
   let truncated = false
   const visit = (root: PageDocumentLike | PageShadowRootLike, depth: number) => {
+    const collected: PageElementLike[] = []
+    rootElements.set(root, collected)
     for (const element of root.querySelectorAll("*")) {
-      if (++scanned > MAX_SCANNED_ELEMENTS) {
+      if (++scanned > maxScannedElements) {
         truncated = true
         return
       }
+      collected.push(element)
       const shadow = element.shadowRoot
       if (shadow && !seen.has(shadow)) {
         if (depth >= MAX_SHADOW_DEPTH) {
@@ -186,6 +208,7 @@ function collectRoots(doc: PageDocumentLike): {
         }
         seen.add(shadow)
         parentRoots.set(shadow, root)
+        rootHosts.set(shadow, element)
         roots.push(shadow)
         visit(shadow, depth + 1)
         if (truncated) return
@@ -193,11 +216,15 @@ function collectRoots(doc: PageDocumentLike): {
     }
   }
   visit(doc, 0)
-  return { roots, parentRoots, truncated }
+  return { roots, rootElements, parentRoots, rootHosts, truncated }
 }
 
 export function createPagePrivacyPolicy(options: PagePrivacyPolicyOptions = {}) {
   const extraHighImpact = statelessPattern(options.extraHighImpactPattern)
+  const maxScannedElements =
+    typeof options.maxScannedElements === "number" && Number.isFinite(options.maxScannedElements)
+      ? Math.min(MAX_CONFIGURABLE_SCANNED_ELEMENTS, Math.max(1, Math.trunc(options.maxScannedElements)))
+      : DEFAULT_MAX_SCANNED_ELEMENTS
 
   function isSensitiveElement(element: PageElementLike | null): boolean {
     if (!element) return false
@@ -219,7 +246,11 @@ export function createPagePrivacyPolicy(options: PagePrivacyPolicyOptions = {}) 
     return false
   }
 
-  function sensitiveInRoot(root: PageDocumentLike | PageShadowRootLike, add: (element: PageElementLike) => void): boolean {
+  function sensitiveInRoot(
+    root: PageDocumentLike | PageShadowRootLike,
+    elements: readonly PageElementLike[],
+    add: (element: PageElementLike) => void,
+  ): boolean {
     let hit = false
     const mark = (element: PageElementLike) => {
       hit = true
@@ -229,7 +260,7 @@ export function createPagePrivacyPolicy(options: PagePrivacyPolicyOptions = {}) 
     for (const element of root.querySelectorAll(SENSITIVE_FIELD_SELECTOR)) {
       if (isSensitiveElement(element)) mark(element)
     }
-    for (const element of root.querySelectorAll("*")) {
+    for (const element of elements) {
       if (options.isSensitiveElement?.(element)) mark(element)
       else if (element.isContentEditable && hasSensitiveFieldMetadata(element)) mark(element)
     }
@@ -245,36 +276,40 @@ export function createPagePrivacyPolicy(options: PagePrivacyPolicyOptions = {}) 
         found.push(element)
       }
     }
-    const { roots, truncated } = collectRoots(doc)
-    for (const root of roots) sensitiveInRoot(root, add)
+    const { roots, rootElements, truncated } = collectRoots(doc, maxScannedElements)
+    for (const root of roots) sensitiveInRoot(root, rootElements.get(root) ?? [], add)
     return { elements: found, truncated }
   }
 
   function taintedElementsIn(doc: PageDocumentLike): {
     roots: Array<PageDocumentLike | PageShadowRootLike>
+    rootElements: Map<PageDocumentLike | PageShadowRootLike, PageElementLike[]>
+    parentRoots: Map<PageShadowRootLike, PageDocumentLike | PageShadowRootLike>
+    rootHosts: Map<PageShadowRootLike, PageElementLike>
     tainted: Set<PageElementLike>
     truncated: boolean
   } {
-    const { roots, parentRoots, truncated } = collectRoots(doc)
+    const { roots, rootElements, parentRoots, rootHosts, truncated } = collectRoots(doc, maxScannedElements)
     const tainted = new Set<PageElementLike>()
     const markAncestors = (element: PageElementLike) => {
       for (const ancestor of walkAncestors(element)) tainted.add(ancestor)
     }
     for (const root of roots) {
-      if (!sensitiveInRoot(root, markAncestors)) continue
+      if (!sensitiveInRoot(root, rootElements.get(root) ?? [], markAncestors)) continue
       // Propagate taint across shadow hosts even when fake/detached nodes omit getRootNode().
       let cursor: PageDocumentLike | PageShadowRootLike | undefined = root
-      while (cursor && "host" in cursor) {
-        if (cursor.host) markAncestors(cursor.host)
-        cursor = parentRoots.get(cursor)
+      while (cursor && (rootHosts.has(cursor as PageShadowRootLike) || "host" in cursor)) {
+        const host = rootHosts.get(cursor as PageShadowRootLike) ?? (cursor as PageShadowRootLike).host
+        if (host) markAncestors(host)
+        cursor = parentRoots.get(cursor as PageShadowRootLike)
       }
     }
-    return { roots, tainted, truncated }
+    return { roots, rootElements, parentRoots, rootHosts, tainted, truncated }
   }
 
   function hasSensitiveContent(doc: PageDocumentLike): boolean {
     if (options.isSensitiveDocument?.(doc)) return true
-    const { roots, truncated } = collectRoots(doc)
+    const { roots, rootElements, truncated } = collectRoots(doc, maxScannedElements)
     if (truncated) return true
     for (const root of roots) {
       if (root.querySelector("iframe") !== null) return true
@@ -282,7 +317,7 @@ export function createPagePrivacyPolicy(options: PagePrivacyPolicyOptions = {}) 
       for (const element of root.querySelectorAll(SENSITIVE_FIELD_SELECTOR)) {
         if (isSensitiveElement(element)) return true
       }
-      for (const element of root.querySelectorAll("*")) {
+      for (const element of rootElements.get(root) ?? []) {
         if (options.isSensitiveElement?.(element)) return true
         if (element.isContentEditable && hasSensitiveFieldMetadata(element)) return true
       }
@@ -567,27 +602,136 @@ export function createPagePrivacyPolicy(options: PagePrivacyPolicyOptions = {}) 
     }
   }
 
+  function evaluateVisibleNonSensitiveText(
+    doc: PageDocumentLike,
+    needle: string,
+    config: {
+      isHidden?: (element: PageElementLike) => boolean
+      isExcluded?: (element: PageElementLike) => boolean
+    } = {},
+  ): VisibleTextMatchResult {
+    const target = needle.trim()
+    if (!target) return "not-found"
+    if (options.isSensitiveDocument?.(doc)) return "indeterminate"
+    const { roots, rootElements, parentRoots, rootHosts, tainted, truncated } = taintedElementsIn(doc)
+    if (truncated) return "indeterminate"
+
+    const isNonVisibleTag = (tag: string) =>
+      tag === "script" || tag === "style" || tag === "noscript" || tag === "template" || tag === "head"
+
+    // When walking childNodes we descend through non-sensitive layout ancestors (like <body>)
+    // and skip only genuinely non-visible, hidden, sensitive, or excluded subtrees.
+    const isSkippedSubtree = (element: PageElementLike): boolean => {
+      const tag = element.tagName.toLowerCase()
+      if (isNonVisibleTag(tag)) return true
+      if (isSensitiveElement(element) || config.isExcluded?.(element)) return true
+      if (element.hasAttribute("hidden") || element.getAttribute("aria-hidden")?.toLowerCase() === "true") return true
+      if (config.isHidden?.(element)) return true
+      return false
+    }
+
+    const isShadowRootSkipped = (root: PageDocumentLike | PageShadowRootLike): boolean => {
+      let current: PageDocumentLike | PageShadowRootLike | undefined = root
+      const seenRoots = new Set<PageDocumentLike | PageShadowRootLike>()
+      while (current && !seenRoots.has(current)) {
+        seenRoots.add(current)
+        const host = rootHosts.get(current as PageShadowRootLike) ?? (current as PageShadowRootLike).host
+        if (!host) break
+        for (const ancestor of walkAncestors(host)) {
+          if (isSkippedSubtree(ancestor)) return true
+        }
+        current = parentRoots.get(current as PageShadowRootLike)
+      }
+      return false
+    }
+
+    const isSkippedFlatElement = (element: PageElementLike): boolean => tainted.has(element) || isSkippedSubtree(element)
+
+    const collectVisibleTextFromNodes = (nodes: Iterable<PageNodeLike>): { text: string; truncated: boolean } => {
+      const chunks: string[] = []
+      const stack: PageNodeLike[] = [...nodes].reverse()
+      let visited = 0
+      let budgetExhausted = false
+      while (stack.length > 0) {
+        if (++visited > maxScannedElements * 2) {
+          budgetExhausted = true
+          break
+        }
+        const node = stack.pop()!
+        if (node.nodeType === 3) {
+          const text = node.nodeValue ?? node.textContent ?? ""
+          if (text) chunks.push(text)
+          continue
+        }
+        if (node.nodeType === 1) {
+          const element = node as unknown as PageElementLike
+          if (isSkippedSubtree(element)) continue
+          if (element.childNodes) {
+            const children = [...element.childNodes]
+            for (let i = children.length - 1; i >= 0; i--) stack.push(children[i]!)
+          }
+        }
+      }
+      return { text: chunks.join(""), truncated: budgetExhausted }
+    }
+
+    let anyTruncated = false
+    for (const root of roots) {
+      if (isShadowRootSkipped(root)) continue
+      // Real DOM and rich node trees expose childNodes, letting us read only visible Text nodes
+      // without leaking <script>, <style>, hidden, sensitive, or excluded descendant text.
+      const docRoot = root as PageDocumentLike
+      const shadowRoot = root as PageShadowRootLike
+      const entryElement = docRoot.body ?? docRoot.documentElement
+      if (entryElement?.childNodes) {
+        if (!isSkippedSubtree(entryElement)) {
+          const collected = collectVisibleTextFromNodes(entryElement.childNodes)
+          if (collected.text.includes(target) || collected.text.replace(/\s+/g, " ").includes(target)) return "found"
+          if (collected.truncated) anyTruncated = true
+        }
+        continue
+      }
+      if (shadowRoot.childNodes) {
+        const collected = collectVisibleTextFromNodes(shadowRoot.childNodes)
+        if (collected.text.includes(target) || collected.text.replace(/\s+/g, " ").includes(target)) return "found"
+        if (collected.truncated) anyTruncated = true
+        continue
+      }
+
+      // Fallback for minimal mock documents that omit childNodes: inspect only non-container leaf
+      // elements so aggregate parent textContent cannot leak excluded/script descendants.
+      const elements = rootElements.get(root) ?? []
+      const excludedAncestors = new Set<PageElementLike>()
+      const hasElementChildren = new Set<PageElementLike>()
+      for (const element of elements) {
+        if (element.parentElement) hasElementChildren.add(element.parentElement)
+        if (element.children && !element.children[Symbol.iterator]().next().done) {
+          hasElementChildren.add(element)
+        }
+        if (isSkippedFlatElement(element)) {
+          for (const ancestor of walkAncestors(element)) excludedAncestors.add(ancestor)
+        }
+      }
+      for (const element of elements) {
+        if (isSkippedFlatElement(element) || excludedAncestors.has(element) || hasElementChildren.has(element)) continue
+        const tag = element.tagName.toLowerCase()
+        if ((tag === "body" || tag === "html") && elements.length > 1) continue
+        const text = element.textContent
+        if (text && text.includes(target)) return "found"
+      }
+    }
+    return anyTruncated ? "indeterminate" : "not-found"
+  }
+
   function hasVisibleNonSensitiveText(
     doc: PageDocumentLike,
     needle: string,
-    config: { isHidden?: (element: PageElementLike) => boolean } = {},
+    config: {
+      isHidden?: (element: PageElementLike) => boolean
+      isExcluded?: (element: PageElementLike) => boolean
+    } = {},
   ): boolean {
-    const target = needle.trim()
-    if (!target || options.isSensitiveDocument?.(doc)) return false
-    const { roots, tainted, truncated } = taintedElementsIn(doc)
-    if (truncated) return false
-    for (const root of roots) {
-      for (const element of root.querySelectorAll("*")) {
-        if (tainted.has(element) || isSensitiveElement(element)) continue
-        const tag = element.tagName.toLowerCase()
-        if (tag === "script" || tag === "style" || tag === "noscript" || tag === "template") continue
-        if (element.hasAttribute("hidden") || element.getAttribute("aria-hidden")?.toLowerCase() === "true") continue
-        if (config.isHidden?.(element)) continue
-        const text = element.textContent
-        if (text && text.includes(target)) return true
-      }
-    }
-    return false
+    return evaluateVisibleNonSensitiveText(doc, needle, config) === "found"
   }
 
   return {
@@ -596,6 +740,7 @@ export function createPagePrivacyPolicy(options: PagePrivacyPolicyOptions = {}) 
     readSafeSelection,
     requiresConfirmation,
     collectInteractiveSnapshot,
+    evaluateVisibleNonSensitiveText,
     hasVisibleNonSensitiveText,
   }
 }

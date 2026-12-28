@@ -107,6 +107,7 @@ export interface PageObservation {
   screenshotSuppressedReason?: "sensitive-fields" | "unavailable" | "too-large"
   snapshot?: PageInteractiveSnapshot
 }
+export type AgentPageObservation = Omit<PageObservation, "screenshot" | "screenshotSuppressedReason">
 export type PageAction =
   | { action: "click"; x: number; y: number; confirm?: boolean }
   | { action: "click"; target: BrowserElementTarget; confirm?: boolean }
@@ -211,6 +212,10 @@ export interface Methods {
     params: Record<string, never>
     result: { version: number; epoch: string; instance: string; context: string }
   }
+  "bridge.capabilities": {
+    params: Record<string, never>
+    result: { capabilities: Capability[] }
+  }
   "workspace.get": { params: Record<string, never>; result: { name: string } }
   "workspace.set": { params: { name: string }; result: { name: string } }
   "page.read": { params: { tabId?: number }; result: PageInfo }
@@ -248,6 +253,10 @@ export interface Methods {
   "editor.write.detail": { params: { id: string }; result: { id: string; fullText: string } }
   "editor.write.decide": { params: { id: string; allow: boolean }; result: { accepted: boolean } }
   "access.request": { params: { capabilities: Capability[] }; result: { id: string; status: "pending" | "granted" } }
+  "access.status": {
+    params: { id: string }
+    result: { id: string; status: "pending" | "granted" | "denied" | "expired" }
+  }
   "access.pending": { params: Record<string, never>; result: { requests: AccessRequest[] } }
   "access.decide": { params: { id: string; allow: boolean }; result: { accepted: boolean } }
   "access.grants": { params: Record<string, never>; result: { grants: AccessRequest[] } }
@@ -353,6 +362,7 @@ export function decodeIncoming(value: unknown): Incoming {
   let valid = false
   switch (value.method) {
     case "bridge.info":
+    case "bridge.capabilities":
     case "workspace.get":
     case "access.pending":
     case "access.grants":
@@ -460,6 +470,7 @@ export function decodeIncoming(value: unknown): Incoming {
       valid = exact(p, ["id", "allow"]) && identifier(p.id) && typeof p.allow === "boolean"
       break
     case "editor.write.detail":
+    case "access.status":
     case "access.revoke":
       valid = exact(p, ["id"]) && identifier(p.id)
       break
@@ -502,7 +513,7 @@ function decodeViewport(value: unknown): PageViewport {
     fail("PROTOCOL", "Invalid viewport response")
   return value as unknown as PageViewport
 }
-function decodeScreenshot(value: unknown): PageScreenshot {
+export function decodeScreenshot(value: unknown): PageScreenshot {
   if (
     !record(value) ||
     !exact(value, ["dataUrl", "width", "height", "pixelRatio", "mimeType"]) ||
@@ -576,6 +587,20 @@ function decodeInteractiveSnapshot(value: unknown): PageInteractiveSnapshot {
     elements,
   }
 }
+export function decodeAgentObservation(value: unknown): AgentPageObservation {
+  if (!record(value) || !boundedJson(value) || !exact(value, ["page", "viewport", "sensitiveFields", "snapshot"]))
+    fail("PROTOCOL", "Invalid agent page observation")
+  const page = decodePage(value.page)
+  const viewport = decodeViewport(value.viewport)
+  if (typeof value.sensitiveFields !== "boolean") fail("PROTOCOL", "Invalid sensitive field marker")
+  const snapshot = value.snapshot !== undefined ? decodeInteractiveSnapshot(value.snapshot) : undefined
+  return {
+    page,
+    viewport,
+    sensitiveFields: value.sensitiveFields,
+    ...(snapshot !== undefined ? { snapshot } : {}),
+  }
+}
 export function decodeObservation(value: unknown): PageObservation {
   if (
     !record(value) ||
@@ -586,7 +611,11 @@ export function decodeObservation(value: unknown): PageObservation {
   const page = decodePage(value.page)
   const viewport = decodeViewport(value.viewport)
   if (typeof value.sensitiveFields !== "boolean") fail("PROTOCOL", "Invalid sensitive field marker")
-  if (value.screenshot !== undefined) decodeScreenshot(value.screenshot)
+  if (value.screenshot !== undefined) {
+    if (value.sensitiveFields || value.screenshotSuppressedReason !== undefined)
+      fail("PROTOCOL", "Screenshot cannot accompany sensitive or suppressed observations")
+    decodeScreenshot(value.screenshot)
+  }
   if (
     value.screenshotSuppressedReason !== undefined &&
     !["sensitive-fields", "unavailable", "too-large"].includes(String(value.screenshotSuppressedReason))
@@ -860,6 +889,9 @@ export function decodeResult(method: Method, value: unknown): unknown {
         value.instance.length <= 128 &&
         ["ui", "web", "native"].includes(String(value.context))
       break
+    case "bridge.capabilities":
+      valid = exact(value, ["capabilities"]) && validCapabilities(value.capabilities)
+      break
     case "workspace.get":
     case "workspace.set":
       valid = exact(value, ["name"]) && typeof value.name === "string" && value.name.length > 0 && value.name.length <= 80
@@ -960,6 +992,12 @@ export function decodeResult(method: Method, value: unknown): unknown {
       break
     case "access.request":
       valid = exact(value, ["id", "status"]) && identifier(value.id) && ["pending", "granted"].includes(String(value.status))
+      break
+    case "access.status":
+      valid =
+        exact(value, ["id", "status"]) &&
+        identifier(value.id) &&
+        ["pending", "granted", "denied", "expired"].includes(String(value.status))
       break
     case "editor.write.pending":
       valid =

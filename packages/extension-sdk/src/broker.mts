@@ -22,6 +22,7 @@ import {
   BridgeError,
   capabilities,
   decodeActionResult,
+  decodeAgentObservation,
   decodeEditorIdentity,
   decodeEditorCommit,
   validEditorCommitSnapshot,
@@ -32,6 +33,7 @@ import {
   decodeIncoming,
   decodeObservation,
   decodePage,
+  decodeScreenshot,
   decodeWaitCondition,
   decodeWaitResult,
   fail,
@@ -134,6 +136,7 @@ interface Session {
   dirty: Set<Topic>
   flushing: boolean
   timer?: ReturnType<typeof setTimeout>
+  requestOutcomes: Map<string, "granted" | "denied" | "expired">
   dispose: () => void
 }
 export interface BrokerOptions {
@@ -142,11 +145,15 @@ export interface BrokerOptions {
   policy: Policy
   loadGrants(): Promise<unknown>
   saveGrants(value: unknown): Promise<void>
+  /** Optional fallback invoked to erase persisted grants if `saveGrants` fails while revoking all grants. */
+  clearGrants?(): Promise<void>
   workspace(): Promise<string>
   setWorkspace(name: string): Promise<void>
   activeTab(): Promise<number>
   preparePage(tabId: number): Promise<string>
   authorizeOrigin(origin: string): Promise<boolean>
+  /** Set to `false` to disable viewport screenshots across all sessions even when `capturePage` is configured. */
+  allowScreenshots?: boolean
   capturePage?(
     tabId: number,
     context: { signal: AbortSignal; assertAuthorized(): void },
@@ -211,13 +218,18 @@ export function createBroker(options: BrokerOptions) {
   const epoch = crypto.randomUUID()
   const sessions = new Set<Session>()
   const approvals = new Map<string, { request: AccessRequest; session: Session }>()
+  const approvalTimers = new Map<string, ReturnType<typeof setTimeout>>()
   const agents = new Map<string, Session>()
   const agentCalls = new Map<string, { session: Session; resolve: (value: unknown) => void; reject: (error: Error) => void }>()
   const actionTails = new Map<string, Promise<void>>()
   const buckets = new Map<string, { tokens: number; at: number }>()
   let grants: Grant[] = []
   const dynamicOrigins = new Set<string>()
-  const isOriginAllowed = (origin: string) => options.policy.origins.includes(origin) || dynamicOrigins.has(origin)
+  const revokedDynamicOrigins = new Set<string>()
+  const pendingPermissionRevokes = new Set<string>()
+  let dynamicOriginsDirty = false
+  const isOriginAllowed = (origin: string) =>
+    options.policy.origins.includes(origin) || (dynamicOrigins.has(origin) && !revokedDynamicOrigins.has(origin))
   const nativeCapabilities = new Set<Capability>(
     (options.nativeCapabilities ?? []).filter((cap): cap is Capability => capabilities.includes(cap)),
   )
@@ -241,6 +253,10 @@ export function createBroker(options: BrokerOptions) {
     return nativeCapabilities
   }
   let paused = false
+  let pauseSeq = 0
+  let pauseChangedDuringLoad = false
+  let persistenceDirty = false
+  const revokedGrantIds = new Set<string>()
   let lastActivity: BrowserSessionActivity | undefined
   const editorApprovals = new Map<
     string,
@@ -269,8 +285,13 @@ export function createBroker(options: BrokerOptions) {
   let uiGlobalAt = Date.now()
   let writes: Promise<unknown> = Promise.resolve()
   const invalidatedTabs = new Set<number>()
-  const activeWaits = new Set<{ session: Session; grant?: Grant; abort: (code?: "NOT_AUTHORIZED" | "PAUSED") => void }>()
-  const activeActions = new Set<{ session: Session; grant?: Grant; abort: (code?: "NOT_AUTHORIZED" | "PAUSED") => void }>()
+  interface ActiveOperation {
+    session: Session
+    grant?: Grant
+    origins: Set<string>
+    abort: (code?: "NOT_AUTHORIZED" | "PAUSED") => void
+  }
+  const activeOps = new Set<ActiveOperation>()
   let invalidation: Promise<void> | undefined
   let closed = false
   let revokedDuringLoad = false
@@ -293,45 +314,57 @@ export function createBroker(options: BrokerOptions) {
       if (pruned && options.saveDynamicOrigins) await options.saveDynamicOrigins([...dynamicOrigins])
     }
     const value = await options.loadGrants()
-    if (
-      !revokedDuringLoad &&
-      boundedJson(value) &&
-      record(value) &&
-      value.version === 1 &&
-      Array.isArray(value.grants) &&
-      value.grants.length <= 64
-    ) {
-      grants = value.grants.filter(
-        (g): g is Grant =>
-          record(g) &&
-          identifier(g.id) &&
-          typeof g.key === "string" &&
-          g.key.length < 512 &&
-          typeof g.origin === "string" &&
-          isOriginAllowed(g.origin) &&
-          Number.isSafeInteger(g.tabId) &&
-          Number(g.tabId) >= 0 &&
-          typeof g.documentId === "string" &&
-          g.documentId.length > 0 &&
-          g.documentId.length <= 128 &&
-          Array.isArray(g.capabilities) &&
-          g.capabilities.length > 0 &&
-          new Set(g.capabilities).size === g.capabilities.length &&
-          g.capabilities.every((c) => capabilities.includes(c as Capability)) &&
-          typeof g.expiresAt === "number" &&
-          g.expiresAt > Date.now() &&
-          g.expiresAt <= Date.now() + 3_600_000 &&
-          (g.editor === undefined ||
-            descriptors.some(
-              (item) =>
-                record(g.editor) &&
-                g.editor.id === item.id &&
-                g.editor.version === item.version &&
-                item.origins.includes(g.origin as string),
-            )) &&
-          (!g.capabilities.some(editorMethod) || g.editor !== undefined) &&
-          g.key === `web:${g.origin}:${g.tabId}:${g.documentId}`,
-      )
+    if (value !== undefined) {
+      if (record(value) && value.paused === true) {
+        paused = true
+      }
+      if (
+        !boundedJson(value) ||
+        !record(value) ||
+        value.version !== 1 ||
+        !Array.isArray(value.grants) ||
+        value.grants.length > 64 ||
+        (value.paused !== undefined && typeof value.paused !== "boolean")
+      ) {
+        // Fail closed if persisted authorization state is unreadable or corrupted.
+        paused = true
+        grants = []
+      } else {
+        if (!pauseChangedDuringLoad) paused = value.paused === true
+        if (!revokedDuringLoad) {
+          grants = value.grants.filter(
+            (g): g is Grant =>
+              record(g) &&
+              identifier(g.id) &&
+              typeof g.key === "string" &&
+              g.key.length < 512 &&
+              typeof g.origin === "string" &&
+              isOriginAllowed(g.origin) &&
+              Number.isSafeInteger(g.tabId) &&
+              Number(g.tabId) >= 0 &&
+              typeof g.documentId === "string" &&
+              g.documentId.length > 0 &&
+              g.documentId.length <= 128 &&
+              Array.isArray(g.capabilities) &&
+              g.capabilities.length > 0 &&
+              new Set(g.capabilities).size === g.capabilities.length &&
+              g.capabilities.every((c) => capabilities.includes(c as Capability)) &&
+              typeof g.expiresAt === "number" &&
+              g.expiresAt > Date.now() &&
+              g.expiresAt <= Date.now() + 3_600_000 &&
+              (g.editor === undefined ||
+                descriptors.some(
+                  (item) =>
+                    record(g.editor) &&
+                    g.editor.id === item.id &&
+                    g.editor.version === item.version &&
+                    item.origins.includes(g.origin as string),
+                )) &&
+              (!g.capabilities.some(editorMethod) || g.editor !== undefined) &&
+              g.key === `web:${g.origin}:${g.tabId}:${g.documentId}`,
+          )
+        }
+      }
     }
   })()
   // Keep a rejected initialization observable to each request without an unhandled rejection.
@@ -341,16 +374,123 @@ export function createBroker(options: BrokerOptions) {
     writes = result.catch(() => undefined)
     return result
   }
-  function persist(receipts = grants) {
-    const value = { version: 1, grants: receipts }
+  function liveGrants() {
+    return grants.filter((g) => !revokedGrantIds.has(g.id))
+  }
+  function liveDynamicOrigins() {
+    return [...dynamicOrigins].filter((origin) => !revokedDynamicOrigins.has(origin))
+  }
+  function abortOpsForPredicate(
+    predicate: (op: ActiveOperation) => boolean,
+    code: "NOT_AUTHORIZED" | "PAUSED" = "NOT_AUTHORIZED",
+  ) {
+    for (const op of activeOps) if (predicate(op)) op.abort(code)
+  }
+  function opMatchesOrigin(op: ActiveOperation, matcher: (origin: string) => boolean): boolean {
+    if (op.session.identity.kind === "web" && matcher(op.session.identity.origin)) return true
+    for (const origin of op.origins) if (matcher(origin)) return true
+    return false
+  }
+  function trackOperation(
+    session: Session,
+    parentSignal: AbortSignal,
+    config: { grant?: Grant; origins?: readonly string[]; label: string },
+  ) {
+    const startPauseSeq = pauseSeq
+    const controller = new AbortController()
+    let abortReason: "NOT_AUTHORIZED" | "PAUSED" | undefined
+    const onParentAbort = () => controller.abort()
+    parentSignal.addEventListener("abort", onParentAbort, { once: true })
+    if (parentSignal.aborted) controller.abort()
+    const origins = new Set<string>(config.origins ?? [])
+    if (session.identity.kind === "web") origins.add(session.identity.origin)
+    const entry: ActiveOperation = {
+      session,
+      grant: config.grant,
+      origins,
+      abort: (code: "NOT_AUTHORIZED" | "PAUSED" = "NOT_AUTHORIZED") => {
+        abortReason ??= code
+        controller.abort()
+      },
+    }
+    activeOps.add(entry)
+    return {
+      entry,
+      signal: controller.signal,
+      addOrigin(origin: string) {
+        origins.add(origin)
+      },
+      rethrowIfAborted() {
+        if (abortReason === "PAUSED" || (session.identity.kind !== "ui" && (paused || pauseSeq !== startPauseSeq)))
+          fail("PAUSED", "Browser Agent automation was paused in the extension")
+        if (abortReason === "NOT_AUTHORIZED") fail("NOT_AUTHORIZED", `Access was revoked during ${config.label}`)
+      },
+      dispose() {
+        activeOps.delete(entry)
+        parentSignal.removeEventListener("abort", onParentAbort)
+      },
+    }
+  }
+  async function persist(receipts = liveGrants(), pausedState = paused) {
+    const value = { version: 1, ...(pausedState ? { paused: true } : {}), grants: receipts }
     if (!boundedJson(value)) fail("BUSY", "Stored authorization capacity exceeded")
-    return options.saveGrants(value)
+    await options.saveGrants(value)
+    persistenceDirty = false
+  }
+  async function persistRevocation(nextGrants: Grant[], nextPaused = paused) {
+    try {
+      await persist(nextGrants, nextPaused)
+      grants = nextGrants
+      for (const id of [...revokedGrantIds]) {
+        if (!grants.some((g) => g.id === id)) revokedGrantIds.delete(id)
+      }
+    } catch (error) {
+      // Security beats convenience: never leave a revoked grant persisted across Worker restart if storage can be wiped.
+      if (nextPaused && nextGrants.length > 0) {
+        try {
+          await persist([], true)
+          for (const approval of editorApprovals.values())
+            approval.finish(new BridgeError("NOT_AUTHORIZED", "All grants were cleared to persist revocation"))
+          abortOpsForPredicate((op) => op.grant !== undefined, "NOT_AUTHORIZED")
+          grants = []
+          revokedGrantIds.clear()
+          persistenceDirty = false
+          grantRevision++
+          return
+        } catch {
+          // Fall through to fail-closed dirty state below.
+        }
+      }
+      if (!nextPaused && options.clearGrants) {
+        try {
+          await options.clearGrants()
+          for (const approval of editorApprovals.values())
+            approval.finish(new BridgeError("NOT_AUTHORIZED", "All grants were cleared to persist revocation"))
+          abortOpsForPredicate((op) => op.grant !== undefined, "NOT_AUTHORIZED")
+          grants = []
+          revokedGrantIds.clear()
+          persistenceDirty = false
+          grantRevision++
+          return
+        } catch {
+          // Fall through to fail-closed dirty state below.
+        }
+      }
+      persistenceDirty = true
+      throw error
+    }
   }
   function activeGrant(session: Session, capability: Capability, editor?: AccessRequest["editor"]): Grant | undefined {
-    if (session.identity.kind === "ui" || session.identity.kind === "native" || invalidatedTabs.has(session.identity.tabId))
+    if (
+      persistenceDirty ||
+      session.identity.kind === "ui" ||
+      session.identity.kind === "native" ||
+      invalidatedTabs.has(session.identity.tabId)
+    )
       return undefined
     return grants.find(
       (grant) =>
+        !revokedGrantIds.has(grant.id) &&
         grant.key === session.identity.key &&
         grant.expiresAt > Date.now() &&
         grant.capabilities.includes(capability) &&
@@ -359,14 +499,36 @@ export function createBroker(options: BrokerOptions) {
   }
   function granted(session: Session, capability: Capability, editor?: AccessRequest["editor"]) {
     if (session.identity.kind === "ui") return true
+    if (persistenceDirty) return false
     if (session.identity.kind === "native") return !paused && nativeCapsFor(session).has(capability)
     return activeGrant(session, capability, editor) !== undefined
+  }
+  function supportedCapabilities(session: Session): Capability[] {
+    const supported: Capability[] = []
+    const nativeAllowed = session.identity.kind === "native" ? nativeCapsFor(session) : undefined
+    const originEditors =
+      session.identity.kind === "web" && options.editor
+        ? descriptors.filter((item) => item.origins.includes(session.identity.origin))
+        : []
+    for (const cap of capabilities) {
+      if (nativeAllowed && !nativeAllowed.has(cap)) continue
+      if (cap === "tabs.read" && !options.listTabs) continue
+      if (cap === "tabs.control" && !options.focusTab && !options.openTab) continue
+      if (cap === "page.navigate" && !options.navigatePage) continue
+      if (editorMethod(cap)) {
+        if (session.identity.kind !== "web" || !originEditors.some((item) => item.capabilities.includes(cap))) continue
+      }
+      supported.push(cap)
+    }
+    return supported
   }
   function requireUI(session: Session) {
     if (session.identity.kind !== "ui") fail("FORBIDDEN", "Open the extension to manage access")
   }
   function requireNotPaused(session: Session) {
-    if (paused && session.identity.kind !== "ui") fail("PAUSED", "Browser Agent automation is paused in the extension")
+    if (session.identity.kind === "ui") return
+    if (paused) fail("PAUSED", "Browser Agent automation is paused in the extension")
+    if (persistenceDirty) fail("NOT_AUTHORIZED", "Authorization storage is out of sync; retry revocation in the extension")
   }
   function requireCapability(session: Session, capability: Capability) {
     requireNotPaused(session)
@@ -463,14 +625,101 @@ export function createBroker(options: BrokerOptions) {
         queue(session, "workspace")
     }
   }
+  function recordRequestOutcome(session: Session, id: string, status: "granted" | "denied" | "expired") {
+    session.requestOutcomes.delete(id)
+    session.requestOutcomes.set(id, status)
+    while (session.requestOutcomes.size > 32) {
+      const oldest = session.requestOutcomes.keys().next().value
+      if (oldest === undefined) break
+      session.requestOutcomes.delete(oldest)
+    }
+  }
+  function clearApprovalTimer(id: string) {
+    const timer = approvalTimers.get(id)
+    if (timer) {
+      clearTimeout(timer)
+      approvalTimers.delete(id)
+    }
+  }
+  function scheduleApprovalExpiry(id: string, expiresAt: number) {
+    clearApprovalTimer(id)
+    const delay = Math.max(0, expiresAt - Date.now())
+    const timer = setTimeout(() => {
+      approvalTimers.delete(id)
+      cleanupApprovals()
+    }, delay)
+    const timerHandle = timer as unknown as { unref?: () => void }
+    if (typeof timerHandle?.unref === "function") timerHandle.unref()
+    approvalTimers.set(id, timer)
+  }
   function cleanupApprovals() {
-    for (const [id, entry] of approvals)
-      if (entry.request.expiresAt <= Date.now() || !sessions.has(entry.session)) approvals.delete(id)
+    let expiredAny = false
+    for (const [id, entry] of approvals) {
+      if (entry.request.expiresAt <= Date.now() || !sessions.has(entry.session)) {
+        if (sessions.has(entry.session) && entry.request.expiresAt <= Date.now()) {
+          recordRequestOutcome(entry.session, entry.request.id, "expired")
+          expiredAny = true
+        }
+        clearApprovalTimer(id)
+        approvals.delete(id)
+      }
+    }
+    if (expiredAny) changed("access")
+  }
+  async function withTabTurn<T>(
+    tabId: number,
+    signal: AbortSignal,
+    rethrowIfAborted: () => void,
+    work: () => Promise<T>,
+  ): Promise<T> {
+    const key = `tab:${tabId}`
+    const prior = actionTails.get(key) ?? Promise.resolve()
+    let previousDone = false
+    void prior.then(() => {
+      previousDone = true
+    })
+    let release!: () => void
+    const turn = new Promise<void>((resolve) => {
+      release = resolve
+    })
+    const tail = prior.then(() => turn)
+    actionTails.set(key, tail)
+    try {
+      await new Promise<void>((resolve, reject) => {
+        if (signal.aborted) {
+          reject(new BridgeError("CANCELLED", "Request cancelled"))
+          return
+        }
+        const onAbort = () => reject(new BridgeError("CANCELLED", "Request cancelled"))
+        signal.addEventListener("abort", onAbort, { once: true })
+        void prior.then(() => {
+          signal.removeEventListener("abort", onAbort)
+          resolve()
+        })
+      })
+      rethrowIfAborted()
+      if (signal.aborted) fail("CANCELLED", "Request cancelled")
+      return await work()
+    } finally {
+      release()
+      if (previousDone) {
+        if (actionTails.get(key) === tail) actionTails.delete(key)
+      } else {
+        void prior.then(() => {
+          if (actionTails.get(key) === tail) actionTails.delete(key)
+        })
+      }
+    }
   }
   function agentKey(tabId: number, documentId: string) {
     return `${tabId}:${documentId}`
   }
-  async function pageTarget(session: Session, params: Record<string, unknown>, signal: AbortSignal) {
+  async function pageTarget(
+    session: Session,
+    params: Record<string, unknown>,
+    signal: AbortSignal,
+    onOriginResolved?: (origin: string) => void,
+  ) {
     let tabId = session.identity.tabId
     let documentId = session.identity.documentId
     if (session.identity.kind === "ui" || session.identity.kind === "native") {
@@ -491,12 +740,14 @@ export function createBroker(options: BrokerOptions) {
     const agent = agents.get(agentKey(tabId, documentId))
     if (!agent || agentCalls.size >= 32)
       fail("PAGE_UNAVAILABLE", "Page agent is unavailable; select a permitted page and try again")
+    onOriginResolved?.(agent.identity.origin)
     if (signal.aborted || !sessions.has(session)) fail("CANCELLED", "Request cancelled")
     if (session.identity.kind === "web" && agent.identity.origin !== session.identity.origin)
       fail("FORBIDDEN", "Page origin changed")
     if (session.identity.kind === "native") {
       if (!isOriginAllowed(agent.identity.origin) || !(await options.authorizeOrigin(agent.identity.origin)))
         fail("FORBIDDEN", "Active tab origin is outside the authorized site list")
+      if (!isOriginAllowed(agent.identity.origin)) fail("NOT_AUTHORIZED", "Site permission was revoked")
       if (signal.aborted || !sessions.has(session)) fail("CANCELLED", "Request cancelled")
     }
     return { tabId, documentId, agent }
@@ -538,115 +789,139 @@ export function createBroker(options: BrokerOptions) {
     return decode(result)
   }
   async function pageRead(session: Session, params: Record<string, unknown>, signal: AbortSignal) {
-    requireCapability(session, "page.read")
-    const { agent } = await pageTarget(session, params, signal)
-    const result = await requestAgent(agent, { v: VERSION, kind: "agent.read", id: crypto.randomUUID() }, decodePage, signal)
-    if (new URL(result.url).origin !== agent.identity.origin) fail("FORBIDDEN", "Page identity changed")
-    requireCapability(session, "page.read")
-    return result
+    const grant = requireGrant(session, "page.read")
+    const op = trackOperation(session, signal, { grant, label: "page read" })
+    try {
+      const { agent } = await pageTarget(session, params, op.signal, op.addOrigin)
+      op.rethrowIfAborted()
+      requireGrant(session, "page.read", grant)
+      if (session.identity.kind === "native" && !isOriginAllowed(agent.identity.origin))
+        fail("NOT_AUTHORIZED", "Site permission was revoked")
+      const result = await requestAgent(
+        agent,
+        { v: VERSION, kind: "agent.read", id: crypto.randomUUID() },
+        decodePage,
+        op.signal,
+      )
+      op.rethrowIfAborted()
+      if (new URL(result.url).origin !== agent.identity.origin) fail("FORBIDDEN", "Page identity changed")
+      requireGrant(session, "page.read", grant)
+      if (session.identity.kind === "native" && !isOriginAllowed(agent.identity.origin))
+        fail("NOT_AUTHORIZED", "Site permission was revoked")
+      return result
+    } catch (reason) {
+      op.rethrowIfAborted()
+      throw reason
+    } finally {
+      op.dispose()
+    }
   }
   async function pageObserve(session: Session, params: Record<string, unknown>, signal: AbortSignal) {
-    requireCapability(session, "page.observe")
-    const { tabId, agent } = await pageTarget(session, params, signal)
-    const snapshotOpts =
-      params.includeSnapshot === true
-        ? {
-            includeSnapshot: true as const,
-            ...(params.maxElements !== undefined ? { maxElements: Number(params.maxElements) } : {}),
-          }
-        : {}
-    const assertAuthorized = () => {
-      if (signal.aborted) fail("CANCELLED", "Observation cancelled")
-      if (!sessions.has(session)) fail("DISCONNECTED", "The requesting document disconnected")
-      requireCapability(session, "page.observe")
+    const grant = requireGrant(session, "page.observe")
+    const op = trackOperation(session, signal, { grant, label: "page observation" })
+    try {
+      const { tabId, agent } = await pageTarget(session, params, op.signal, op.addOrigin)
+      const snapshotOpts =
+        params.includeSnapshot === true
+          ? {
+              includeSnapshot: true as const,
+              ...(params.maxElements !== undefined ? { maxElements: Number(params.maxElements) } : {}),
+            }
+          : {}
+      const assertAuthorized = () => {
+        op.rethrowIfAborted()
+        if (op.signal.aborted) fail("CANCELLED", "Observation cancelled")
+        if (!sessions.has(session)) fail("DISCONNECTED", "The requesting document disconnected")
+        requireGrant(session, "page.observe", grant)
+        if (session.identity.kind === "native" && !isOriginAllowed(agent.identity.origin))
+          fail("NOT_AUTHORIZED", "Site permission was revoked")
+        if (agents.get(agentKey(tabId, agent.identity.documentId)) !== agent)
+          fail("FORBIDDEN", "The approved page navigated during observation")
+      }
+      assertAuthorized()
+      const wantScreenshot = params.includeScreenshot !== false
+      const observation = await requestAgent(
+        agent,
+        { v: VERSION, kind: "agent.observe", id: crypto.randomUUID(), ...(wantScreenshot ? {} : snapshotOpts) },
+        decodeAgentObservation,
+        op.signal,
+      )
+      if (new URL(observation.page.url).origin !== agent.identity.origin) fail("FORBIDDEN", "Page identity changed")
+      assertAuthorized()
+      if (!wantScreenshot) return observation
+      if (observation.sensitiveFields) {
+        const sensitiveObs =
+          params.includeSnapshot === true
+            ? await requestAgent(
+                agent,
+                { v: VERSION, kind: "agent.observe", id: crypto.randomUUID(), ...snapshotOpts },
+                decodeAgentObservation,
+                op.signal,
+              )
+            : observation
+        assertAuthorized()
+        return { ...sensitiveObs, screenshotSuppressedReason: "sensitive-fields" as const }
+      }
+      if (options.allowScreenshots === false || !options.capturePage) {
+        const fallbackObs =
+          params.includeSnapshot === true
+            ? await requestAgent(
+                agent,
+                { v: VERSION, kind: "agent.observe", id: crypto.randomUUID(), ...snapshotOpts },
+                decodeAgentObservation,
+                op.signal,
+              )
+            : observation
+        assertAuthorized()
+        return { ...fallbackObs, screenshotSuppressedReason: "unavailable" as const }
+      }
+      const beforeCapture = await requestAgent(
+        agent,
+        { v: VERSION, kind: "agent.observe", id: crypto.randomUUID() },
+        decodeAgentObservation,
+        op.signal,
+      )
+      assertAuthorized()
+      if (beforeCapture.sensitiveFields) {
+        const sensitiveObs =
+          params.includeSnapshot === true
+            ? await requestAgent(
+                agent,
+                { v: VERSION, kind: "agent.observe", id: crypto.randomUUID(), ...snapshotOpts },
+                decodeAgentObservation,
+                op.signal,
+              )
+            : beforeCapture
+        assertAuthorized()
+        return { ...sensitiveObs, screenshotSuppressedReason: "sensitive-fields" as const }
+      }
       if (agents.get(agentKey(tabId, agent.identity.documentId)) !== agent)
         fail("FORBIDDEN", "The approved page navigated during observation")
-    }
-    const wantScreenshot = params.includeScreenshot !== false
-    const observation = await requestAgent(
-      agent,
-      { v: VERSION, kind: "agent.observe", id: crypto.randomUUID(), ...(wantScreenshot ? {} : snapshotOpts) },
-      decodeObservation,
-      signal,
-    )
-    if (new URL(observation.page.url).origin !== agent.identity.origin) fail("FORBIDDEN", "Page identity changed")
-    assertAuthorized()
-    if (!wantScreenshot) return observation
-    if (observation.sensitiveFields) {
-      const sensitiveObs =
-        params.includeSnapshot === true
-          ? await requestAgent(
-              agent,
-              { v: VERSION, kind: "agent.observe", id: crypto.randomUUID(), ...snapshotOpts },
-              decodeObservation,
-              signal,
-            )
-          : observation
-      assertAuthorized()
-      return { ...sensitiveObs, screenshotSuppressedReason: "sensitive-fields" as const }
-    }
-    if (!options.capturePage) {
-      const fallbackObs =
-        params.includeSnapshot === true
-          ? await requestAgent(
-              agent,
-              { v: VERSION, kind: "agent.observe", id: crypto.randomUUID(), ...snapshotOpts },
-              decodeObservation,
-              signal,
-            )
-          : observation
-      assertAuthorized()
-      return { ...fallbackObs, screenshotSuppressedReason: "unavailable" as const }
-    }
-    const beforeCapture = await requestAgent(
-      agent,
-      { v: VERSION, kind: "agent.observe", id: crypto.randomUUID() },
-      decodeObservation,
-      signal,
-    )
-    assertAuthorized()
-    if (beforeCapture.sensitiveFields) {
-      const sensitiveObs =
-        params.includeSnapshot === true
-          ? await requestAgent(
-              agent,
-              { v: VERSION, kind: "agent.observe", id: crypto.randomUUID(), ...snapshotOpts },
-              decodeObservation,
-              signal,
-            )
-          : beforeCapture
-      assertAuthorized()
-      return { ...sensitiveObs, screenshotSuppressedReason: "sensitive-fields" as const }
-    }
-    if (agents.get(agentKey(tabId, agent.identity.documentId)) !== agent)
-      fail("FORBIDDEN", "The approved page navigated during observation")
-    let latestObservation = beforeCapture
-    try {
-      const screenshot = await options.capturePage(tabId, { signal, assertAuthorized })
-      assertAuthorized()
-      if (agents.get(agentKey(tabId, agent.identity.documentId)) !== agent)
-        fail("FORBIDDEN", "The approved page navigated during screenshot capture")
-      if (screenshot.dataUrl.length > MAX_SCREENSHOT_CHARS)
-        throw new BridgeError("PAYLOAD_TOO_LARGE", "Viewport image exceeds bridge limits")
-      const afterCapture = await requestAgent(
-        agent,
-        { v: VERSION, kind: "agent.observe", id: crypto.randomUUID(), ...snapshotOpts },
-        decodeObservation,
-        signal,
-      )
-      latestObservation = afterCapture
-      assertAuthorized()
-      if (afterCapture.sensitiveFields) return { ...afterCapture, screenshotSuppressedReason: "sensitive-fields" as const }
-      if (new URL(afterCapture.page.url).origin !== agent.identity.origin)
-        fail("FORBIDDEN", "Page identity changed during screenshot capture")
-      for (const key of ["width", "height", "scrollX", "scrollY", "devicePixelRatio"] as const)
-        if (beforeCapture.viewport[key] !== afterCapture.viewport[key])
-          fail("PAGE_CHANGED", "The viewport changed during screenshot capture; observe again")
-      if ((screenshot.width === undefined) !== (screenshot.height === undefined))
-        fail("PROTOCOL", "Screenshot dimensions must be provided together")
-      const observed = decodeObservation({
-        ...afterCapture,
-        screenshot: {
+      let latestObservation = beforeCapture
+      try {
+        const screenshot = await options.capturePage(tabId, { signal: op.signal, assertAuthorized })
+        assertAuthorized()
+        if (agents.get(agentKey(tabId, agent.identity.documentId)) !== agent)
+          fail("FORBIDDEN", "The approved page navigated during screenshot capture")
+        if (screenshot.dataUrl.length > MAX_SCREENSHOT_CHARS)
+          throw new BridgeError("PAYLOAD_TOO_LARGE", "Viewport image exceeds bridge limits")
+        const afterCapture = await requestAgent(
+          agent,
+          { v: VERSION, kind: "agent.observe", id: crypto.randomUUID(), ...snapshotOpts },
+          decodeAgentObservation,
+          op.signal,
+        )
+        latestObservation = afterCapture
+        assertAuthorized()
+        if (afterCapture.sensitiveFields) return { ...afterCapture, screenshotSuppressedReason: "sensitive-fields" as const }
+        if (new URL(afterCapture.page.url).origin !== agent.identity.origin)
+          fail("FORBIDDEN", "Page identity changed during screenshot capture")
+        for (const key of ["width", "height", "scrollX", "scrollY", "devicePixelRatio"] as const)
+          if (beforeCapture.viewport[key] !== afterCapture.viewport[key])
+            fail("PAGE_CHANGED", "The viewport changed during screenshot capture; observe again")
+        if ((screenshot.width === undefined) !== (screenshot.height === undefined))
+          fail("PROTOCOL", "Screenshot dimensions must be provided together")
+        const encodedScreenshot = decodeScreenshot({
           ...screenshot,
           width: screenshot.width ?? Math.round(afterCapture.viewport.width * afterCapture.viewport.devicePixelRatio),
           height: screenshot.height ?? Math.round(afterCapture.viewport.height * afterCapture.viewport.devicePixelRatio),
@@ -654,39 +929,46 @@ export function createBroker(options: BrokerOptions) {
             screenshot.width === undefined
               ? afterCapture.viewport.devicePixelRatio
               : screenshot.width / afterCapture.viewport.width,
-        },
-      })
-      // Ensure the full response envelope (with worst-case 80-char request id) stays within MAX_BYTES.
-      if (!boundedJson({ v: VERSION, kind: "result", id: "x".repeat(80), value: observed }))
-        throw new BridgeError("PAYLOAD_TOO_LARGE", "Viewport observation exceeds bridge limits")
-      return observed
-    } catch (reason) {
-      assertAuthorized()
-      if (reason instanceof BridgeError && reason.code === "PAYLOAD_TOO_LARGE") {
-        const snapshotFallback =
+        })
+        const candidate = { ...afterCapture, screenshot: encodedScreenshot }
+        // Check the combined response envelope size BEFORE decodeObservation so oversized
+        // screenshot + snapshot combinations cleanly degrade to "too-large" instead of PROTOCOL.
+        if (!boundedJson({ v: VERSION, kind: "result", id: "x".repeat(80), value: candidate }))
+          throw new BridgeError("PAYLOAD_TOO_LARGE", "Viewport observation exceeds bridge limits")
+        return decodeObservation(candidate)
+      } catch (reason) {
+        assertAuthorized()
+        if (reason instanceof BridgeError && reason.code === "PAYLOAD_TOO_LARGE") {
+          const snapshotFallback =
+            params.includeSnapshot === true && latestObservation.snapshot === undefined
+              ? await requestAgent(
+                  agent,
+                  { v: VERSION, kind: "agent.observe", id: crypto.randomUUID(), ...snapshotOpts },
+                  decodeAgentObservation,
+                  op.signal,
+                )
+              : latestObservation
+          assertAuthorized()
+          return { ...snapshotFallback, screenshotSuppressedReason: "too-large" as const }
+        }
+        if (reason instanceof BridgeError) throw reason
+        const unavailableFallback =
           params.includeSnapshot === true && latestObservation.snapshot === undefined
             ? await requestAgent(
                 agent,
                 { v: VERSION, kind: "agent.observe", id: crypto.randomUUID(), ...snapshotOpts },
-                decodeObservation,
-                signal,
+                decodeAgentObservation,
+                op.signal,
               )
             : latestObservation
         assertAuthorized()
-        return { ...snapshotFallback, screenshotSuppressedReason: "too-large" as const }
+        return { ...unavailableFallback, screenshotSuppressedReason: "unavailable" as const }
       }
-      if (reason instanceof BridgeError) throw reason
-      const unavailableFallback =
-        params.includeSnapshot === true && latestObservation.snapshot === undefined
-          ? await requestAgent(
-              agent,
-              { v: VERSION, kind: "agent.observe", id: crypto.randomUUID(), ...snapshotOpts },
-              decodeObservation,
-              signal,
-            )
-          : latestObservation
-      assertAuthorized()
-      return { ...unavailableFallback, screenshotSuppressedReason: "unavailable" as const }
+    } catch (reason) {
+      op.rethrowIfAborted()
+      throw reason
+    } finally {
+      op.dispose()
     }
   }
   async function pageAction(
@@ -697,136 +979,75 @@ export function createBroker(options: BrokerOptions) {
     expectedGrant?: Grant,
   ) {
     const grant = requireGrant(session, capability, expectedGrant)
-    const actionController = new AbortController()
-    let abortReason: "NOT_AUTHORIZED" | "PAUSED" | undefined
-    const onParentAbort = () => actionController.abort()
-    signal.addEventListener("abort", onParentAbort, { once: true })
-    if (signal.aborted) actionController.abort()
-    const entry = {
-      session,
-      grant,
-      abort: (code: "NOT_AUTHORIZED" | "PAUSED" = "NOT_AUTHORIZED") => {
-        abortReason ??= code
-        actionController.abort()
-      },
-    }
-    activeActions.add(entry)
-    let release: (() => void) | undefined
-    let key: string | undefined
-    let tail: Promise<void> | undefined
-    let previous: Promise<void> | undefined
-    let previousDone = true
-    const rethrowIfAborted = () => {
-      if (abortReason === "PAUSED") fail("PAUSED", "Browser Agent automation was paused in the extension")
-      if (abortReason === "NOT_AUTHORIZED") fail("NOT_AUTHORIZED", "Access was revoked during action")
-    }
+    const op = trackOperation(session, signal, { grant, label: "action" })
     try {
       const selectedTab =
         session.identity.kind === "ui" || session.identity.kind === "native" ? await options.activeTab() : undefined
-      rethrowIfAborted()
-      if (actionController.signal.aborted) fail("CANCELLED", "Request cancelled")
-      key = selectedTab !== undefined ? `tab:${selectedTab}` : agentKey(session.identity.tabId, session.identity.documentId)
-      const prior = actionTails.get(key) ?? Promise.resolve()
-      previous = prior
-      previousDone = false
-      void prior.then(() => {
-        previousDone = true
+      op.rethrowIfAborted()
+      if (op.signal.aborted) fail("CANCELLED", "Request cancelled")
+      const targetTabId = selectedTab ?? session.identity.tabId
+      return await withTabTurn(targetTabId, op.signal, op.rethrowIfAborted, async () => {
+        requireGrant(session, capability, grant)
+        const { agent } = await pageTarget(
+          session,
+          selectedTab === undefined ? {} : { tabId: selectedTab },
+          op.signal,
+          op.addOrigin,
+        )
+        op.rethrowIfAborted()
+        if (op.signal.aborted) fail("CANCELLED", "Request cancelled")
+        requireGrant(session, capability, grant)
+        if (session.identity.kind === "native" && !isOriginAllowed(agent.identity.origin))
+          fail("NOT_AUTHORIZED", "Site permission was revoked")
+        const result = await requestAgent(
+          agent,
+          { v: VERSION, kind: "agent.action", id: crypto.randomUUID(), action },
+          decodeActionResult,
+          op.signal,
+        )
+        op.rethrowIfAborted()
+        requireGrant(session, capability, grant)
+        if (session.identity.kind === "native" && !isOriginAllowed(agent.identity.origin))
+          fail("NOT_AUTHORIZED", "Site permission was revoked")
+        return result
       })
-      const turn = new Promise<void>((resolve) => {
-        release = resolve
-      })
-      tail = prior.then(() => turn)
-      actionTails.set(key, tail)
-      await new Promise<void>((resolve, reject) => {
-        if (actionController.signal.aborted) {
-          reject(new BridgeError("CANCELLED", "Request cancelled"))
-          return
-        }
-        const onAbort = () => reject(new BridgeError("CANCELLED", "Request cancelled"))
-        actionController.signal.addEventListener("abort", onAbort, { once: true })
-        void prior.then(() => {
-          actionController.signal.removeEventListener("abort", onAbort)
-          resolve()
-        })
-      })
-      rethrowIfAborted()
-      if (actionController.signal.aborted) fail("CANCELLED", "Request cancelled")
-      requireGrant(session, capability, grant)
-      const { agent } = await pageTarget(
-        session,
-        selectedTab === undefined ? {} : { tabId: selectedTab },
-        actionController.signal,
-      )
-      rethrowIfAborted()
-      if (actionController.signal.aborted) fail("CANCELLED", "Request cancelled")
-      requireGrant(session, capability, grant)
-      const result = await requestAgent(
-        agent,
-        { v: VERSION, kind: "agent.action", id: crypto.randomUUID(), action },
-        decodeActionResult,
-        actionController.signal,
-      )
-      rethrowIfAborted()
-      requireGrant(session, capability, grant)
-      return result
     } catch (reason) {
-      rethrowIfAborted()
+      op.rethrowIfAborted()
       throw reason
     } finally {
-      activeActions.delete(entry)
-      signal.removeEventListener("abort", onParentAbort)
-      release?.()
-      if (key !== undefined && tail !== undefined) {
-        if (previousDone) {
-          if (actionTails.get(key) === tail) actionTails.delete(key)
-        } else if (previous) {
-          const settledKey = key
-          const settledTail = tail
-          void previous.then(() => {
-            if (actionTails.get(settledKey) === settledTail) actionTails.delete(settledKey)
-          })
-        }
-      }
+      op.dispose()
     }
   }
   async function pageWait(session: Session, params: Record<string, unknown>, signal: AbortSignal) {
     const grant = requireGrant(session, "page.wait")
     const condition = decodeWaitCondition(params)
-    const { tabId, agent } = await pageTarget(session, {}, signal)
-    requireGrant(session, "page.wait", grant)
-    const waitBudget = Math.min(7_500, (condition.timeoutMs ?? browserSnapshotLimits.defaultWaitMs) + 1_500)
-    const waitController = new AbortController()
-    let abortReason: "NOT_AUTHORIZED" | "PAUSED" | undefined
-    const onParentAbort = () => waitController.abort()
-    signal.addEventListener("abort", onParentAbort, { once: true })
-    const entry = {
-      session,
-      grant,
-      abort: (code: "NOT_AUTHORIZED" | "PAUSED" = "NOT_AUTHORIZED") => {
-        abortReason ??= code
-        waitController.abort()
-      },
-    }
-    activeWaits.add(entry)
+    const op = trackOperation(session, signal, { grant, label: "wait" })
     try {
+      const { tabId, agent } = await pageTarget(session, {}, op.signal, op.addOrigin)
+      op.rethrowIfAborted()
+      requireGrant(session, "page.wait", grant)
+      const waitBudget = Math.min(7_500, (condition.timeoutMs ?? browserSnapshotLimits.defaultWaitMs) + 1_500)
+      if (session.identity.kind === "native" && !isOriginAllowed(agent.identity.origin))
+        fail("NOT_AUTHORIZED", "Site permission was revoked")
       const result = await requestAgent(
         agent,
         { v: VERSION, kind: "agent.wait", id: crypto.randomUUID(), condition },
         decodeWaitResult,
-        waitController.signal,
+        op.signal,
         waitBudget,
       )
+      op.rethrowIfAborted()
       if (agents.get(agentKey(tabId, agent.identity.documentId)) !== agent)
         fail("PAGE_CHANGED", "The approved page navigated during wait")
       requireGrant(session, "page.wait", grant)
+      if (session.identity.kind === "native" && !isOriginAllowed(agent.identity.origin))
+        fail("NOT_AUTHORIZED", "Site permission was revoked")
       return result
     } catch (reason) {
-      if (abortReason === "PAUSED") fail("PAUSED", "Browser Agent automation was paused in the extension")
-      if (abortReason === "NOT_AUTHORIZED") fail("NOT_AUTHORIZED", "Access was revoked during wait")
+      op.rethrowIfAborted()
       throw reason
     } finally {
-      activeWaits.delete(entry)
-      signal.removeEventListener("abort", onParentAbort)
+      op.dispose()
     }
   }
   async function pageNavigate(session: Session, params: Record<string, unknown>, signal: AbortSignal, expectedGrant?: Grant) {
@@ -837,14 +1058,44 @@ export function createBroker(options: BrokerOptions) {
       fail("FORBIDDEN", "Web navigation is limited to the approved origin")
     if ((session.identity.kind === "ui" || session.identity.kind === "native") && !isOriginAllowed(target.origin))
       fail("FORBIDDEN", "Navigation origin is not in the authorized site list")
-    if (!(await options.authorizeOrigin(target.origin))) fail("FORBIDDEN", "Navigation origin is not permitted")
-    requireGrant(session, "page.navigate", grant)
     if (!options.navigatePage) fail("UNSUPPORTED", "Navigation is unavailable in this extension build")
-    const { tabId } = await pageTarget(session, {}, signal)
-    if (signal.aborted || !sessions.has(session)) fail("CANCELLED", "Request cancelled")
-    requireGrant(session, "page.navigate", grant)
-    await options.navigatePage(tabId, target.href)
-    return { accepted: true as const, action: "navigate" as const, url: target.href }
+    const op = trackOperation(session, signal, { grant, origins: [target.origin], label: "navigation" })
+    try {
+      if (!(await options.authorizeOrigin(target.origin))) fail("FORBIDDEN", "Navigation origin is not permitted")
+      op.rethrowIfAborted()
+      if ((session.identity.kind === "ui" || session.identity.kind === "native") && !isOriginAllowed(target.origin))
+        fail("NOT_AUTHORIZED", "Site permission was revoked")
+      requireGrant(session, "page.navigate", grant)
+      const selectedTab =
+        session.identity.kind === "ui" || session.identity.kind === "native" ? await options.activeTab() : undefined
+      op.rethrowIfAborted()
+      const targetTabId = selectedTab ?? session.identity.tabId
+      return await withTabTurn(targetTabId, op.signal, op.rethrowIfAborted, async () => {
+        requireGrant(session, "page.navigate", grant)
+        if ((session.identity.kind === "ui" || session.identity.kind === "native") && !isOriginAllowed(target.origin))
+          fail("NOT_AUTHORIZED", "Site permission was revoked")
+        const { tabId, agent } = await pageTarget(
+          session,
+          selectedTab === undefined ? {} : { tabId: selectedTab },
+          op.signal,
+          op.addOrigin,
+        )
+        op.rethrowIfAborted()
+        if (op.signal.aborted || !sessions.has(session)) fail("CANCELLED", "Request cancelled")
+        requireGrant(session, "page.navigate", grant)
+        if ((session.identity.kind === "ui" || session.identity.kind === "native") && !isOriginAllowed(target.origin))
+          fail("NOT_AUTHORIZED", "Site permission was revoked")
+        if (session.identity.kind === "native" && !isOriginAllowed(agent.identity.origin))
+          fail("NOT_AUTHORIZED", "Site permission was revoked")
+        await options.navigatePage!(tabId, target.href)
+        return { accepted: true as const, action: "navigate" as const, url: target.href }
+      })
+    } catch (reason) {
+      op.rethrowIfAborted()
+      throw reason
+    } finally {
+      op.dispose()
+    }
   }
   function parseHttpOrigin(rawUrl: string | undefined): string | undefined {
     if (!rawUrl) return undefined
@@ -872,77 +1123,113 @@ export function createBroker(options: BrokerOptions) {
     // Only fall back to pendingUrl when the tab has no committed url yet (for example, a newly created tab).
     return parseHttpOrigin(entry.pendingUrl)
   }
-  async function assertTabFocusOrigin(session: Session, tabId: number, expectedOrigin?: string): Promise<string> {
+  async function assertTabFocusOrigin(
+    session: Session,
+    tabId: number,
+    expectedOrigin?: string,
+    onOriginResolved?: (origin: string) => void,
+  ): Promise<string> {
     const rawTabs = await options.listTabs!()
     const match = rawTabs.find((entry) => entry.tabId === tabId)
     const origin = resolveTabOrigin(match)
     if (!origin) fail("FORBIDDEN", "Tab is outside the authorized origin policy")
+    onOriginResolved?.(origin)
     if (expectedOrigin !== undefined && origin !== expectedOrigin)
       fail("TAB_CHANGED", "Tab origin changed during focus; list tabs again")
     if (session.identity.kind === "web" && origin !== session.identity.origin)
       fail("FORBIDDEN", "Web sessions can only focus tabs on their approved origin")
-    if (
-      (session.identity.kind === "ui" || session.identity.kind === "native") &&
-      (!isOriginAllowed(origin) || !(await options.authorizeOrigin(origin)))
-    )
-      fail("FORBIDDEN", "Tab is outside the authorized origin policy")
+    if (session.identity.kind === "ui" || session.identity.kind === "native") {
+      if (!isOriginAllowed(origin) || !(await options.authorizeOrigin(origin)))
+        fail("FORBIDDEN", "Tab is outside the authorized origin policy")
+      if (!isOriginAllowed(origin)) fail("NOT_AUTHORIZED", "Site permission was revoked")
+    }
     return origin
   }
   async function tabsList(session: Session, signal: AbortSignal) {
     const grant = requireGrant(session, "tabs.read")
     if (!options.listTabs) fail("UNSUPPORTED", "Tab discovery is unavailable in this extension build")
-    const rawTabs = await options.listTabs()
-    if (signal.aborted || !sessions.has(session)) fail("CANCELLED", "Request cancelled")
-    requireGrant(session, "tabs.read", grant)
-    const authCache = new Map<string, boolean>()
-    const isPermitted = async (origin: string) => {
-      if (session.identity.kind === "web") return origin === session.identity.origin
-      if (!isOriginAllowed(origin)) return false
-      const cached = authCache.get(origin)
-      if (cached !== undefined) return cached
-      const allowed = await options.authorizeOrigin(origin)
-      authCache.set(origin, allowed)
-      return allowed
-    }
-    const tabs: BrowserTabSummary[] = []
-    let truncated = false
-    for (const entry of rawTabs) {
-      if (!isBrowserTabId(entry.tabId)) continue
-      const origin = resolveTabOrigin(entry)
-      if (!origin || !(await isPermitted(origin))) continue
-      if (tabs.length >= browserTabsLimits.maxListedTabs) {
-        truncated = true
-        break
+    const op = trackOperation(session, signal, { grant, label: "tab listing" })
+    try {
+      const rawTabs = await options.listTabs()
+      op.rethrowIfAborted()
+      if (op.signal.aborted || !sessions.has(session)) fail("CANCELLED", "Request cancelled")
+      requireGrant(session, "tabs.read", grant)
+      const authCache = new Map<string, boolean>()
+      const isPermitted = async (origin: string) => {
+        if (session.identity.kind === "web") return origin === session.identity.origin
+        if (!isOriginAllowed(origin)) return false
+        op.addOrigin(origin)
+        const cached = authCache.get(origin)
+        if (cached !== undefined) return cached && isOriginAllowed(origin)
+        const allowed = await options.authorizeOrigin(origin)
+        op.rethrowIfAborted()
+        const stillAllowed = allowed && isOriginAllowed(origin)
+        authCache.set(origin, stillAllowed)
+        return stillAllowed
       }
-      tabs.push({
-        tabId: entry.tabId,
-        origin,
-        title: (entry.title ?? "").replace(/\s+/g, " ").trim().slice(0, browserTabsLimits.maxTitleLength),
-        active: Boolean(entry.active),
-        ...(isBrowserTabId(entry.windowId) ? { windowId: entry.windowId } : {}),
-      })
+      const tabs: BrowserTabSummary[] = []
+      let truncated = false
+      for (const entry of rawTabs) {
+        if (!isBrowserTabId(entry.tabId)) continue
+        const origin = resolveTabOrigin(entry)
+        if (!origin || !(await isPermitted(origin))) continue
+        if (tabs.length >= browserTabsLimits.maxListedTabs) {
+          truncated = true
+          break
+        }
+        tabs.push({
+          tabId: entry.tabId,
+          origin,
+          title: (entry.title ?? "").replace(/\s+/g, " ").trim().slice(0, browserTabsLimits.maxTitleLength),
+          active: Boolean(entry.active),
+          ...(isBrowserTabId(entry.windowId) ? { windowId: entry.windowId } : {}),
+        })
+      }
+      op.rethrowIfAborted()
+      if (op.signal.aborted || !sessions.has(session)) fail("CANCELLED", "Request cancelled")
+      requireGrant(session, "tabs.read", grant)
+      const filteredTabs = session.identity.kind === "web" ? tabs : tabs.filter((tab) => isOriginAllowed(tab.origin))
+      return { tabs: filteredTabs, truncated }
+    } catch (reason) {
+      op.rethrowIfAborted()
+      throw reason
+    } finally {
+      op.dispose()
     }
-    if (signal.aborted || !sessions.has(session)) fail("CANCELLED", "Request cancelled")
-    requireGrant(session, "tabs.read", grant)
-    return { tabs, truncated }
   }
   async function tabsFocus(session: Session, params: Record<string, unknown>, signal: AbortSignal) {
     const grant = requireGrant(session, "tabs.control")
     if (!options.listTabs || !options.focusTab) fail("UNSUPPORTED", "Tab focus is unavailable in this extension build")
     const tabId = Number(params.tabId)
-    const origin = await assertTabFocusOrigin(session, tabId)
-    if (signal.aborted || !sessions.has(session)) fail("CANCELLED", "Request cancelled")
-    requireGrant(session, "tabs.control", grant)
-    await assertTabFocusOrigin(session, tabId, origin)
-    if (signal.aborted || !sessions.has(session)) fail("CANCELLED", "Request cancelled")
-    requireGrant(session, "tabs.control", grant)
-    await options.focusTab(tabId)
-    if (signal.aborted || !sessions.has(session)) fail("CANCELLED", "Request cancelled")
-    requireGrant(session, "tabs.control", grant)
-    const postTabs = await options.listTabs()
-    const postOrigin = resolveTabOrigin(postTabs.find((entry) => entry.tabId === tabId))
-    if (postOrigin !== origin) fail("TAB_CHANGED", "Tab origin changed during focus; list tabs again")
-    return { accepted: true as const, tabId, origin }
+    const op = trackOperation(session, signal, { grant, label: "tab focus" })
+    try {
+      return await withTabTurn(tabId, op.signal, op.rethrowIfAborted, async () => {
+        requireGrant(session, "tabs.control", grant)
+        const origin = await assertTabFocusOrigin(session, tabId, undefined, op.addOrigin)
+        op.rethrowIfAborted()
+        if (op.signal.aborted || !sessions.has(session)) fail("CANCELLED", "Request cancelled")
+        requireGrant(session, "tabs.control", grant)
+        await assertTabFocusOrigin(session, tabId, origin, op.addOrigin)
+        op.rethrowIfAborted()
+        if (op.signal.aborted || !sessions.has(session)) fail("CANCELLED", "Request cancelled")
+        requireGrant(session, "tabs.control", grant)
+        if ((session.identity.kind === "ui" || session.identity.kind === "native") && !isOriginAllowed(origin))
+          fail("NOT_AUTHORIZED", "Site permission was revoked")
+        await options.focusTab!(tabId)
+        op.rethrowIfAborted()
+        if (op.signal.aborted || !sessions.has(session)) fail("CANCELLED", "Request cancelled")
+        requireGrant(session, "tabs.control", grant)
+        const postTabs = await options.listTabs!()
+        const postOrigin = resolveTabOrigin(postTabs.find((entry) => entry.tabId === tabId))
+        if (postOrigin !== origin) fail("TAB_CHANGED", "Tab origin changed during focus; list tabs again")
+        return { accepted: true as const, tabId, origin }
+      })
+    } catch (reason) {
+      op.rethrowIfAborted()
+      throw reason
+    } finally {
+      op.dispose()
+    }
   }
   async function tabsOpen(session: Session, params: Record<string, unknown>, signal: AbortSignal) {
     const grant = requireGrant(session, "tabs.control")
@@ -953,12 +1240,23 @@ export function createBroker(options: BrokerOptions) {
       fail("FORBIDDEN", "Web sessions can only open tabs on their approved origin")
     if ((session.identity.kind === "ui" || session.identity.kind === "native") && !isOriginAllowed(target.origin))
       fail("FORBIDDEN", "Target origin is not in the authorized site list")
-    if (!(await options.authorizeOrigin(target.origin))) fail("FORBIDDEN", "Target origin is not permitted")
-    if (signal.aborted || !sessions.has(session)) fail("CANCELLED", "Request cancelled")
-    requireGrant(session, "tabs.control", grant)
-    const opened = await options.openTab(target.href, params.active !== false)
-    if (!isBrowserTabId(opened?.tabId)) fail("PROTOCOL", "Opened tab did not return a valid tab ID")
-    return { accepted: true as const, tabId: opened.tabId, origin: target.origin }
+    const op = trackOperation(session, signal, { grant, origins: [target.origin], label: "tab open" })
+    try {
+      if (!(await options.authorizeOrigin(target.origin))) fail("FORBIDDEN", "Target origin is not permitted")
+      op.rethrowIfAborted()
+      if (op.signal.aborted || !sessions.has(session)) fail("CANCELLED", "Request cancelled")
+      if ((session.identity.kind === "ui" || session.identity.kind === "native") && !isOriginAllowed(target.origin))
+        fail("NOT_AUTHORIZED", "Site permission was revoked")
+      requireGrant(session, "tabs.control", grant)
+      const opened = await options.openTab(target.href, params.active !== false)
+      if (!isBrowserTabId(opened?.tabId)) fail("PROTOCOL", "Opened tab did not return a valid tab ID")
+      return { accepted: true as const, tabId: opened.tabId, origin: target.origin }
+    } catch (reason) {
+      op.rethrowIfAborted()
+      throw reason
+    } finally {
+      op.dispose()
+    }
   }
   async function editorTarget(session: Session, signal: AbortSignal) {
     if (session.identity.kind !== "web" || !options.editor)
@@ -1003,13 +1301,20 @@ export function createBroker(options: BrokerOptions) {
 
   async function editorGuard(session: Session, agent: Session, grant: Grant, signal: AbortSignal) {
     if (signal.aborted || !sessions.has(session)) fail("CANCELLED", "Editor request expired or was cancelled")
+    requireNotPaused(session)
     if (agents.get(agentKey(agent.identity.tabId, agent.identity.documentId)) !== agent)
       fail("DOCUMENT_CHANGED", "The editor document is no longer connected")
     if (!(await options.authorizeOrigin(session.identity.origin))) fail("NOT_AUTHORIZED", "Browser website access was revoked")
     if (signal.aborted || !sessions.has(session)) fail("CANCELLED", "Editor request expired or was cancelled")
+    requireNotPaused(session)
     if (agents.get(agentKey(agent.identity.tabId, agent.identity.documentId)) !== agent)
       fail("DOCUMENT_CHANGED", "The editor document is no longer connected")
-    if (invalidatedTabs.has(agent.identity.tabId) || !grants.includes(grant) || grant.expiresAt <= Date.now())
+    if (
+      invalidatedTabs.has(agent.identity.tabId) ||
+      revokedGrantIds.has(grant.id) ||
+      !grants.includes(grant) ||
+      grant.expiresAt <= Date.now()
+    )
       fail("NOT_AUTHORIZED", "Editor approval expired or was replaced")
   }
 
@@ -1084,194 +1389,218 @@ export function createBroker(options: BrokerOptions) {
   async function editorRequest(session: Session, method: EditorMethod, request: Request, signal: AbortSignal) {
     if (session.identity.kind !== "web") fail("FORBIDDEN", "Editor access requires an approved Web document")
     requireCapability(session, method)
-    const { agent, descriptor, reference } = await editorTarget(session, signal)
-    if (!descriptor.capabilities.includes(method))
-      fail("UNSUPPORTED", "This adapter does not support the requested editor capability")
-    if (request.params.reference && !sameReference(request.params.reference as unknown as EditorReference, reference))
-      fail("DOCUMENT_CHANGED", "The editor reference is no longer current")
-    const grant = grants.find(
-      (item) =>
-        item.key === session.identity.key &&
-        item.expiresAt > Date.now() &&
-        item.capabilities.includes(method) &&
-        item.editor?.id === reference.adapterId &&
-        item.editor.version === reference.adapterVersion,
-    )
-    if (!grant) fail("NOT_AUTHORIZED", "Approve the current editor adapter in the extension first")
-    const guard = () => editorGuard(session, agent, grant, signal)
-    const revalidateTarget = async () => {
-      const target = await editorTarget(session, signal)
-      if (target.agent !== agent || !sameReference(target.reference, reference))
-        fail("DOCUMENT_CHANGED", "The editor instance changed")
-    }
-    const operation = (maxDuration: number) => ({
-      reference,
-      salt: agent.editorSalt,
-      expiresAt: Math.min(request.deadline, grant.expiresAt, Date.now() + maxDuration),
-    })
-    if (method === "editor.content.read") {
-      const now = Date.now()
-      const bucket = contentBuckets.get(agent) ?? { tokens: 4, at: now }
-      bucket.tokens = Math.min(4, bucket.tokens + Math.max(0, now - bucket.at) / 1500)
-      bucket.at = now
-      contentBuckets.set(agent, bucket)
-      if (bucket.tokens < 1) fail("BUSY", "Editor content read rate exceeded")
-      bucket.tokens--
-    }
-    let result: unknown
-    if (editorWriteMethod(method)) {
-      if (unknownEditors.has(reference.instanceId))
-        fail("EDITOR_RESULT_UNKNOWN", "Previous editor write outcome is unknown; reread before editing")
-      const input = request.params as unknown as EditorWriteInput
-      const normalizedText = input.content.value.replaceAll("\r\n", "\n").replaceAll("\r", "\n")
-      if (input.content.value.length > descriptor.maxInputChars || normalizedText.length > descriptor.maxInputChars)
-        fail("PAYLOAD_TOO_LARGE", "Editor input exceeds adapter limit")
-      const action = method === "editor.content.insert" ? "insert" : "replace"
-      const write = {
-        action,
-        ...(input.expectedRevision !== undefined && { revision: input.expectedRevision }),
-        ...(input.expectedSelectionFingerprint !== undefined && { selectionFingerprint: input.expectedSelectionFingerprint }),
-      } as const
-      await guard()
-      const context = await invokeEditor({ ...operation(1_500), phase: "check", write }, signal)
-      if (!validEditorWriteRange(context)) fail("PROTOCOL", "Invalid editor write context")
-      if (write.revision !== undefined && write.revision !== context.revision)
-        fail("REVISION_CONFLICT", "Editor content changed; read the current revision again")
-      if (write.selectionFingerprint !== undefined && write.selectionFingerprint !== context.selectionFingerprint)
-        fail("SELECTION_CONFLICT", "Editor selection changed; read the current selection again")
-      const checked = {
-        ...write,
-        text: normalizedText,
-        revision: context.revision,
-        selectionFingerprint: context.selectionFingerprint,
+    let commitDispatched = false
+    const op = trackOperation(session, signal, { label: "editor operation" })
+    try {
+      const opSignal = op.signal
+      const { agent, descriptor, reference } = await editorTarget(session, opSignal)
+      if (!descriptor.capabilities.includes(method))
+        fail("UNSUPPORTED", "This adapter does not support the requested editor capability")
+      if (request.params.reference && !sameReference(request.params.reference as unknown as EditorReference, reference))
+        fail("DOCUMENT_CHANGED", "The editor reference is no longer current")
+      const grant = grants.find(
+        (item) =>
+          !revokedGrantIds.has(item.id) &&
+          item.key === session.identity.key &&
+          item.expiresAt > Date.now() &&
+          item.capabilities.includes(method) &&
+          item.editor?.id === reference.adapterId &&
+          item.editor.version === reference.adapterVersion,
+      )
+      if (!grant) fail("NOT_AUTHORIZED", "Approve the current editor adapter in the extension first")
+      op.entry.grant = grant
+      const guard = async () => {
+        op.rethrowIfAborted()
+        await editorGuard(session, agent, grant, opSignal)
+        op.rethrowIfAborted()
       }
-      await guard()
-      await confirmEditorWrite(
-        session,
-        agent,
-        checked,
+      const revalidateTarget = async () => {
+        const target = await editorTarget(session, opSignal)
+        if (target.agent !== agent || !sameReference(target.reference, reference))
+          fail("DOCUMENT_CHANGED", "The editor instance changed")
+      }
+      const operation = (maxDuration: number) => ({
         reference,
-        { start: context.start, end: context.end },
-        grant,
-        Math.min(request.deadline, grant.expiresAt),
-        signal,
-      )
-      await revalidateTarget()
-      await guard()
-      if (unknownEditors.has(reference.instanceId))
-        fail("EDITOR_RESULT_UNKNOWN", "Previous editor write outcome is unknown; reread before editing")
-      const prepared = await invokeEditor({ ...operation(1_500), phase: "prepare", write: checked }, signal)
-      if (
-        !boundedJson(prepared) ||
-        !validEditorCommitSnapshot(prepared) ||
-        prepared.start !== context.start ||
-        prepared.end !== context.end
-      )
-        fail("PROTOCOL", "Invalid editor commit context")
-      const digest = async (parts: (string | number)[]) => {
-        const bytes = await crypto.subtle.digest(
-          "SHA-256",
-          new TextEncoder().encode(JSON.stringify([agent.editorSalt, ...parts])),
-        )
-        return Array.from(new Uint8Array(bytes), (byte) => byte.toString(16).padStart(2, "0")).join("")
+        salt: agent.editorSalt,
+        expiresAt: Math.min(request.deadline, grant.expiresAt, Date.now() + maxDuration),
+      })
+      if (method === "editor.content.read") {
+        const now = Date.now()
+        const bucket = contentBuckets.get(agent) ?? { tokens: 4, at: now }
+        bucket.tokens = Math.min(4, bucket.tokens + Math.max(0, now - bucket.at) / 1500)
+        bucket.at = now
+        contentBuckets.set(agent, bucket)
+        if (bucket.tokens < 1) fail("BUSY", "Editor content read rate exceeded")
+        bucket.tokens--
       }
-      if ((await digest(["revision", reference.instanceId, prepared.before])) !== checked.revision)
-        fail("REVISION_CONFLICT", "Editor content changed; read the current revision again")
-      if (
-        (await digest([
-          "selection",
-          checked.revision,
-          prepared.start,
-          prepared.end,
-          prepared.before.slice(prepared.start, prepared.end),
-        ])) !== checked.selectionFingerprint
-      )
-        fail("SELECTION_CONFLICT", "Editor selection changed; read the current selection again")
-      const text = checked.text
-      const from = action === "insert" ? prepared.end : prepared.start
-      const after = prepared.before.slice(0, from) + text + prepared.before.slice(prepared.end)
-      const revision = await digest(["revision", reference.instanceId, after])
-      const offset = from + text.length
-      const fingerprint = await digest(["selection", revision, offset, offset, ""])
-      if (prepared.nextRevision !== revision || prepared.nextSelection !== fingerprint)
-        fail("PROTOCOL", "Invalid editor commit digest")
-      await revalidateTarget()
-      await guard()
-      const commit = decodeEditorCommit({ ...operation(500), method, write: checked, commit: prepared })
-      const message = { v: VERSION, kind: "agent.editor.commit", id: crypto.randomUUID(), operation: commit } as const
-      if (!boundedJson(message)) fail("PAYLOAD_TOO_LARGE", "Editor context exceeds the bridge limit")
-      let written: unknown
-      try {
-        const key = agentKey(reference.tabId, reference.documentId)
-        if (editorCalls.has(key) || editorCalls.size >= 8) fail("BUSY", "Editor is handling another request")
-        const lease = Symbol()
-        editorCalls.set(key, lease)
-        try {
-          written = await requestAgent(agent, message, (value) => value, signal)
-        } finally {
-          if (editorCalls.get(key) === lease) editorCalls.delete(key)
+      let result: unknown
+      if (editorWriteMethod(method)) {
+        if (unknownEditors.has(reference.instanceId))
+          fail("EDITOR_RESULT_UNKNOWN", "Previous editor write outcome is unknown; reread before editing")
+        const input = request.params as unknown as EditorWriteInput
+        const normalizedText = input.content.value.replaceAll("\r\n", "\n").replaceAll("\r", "\n")
+        if (input.content.value.length > descriptor.maxInputChars || normalizedText.length > descriptor.maxInputChars)
+          fail("PAYLOAD_TOO_LARGE", "Editor input exceeds adapter limit")
+        const action = method === "editor.content.insert" ? "insert" : "replace"
+        const write = {
+          action,
+          ...(input.expectedRevision !== undefined && { revision: input.expectedRevision }),
+          ...(input.expectedSelectionFingerprint !== undefined && { selectionFingerprint: input.expectedSelectionFingerprint }),
+        } as const
+        await guard()
+        const context = await invokeEditor({ ...operation(1_500), phase: "check", write }, opSignal)
+        if (!validEditorWriteRange(context)) fail("PROTOCOL", "Invalid editor write context")
+        if (write.revision !== undefined && write.revision !== context.revision)
+          fail("REVISION_CONFLICT", "Editor content changed; read the current revision again")
+        if (write.selectionFingerprint !== undefined && write.selectionFingerprint !== context.selectionFingerprint)
+          fail("SELECTION_CONFLICT", "Editor selection changed; read the current selection again")
+        const checked = {
+          ...write,
+          text: normalizedText,
+          revision: context.revision,
+          selectionFingerprint: context.selectionFingerprint,
         }
-      } catch (error) {
-        if (
-          error instanceof BridgeError &&
-          [
-            "REVISION_CONFLICT",
-            "SELECTION_CONFLICT",
-            "DOCUMENT_CHANGED",
-            "NOT_EDITABLE",
-            "EDITOR_NOT_READY",
-            "PAYLOAD_TOO_LARGE",
-            "CONFIRMATION_REQUIRED",
-            "UNSUPPORTED",
-          ].includes(error.code)
+        await guard()
+        await confirmEditorWrite(
+          session,
+          agent,
+          checked,
+          reference,
+          { start: context.start, end: context.end },
+          grant,
+          Math.min(request.deadline, grant.expiresAt),
+          opSignal,
         )
-          throw error
-        unknownEditors.set(reference.instanceId, ++editorSeq)
-        fail("EDITOR_RESULT_UNKNOWN", "Editor write outcome is unknown; reread before editing")
-      }
-      try {
-        const receipt = decodeEditorResult(method, written)
-        if (
-          !sameReference(receipt.reference, reference) ||
-          receipt.previousRevision !== checked.revision ||
-          receipt.revision !== revision ||
-          receipt.selectionFingerprint !== fingerprint ||
-          receipt.length !== checked.text.length
-        )
-          fail("PROTOCOL", "Invalid editor write receipt")
         await revalidateTarget()
         await guard()
-        const state = decodeEditorResult(
-          "editor.state.read",
-          await invokeEditor({ ...operation(1_500), method: "editor.state.read" }, signal),
+        if (unknownEditors.has(reference.instanceId))
+          fail("EDITOR_RESULT_UNKNOWN", "Previous editor write outcome is unknown; reread before editing")
+        const prepared = await invokeEditor({ ...operation(1_500), phase: "prepare", write: checked }, opSignal)
+        if (
+          !boundedJson(prepared) ||
+          !validEditorCommitSnapshot(prepared) ||
+          prepared.start !== context.start ||
+          prepared.end !== context.end
         )
+          fail("PROTOCOL", "Invalid editor commit context")
+        const digest = async (parts: (string | number)[]) => {
+          const bytes = await crypto.subtle.digest(
+            "SHA-256",
+            new TextEncoder().encode(JSON.stringify([agent.editorSalt, ...parts])),
+          )
+          return Array.from(new Uint8Array(bytes), (byte) => byte.toString(16).padStart(2, "0")).join("")
+        }
+        if ((await digest(["revision", reference.instanceId, prepared.before])) !== checked.revision)
+          fail("REVISION_CONFLICT", "Editor content changed; read the current revision again")
+        if (
+          (await digest([
+            "selection",
+            checked.revision,
+            prepared.start,
+            prepared.end,
+            prepared.before.slice(prepared.start, prepared.end),
+          ])) !== checked.selectionFingerprint
+        )
+          fail("SELECTION_CONFLICT", "Editor selection changed; read the current selection again")
+        const text = checked.text
+        const from = action === "insert" ? prepared.end : prepared.start
+        const after = prepared.before.slice(0, from) + text + prepared.before.slice(prepared.end)
+        const revision = await digest(["revision", reference.instanceId, after])
+        const offset = from + text.length
+        const fingerprint = await digest(["selection", revision, offset, offset, ""])
+        if (prepared.nextRevision !== revision || prepared.nextSelection !== fingerprint)
+          fail("PROTOCOL", "Invalid editor commit digest")
+        await revalidateTarget()
         await guard()
-        if (!sameReference(state.reference, reference) || state.revision !== revision)
-          fail("EDITOR_RESULT_UNKNOWN", "Editor changed after writing")
-        return receipt
-      } catch {
-        // Any post-commit verification failure leaves the document state uncertain; never replay.
-        unknownEditors.set(reference.instanceId, ++editorSeq)
-        fail("EDITOR_RESULT_UNKNOWN", "Editor write result could not be verified; reread before editing")
+        let written: unknown
+        try {
+          written = await withTabTurn(reference.tabId, opSignal, op.rethrowIfAborted, async () => {
+            const key = agentKey(reference.tabId, reference.documentId)
+            if (editorCalls.has(key) || editorCalls.size >= 8) fail("BUSY", "Editor is handling another request")
+            await guard()
+            if (editorCalls.has(key) || editorCalls.size >= 8) fail("BUSY", "Editor is handling another request")
+            // Mint the short-lived commit message after acquiring the per-tab turn so queueing never burns its TTL.
+            const commit = decodeEditorCommit({ ...operation(500), method, write: checked, commit: prepared })
+            const message = { v: VERSION, kind: "agent.editor.commit", id: crypto.randomUUID(), operation: commit } as const
+            if (!boundedJson(message)) fail("PAYLOAD_TOO_LARGE", "Editor context exceeds the bridge limit")
+            const lease = Symbol()
+            editorCalls.set(key, lease)
+            commitDispatched = true
+            try {
+              return await requestAgent(agent, message, (value) => value, signal)
+            } finally {
+              if (editorCalls.get(key) === lease) editorCalls.delete(key)
+            }
+          })
+        } catch (error) {
+          if (
+            error instanceof BridgeError &&
+            [
+              "REVISION_CONFLICT",
+              "SELECTION_CONFLICT",
+              "DOCUMENT_CHANGED",
+              "NOT_EDITABLE",
+              "EDITOR_NOT_READY",
+              "PAYLOAD_TOO_LARGE",
+              "CONFIRMATION_REQUIRED",
+              "UNSUPPORTED",
+              "PAUSED",
+            ].includes(error.code)
+          )
+            throw error
+          if (!commitDispatched) throw error
+          unknownEditors.set(reference.instanceId, ++editorSeq)
+          fail("EDITOR_RESULT_UNKNOWN", "Editor write outcome is unknown; reread before editing")
+        }
+        try {
+          const receipt = decodeEditorResult(method, written)
+          if (
+            !sameReference(receipt.reference, reference) ||
+            receipt.previousRevision !== checked.revision ||
+            receipt.revision !== revision ||
+            receipt.selectionFingerprint !== fingerprint ||
+            receipt.length !== checked.text.length
+          )
+            fail("PROTOCOL", "Invalid editor write receipt")
+          await revalidateTarget()
+          await guard()
+          const state = decodeEditorResult(
+            "editor.state.read",
+            await invokeEditor({ ...operation(1_500), method: "editor.state.read" }, opSignal),
+          )
+          await guard()
+          if (!sameReference(state.reference, reference) || state.revision !== revision)
+            fail("EDITOR_RESULT_UNKNOWN", "Editor changed after writing")
+          return receipt
+        } catch {
+          // Any post-commit verification failure leaves the document state uncertain; never replay.
+          unknownEditors.set(reference.instanceId, ++editorSeq)
+          fail("EDITOR_RESULT_UNKNOWN", "Editor write result could not be verified; reread before editing")
+        }
+      } else {
+        const readSeq = ++editorSeq
+        await guard()
+        result = await invokeEditor({ ...operation(1_500), method }, opSignal)
+        await revalidateTarget()
+        await guard()
+        const decoded = decodeEditorResult(method, result)
+        if (
+          !sameReference(decoded.reference, reference) ||
+          ("text" in decoded && decoded.text.length > descriptor.maxOutputChars)
+        )
+          fail("PROTOCOL", "Editor result differs from the registered target or limits")
+        if (method === "editor.state.read" || method === "editor.content.read") {
+          const unknownSince = unknownEditors.get(reference.instanceId)
+          if (unknownSince !== undefined && readSeq > unknownSince) unknownEditors.delete(reference.instanceId)
+        }
+        if ("adapter" in decoded) return { ...decoded, adapter: descriptor }
+        return decoded
       }
-    } else {
-      const readSeq = ++editorSeq
-      await guard()
-      result = await invokeEditor({ ...operation(1_500), method }, signal)
-      await revalidateTarget()
-      await guard()
-      const decoded = decodeEditorResult(method, result)
-      if (
-        !sameReference(decoded.reference, reference) ||
-        ("text" in decoded && decoded.text.length > descriptor.maxOutputChars)
-      )
-        fail("PROTOCOL", "Editor result differs from the registered target or limits")
-      if (method === "editor.state.read" || method === "editor.content.read") {
-        const unknownSince = unknownEditors.get(reference.instanceId)
-        if (unknownSince !== undefined && readSeq > unknownSince) unknownEditors.delete(reference.instanceId)
-      }
-      if ("adapter" in decoded) return { ...decoded, adapter: descriptor }
-      return decoded
+    } catch (reason) {
+      if (!commitDispatched) op.rethrowIfAborted()
+      throw reason
+    } finally {
+      op.dispose()
     }
   }
 
@@ -1279,7 +1608,9 @@ export function createBroker(options: BrokerOptions) {
     await ready
     if (!sessions.has(session) || signal.aborted) fail("CANCELLED", "Request cancelled")
     const { method, params } = request
-    if (method !== "bridge.info" && session.identity.kind !== "ui") requireNotPaused(session)
+    const isDiscoveryMethod = method === "bridge.info" || method === "bridge.capabilities"
+    const startPauseSeq = pauseSeq
+    if (!isDiscoveryMethod && session.identity.kind !== "ui") requireNotPaused(session)
     const actionGrant =
       method === "page.click" ||
       method === "page.scroll" ||
@@ -1288,12 +1619,11 @@ export function createBroker(options: BrokerOptions) {
       method === "page.navigate"
         ? requireGrant(session, method)
         : undefined
-    if (
-      method !== "bridge.info" &&
-      session.identity.kind === "web" &&
-      !(await options.authorizeOrigin(session.identity.origin))
-    )
+    if (!isDiscoveryMethod && session.identity.kind === "web" && !(await options.authorizeOrigin(session.identity.origin)))
       fail("FORBIDDEN", "Browser website access is unavailable")
+    // Guard the pre-dispatch authorizeOrigin await so a pause+resume cycle cannot let a pre-pause request proceed.
+    if (!isDiscoveryMethod && session.identity.kind !== "ui" && (paused || pauseSeq !== startPauseSeq))
+      fail("PAUSED", "Browser Agent automation was paused in the extension")
     if (actionGrant) requireGrant(session, method as Capability, actionGrant)
     if (editorMethod(method)) return editorRequest(session, method, request, signal)
     switch (method) {
@@ -1318,7 +1648,14 @@ export function createBroker(options: BrokerOptions) {
         return { accepted: params.allow === true }
       }
       case "bridge.info":
-        return { version: VERSION, epoch, instance: options.instance, context: session.identity.kind }
+        return {
+          version: VERSION,
+          epoch,
+          instance: options.instance,
+          context: session.identity.kind,
+        }
+      case "bridge.capabilities":
+        return { capabilities: supportedCapabilities(session) }
       case "workspace.get": {
         requireCapability(session, "workspace.read")
         const name = await options.workspace()
@@ -1413,12 +1750,18 @@ export function createBroker(options: BrokerOptions) {
           if (!(await options.authorizeOrigin(origin)))
             fail("FORBIDDEN", "Grant browser host permission for this site before enabling it")
           if (signal.aborted) fail("CANCELLED", "Request cancelled")
-          if (options.policy.origins.includes(origin) || dynamicOrigins.has(origin)) return { origin, added: false }
-          if (dynamicOrigins.size >= browserTabsLimits.maxDynamicOrigins)
-            fail("BUSY", "Revoke an existing dynamic site origin first")
-          const next = [...dynamicOrigins, origin]
+          if (options.policy.origins.includes(origin) || (dynamicOrigins.has(origin) && !revokedDynamicOrigins.has(origin)))
+            return { origin, added: false }
+          const next = [...new Set([...liveDynamicOrigins(), origin])]
+          if (next.length > browserTabsLimits.maxDynamicOrigins) fail("BUSY", "Revoke an existing dynamic site origin first")
           await options.saveDynamicOrigins?.(next)
+          for (const stale of [...revokedDynamicOrigins]) dynamicOrigins.delete(stale)
+          revokedDynamicOrigins.clear()
+          pendingPermissionRevokes.delete(origin)
+          dynamicOriginsDirty = false
           dynamicOrigins.add(origin)
+          grantRevision++
+          changed("access")
           return { origin, added: true }
         })
       case "sites.revoke":
@@ -1428,22 +1771,65 @@ export function createBroker(options: BrokerOptions) {
           const origin = String(params.origin)
           if (options.policy.origins.includes(origin))
             fail("FORBIDDEN", "Static origins configured in bridge-policy.ts cannot be revoked dynamically")
-          const removed = dynamicOrigins.delete(origin)
-          if (removed) await options.saveDynamicOrigins?.([...dynamicOrigins])
-          const affectedKeys = new Set(grants.filter((g) => g.origin === origin).map((g) => g.key))
-          if (affectedKeys.size > 0) {
-            grants = grants.filter((g) => g.origin !== origin)
+          const wasDynamic = dynamicOrigins.has(origin)
+          const hadPendingPermRevoke = pendingPermissionRevokes.has(origin)
+          if (wasDynamic) {
+            revokedDynamicOrigins.add(origin)
+            // Record pending host-permission removal immediately so another site's successful saveDynamicOrigins
+            // cannot erase the need to revoke Chrome host permission for this origin.
+            if (options.revokeOriginPermission) pendingPermissionRevokes.add(origin)
+          }
+          const affectedGrants = grants.filter((g) => g.origin === origin)
+          const affectedKeys = new Set(affectedGrants.map((g) => g.key))
+          for (const g of affectedGrants) revokedGrantIds.add(g.id)
+          for (const approval of editorApprovals.values())
+            if (affectedKeys.has(approval.session.identity.key) || approval.session.identity.origin === origin)
+              approval.finish(new BridgeError("NOT_AUTHORIZED", "Site permission was revoked"))
+          abortOpsForPredicate(
+            (op) => affectedKeys.has(op.session.identity.key) || opMatchesOrigin(op, (candidate) => candidate === origin),
+            "NOT_AUTHORIZED",
+          )
+          const needsDynamicPersist = wasDynamic || revokedDynamicOrigins.has(origin) || dynamicOriginsDirty
+          if (needsDynamicPersist) {
+            const nextDynamic = liveDynamicOrigins()
+            if (options.saveDynamicOrigins) {
+              try {
+                await options.saveDynamicOrigins(nextDynamic)
+                for (const stale of [...revokedDynamicOrigins]) dynamicOrigins.delete(stale)
+                revokedDynamicOrigins.clear()
+                dynamicOriginsDirty = false
+              } catch (error) {
+                dynamicOriginsDirty = true
+                grantRevision++
+                changed("access")
+                throw error
+              }
+            } else {
+              for (const stale of [...revokedDynamicOrigins]) dynamicOrigins.delete(stale)
+              revokedDynamicOrigins.clear()
+              dynamicOriginsDirty = false
+            }
+          }
+          if (affectedGrants.length > 0 || persistenceDirty) {
+            const nextGrants = grants.filter((g) => g.origin !== origin && !revokedGrantIds.has(g.id))
+            await persistRevocation(nextGrants, paused)
+          }
+          if ((wasDynamic || hadPendingPermRevoke) && options.revokeOriginPermission) {
+            try {
+              await options.revokeOriginPermission(origin)
+              pendingPermissionRevokes.delete(origin)
+            } catch (error) {
+              pendingPermissionRevokes.add(origin)
+              grantRevision++
+              changed("access")
+              throw error
+            }
+          }
+          if (wasDynamic || hadPendingPermRevoke || affectedGrants.length > 0) {
             grantRevision++
-            for (const approval of editorApprovals.values())
-              if (affectedKeys.has(approval.session.identity.key))
-                approval.finish(new BridgeError("NOT_AUTHORIZED", "Site permission was revoked"))
-            for (const wait of activeWaits) if (affectedKeys.has(wait.session.identity.key)) wait.abort()
-            for (const action of activeActions) if (affectedKeys.has(action.session.identity.key)) action.abort()
-            await persist()
             changed("access")
           }
-          if (removed && options.revokeOriginPermission) await options.revokeOriginPermission(origin)
-          return { origin, removed }
+          return { origin, removed: wasDynamic || hadPendingPermRevoke }
         })
       case "control.state": {
         requireUI(session)
@@ -1468,15 +1854,33 @@ export function createBroker(options: BrokerOptions) {
       case "control.pause": {
         requireUI(session)
         const nextPaused = params.paused === true
-        paused = nextPaused
-        if (paused) {
-          for (const wait of activeWaits) if (wait.session.identity.kind !== "ui") wait.abort("PAUSED")
-          for (const action of activeActions) if (action.session.identity.kind !== "ui") action.abort("PAUSED")
+        const myPauseSeq = ++pauseSeq
+        if (nextPaused) {
+          paused = true
+          pauseChangedDuringLoad = true
+          abortOpsForPredicate((op) => op.session.identity.kind !== "ui", "PAUSED")
           for (const approval of editorApprovals.values())
             approval.finish(new BridgeError("PAUSED", "Browser Agent automation was paused in the extension"))
+          // Notify other extension UI windows immediately once pause takes effect in memory,
+          // even if persistence subsequently fails.
+          grantRevision++
+          changed("access")
         }
-        changed("access")
-        return { paused }
+        return serial(async () => {
+          const nextGrants = liveGrants()
+          if (nextPaused) {
+            await persistRevocation(nextGrants, true)
+          } else {
+            if (myPauseSeq !== pauseSeq) fail("PAUSED", "A newer pause superseded resume")
+            await persistRevocation(nextGrants, false)
+            if (myPauseSeq !== pauseSeq) fail("PAUSED", "A newer pause superseded resume")
+            paused = false
+            pauseChangedDuringLoad = true
+          }
+          grantRevision++
+          changed("access")
+          return { paused }
+        })
       }
       case "control.revokeAll":
         requireUI(session)
@@ -1484,22 +1888,40 @@ export function createBroker(options: BrokerOptions) {
           const revokedGrants = grants.length
           let disconnectedSessions = 0
           revokeEpoch++
-          if (grants.length) grantRevision++
-          grants = []
+          for (const g of grants) revokedGrantIds.add(g.id)
           for (const approval of editorApprovals.values())
             approval.finish(new BridgeError("NOT_AUTHORIZED", "All access was revoked in the extension"))
-          for (const wait of activeWaits) wait.abort()
-          for (const action of activeActions) action.abort()
+          abortOpsForPredicate(() => true, "NOT_AUTHORIZED")
           for (const item of [...sessions]) {
             if (item.identity.kind === "web" || item.identity.kind === "native") {
               disconnectedSessions++
               item.dispose()
             }
           }
-          await persist()
+          await persistRevocation([], paused)
+          grantRevision++
           changed("access")
           return { revokedGrants, disconnectedSessions }
         })
+      case "access.status": {
+        if (session.identity.kind !== "web") fail("FORBIDDEN", "Only a Web document checks access request status")
+        cleanupApprovals()
+        const id = String(params.id)
+        const pending = approvals.get(id)
+        if (pending && pending.session === session) return { id, status: "pending" as const }
+        const outcome = session.requestOutcomes.get(id)
+        if (outcome === "granted") {
+          // Verify the resulting grant is still live; if it was revoked or expired after approval, never report granted.
+          const stillLive =
+            !persistenceDirty &&
+            !invalidatedTabs.has(session.identity.tabId) &&
+            grants.some(
+              (g) => g.id === id && !revokedGrantIds.has(g.id) && g.key === session.identity.key && g.expiresAt > Date.now(),
+            )
+          return { id, status: stillLive ? ("granted" as const) : ("expired" as const) }
+        }
+        return { id, status: outcome ?? ("expired" as const) }
+      }
       case "access.request": {
         if (session.identity.kind !== "web") fail("FORBIDDEN", "Only a Web document requests access")
         const requested = params.capabilities as Capability[]
@@ -1542,6 +1964,7 @@ export function createBroker(options: BrokerOptions) {
           ...(editor && { editor }),
         }
         approvals.set(requestValue.id, { request: requestValue, session })
+        scheduleApprovalExpiry(requestValue.id, requestValue.expiresAt)
         changed("access")
         return { id: requestValue.id, status: "pending" }
       }
@@ -1567,10 +1990,10 @@ export function createBroker(options: BrokerOptions) {
             if (!sessions.has(entry.session) || signal.aborted || revokeEpoch !== startRevokeEpoch)
               fail("EXPIRED", "The requesting document or permission changed")
             const previous = grants
-            const candidate = grants.filter((g) => g.expiresAt > Date.now() && g.key !== entry.session.identity.key)
+            const candidate = liveGrants().filter((g) => g.expiresAt > Date.now() && g.key !== entry.session.identity.key)
             if (candidate.length >= 64) fail("BUSY", "Revoke an existing grant first")
             candidate.push({ ...entry.request, key: entry.session.identity.key, expiresAt: Date.now() + 3_600_000 })
-            await persist(candidate)
+            await persist(candidate, paused)
             // Permission removal clears live receipts immediately, even during persistence.
             if (
               revokeEpoch !== startRevokeEpoch ||
@@ -1578,17 +2001,21 @@ export function createBroker(options: BrokerOptions) {
               !sessions.has(entry.session) ||
               invalidatedTabs.has(entry.request.tabId)
             ) {
-              await persist()
+              await persistRevocation(liveGrants(), paused)
               fail("EXPIRED", "The requesting document or permission changed")
             }
             grants = candidate
+            revokedGrantIds.clear()
+            recordRequestOutcome(entry.session, entry.request.id, "granted")
             grantRevision++
             for (const approval of editorApprovals.values())
               if (!grants.includes(approval.grant))
                 approval.finish(new BridgeError("NOT_AUTHORIZED", "Editor approval was replaced"))
-            for (const wait of activeWaits) if (wait.grant && !grants.includes(wait.grant)) wait.abort()
-            for (const action of activeActions) if (action.grant && !grants.includes(action.grant)) action.abort()
+            abortOpsForPredicate((op) => op.grant !== undefined && !grants.includes(op.grant), "NOT_AUTHORIZED")
+          } else {
+            recordRequestOutcome(entry.session, entry.request.id, "denied")
           }
+          clearApprovalTimer(String(params.id))
           approvals.delete(String(params.id))
           changed("access")
           return { accepted: Boolean(params.allow) }
@@ -1612,16 +2039,17 @@ export function createBroker(options: BrokerOptions) {
         requireUI(session)
         return serial(async () => {
           const revoked = grants.find((g) => g.id === params.id)
-          grants = grants.filter((g) => g.id !== params.id)
-          if (revoked) grantRevision++
-          for (const approval of editorApprovals.values())
-            if (approval.session.identity.key === revoked?.key)
-              approval.finish(new BridgeError("NOT_AUTHORIZED", "Editor access was revoked"))
           if (revoked) {
-            for (const wait of activeWaits) if (wait.session.identity.key === revoked.key) wait.abort()
-            for (const action of activeActions) if (action.session.identity.key === revoked.key) action.abort()
+            revokedGrantIds.add(revoked.id)
+            revokeEpoch++
+            for (const approval of editorApprovals.values())
+              if (approval.session.identity.key === revoked.key)
+                approval.finish(new BridgeError("NOT_AUTHORIZED", "Editor access was revoked"))
+            abortOpsForPredicate((op) => op.session.identity.key === revoked.key, "NOT_AUTHORIZED")
           }
-          await persist()
+          const nextGrants = grants.filter((g) => g.id !== params.id && !revokedGrantIds.has(g.id))
+          await persistRevocation(nextGrants, paused)
+          if (revoked) grantRevision++
           changed("access")
           return { accepted: true }
         })
@@ -1710,6 +2138,7 @@ export function createBroker(options: BrokerOptions) {
       tokenAt: Date.now(),
       dirty: new Set(),
       flushing: false,
+      requestOutcomes: new Map(),
       dispose,
     }
     function dispose() {
@@ -1738,6 +2167,7 @@ export function createBroker(options: BrokerOptions) {
       let removedApproval = false
       for (const [id, entry] of approvals)
         if (entry.session === session) {
+          clearApprovalTimer(id)
           approvals.delete(id)
           removedApproval = true
         }
@@ -1820,6 +2250,8 @@ export function createBroker(options: BrokerOptions) {
       const timer = setTimeout(() => controller.abort(), message.deadline - now)
       const trackActivity = ![
         "bridge.info",
+        "bridge.capabilities",
+        "access.status",
         "control.state",
         "sites.list",
         "access.pending",
@@ -1869,27 +2301,44 @@ export function createBroker(options: BrokerOptions) {
   function revokeAll() {
     revokeEpoch++
     revokedDuringLoad = true
-    if (grants.length) grantRevision++
-    grants = []
+    for (const g of grants) revokedGrantIds.add(g.id)
     for (const approval of editorApprovals.values())
       approval.finish(new BridgeError("NOT_AUTHORIZED", "Editor access was revoked"))
-    for (const wait of activeWaits) wait.abort()
-    for (const action of activeActions) action.abort()
+    abortOpsForPredicate(() => true, "NOT_AUTHORIZED")
     return serial(async () => {
       await ready
-      if (grants.length) grantRevision++
-      grants = []
-      if (dynamicOrigins.size > 0) {
+      for (const g of grants) revokedGrantIds.add(g.id)
+      if (dynamicOrigins.size > 0 || dynamicOriginsDirty) {
         let changedOrigins = false
         for (const origin of [...dynamicOrigins]) {
           if (!(await options.authorizeOrigin(origin))) {
-            dynamicOrigins.delete(origin)
+            revokedDynamicOrigins.add(origin)
             changedOrigins = true
           }
         }
-        if (changedOrigins) await options.saveDynamicOrigins?.([...dynamicOrigins])
+        if (changedOrigins || dynamicOriginsDirty) {
+          const nextDynamic = liveDynamicOrigins()
+          if (options.saveDynamicOrigins) {
+            try {
+              await options.saveDynamicOrigins(nextDynamic)
+              for (const stale of [...revokedDynamicOrigins]) dynamicOrigins.delete(stale)
+              revokedDynamicOrigins.clear()
+              dynamicOriginsDirty = false
+            } catch (error) {
+              dynamicOriginsDirty = true
+              grantRevision++
+              changed("access")
+              throw error
+            }
+          } else {
+            for (const stale of [...revokedDynamicOrigins]) dynamicOrigins.delete(stale)
+            revokedDynamicOrigins.clear()
+            dynamicOriginsDirty = false
+          }
+        }
       }
-      await persist()
+      await persistRevocation([], paused)
+      grantRevision++
       changed("access")
     })
   }
@@ -1904,29 +2353,23 @@ export function createBroker(options: BrokerOptions) {
     }
     const matchesOrigin = (origin: string) => matchers.some((match) => match(origin))
     const revokeLive = () => {
-      let changedGrants = false
-      const before = grants.length
-      if (grants.some((g) => matchesOrigin(g.origin))) {
-        grants = grants.filter((g) => !matchesOrigin(g.origin))
-        if (grants.length !== before) {
-          grantRevision++
-          changedGrants = true
+      let matched = false
+      for (const g of grants) {
+        if (matchesOrigin(g.origin) && !revokedGrantIds.has(g.id)) {
+          revokedGrantIds.add(g.id)
+          matched = true
         }
       }
+      if (matched) revokeEpoch++
       for (const approval of editorApprovals.values()) {
         if (matchesOrigin(approval.session.identity.origin))
           approval.finish(new BridgeError("NOT_AUTHORIZED", "Site permission was revoked"))
       }
-      for (const wait of activeWaits) {
-        if (wait.session.identity.kind === "web" && matchesOrigin(wait.session.identity.origin)) wait.abort()
-      }
-      for (const action of activeActions) {
-        if (action.session.identity.kind === "web" && matchesOrigin(action.session.identity.origin)) action.abort()
-      }
+      abortOpsForPredicate((op) => opMatchesOrigin(op, matchesOrigin), "NOT_AUTHORIZED")
       for (const session of [...sessions]) {
         if (session.identity.kind === "web" && matchesOrigin(session.identity.origin)) session.dispose()
       }
-      return changedGrants
+      return matched
     }
     const syncChanged = revokeLive()
     return serial(async () => {
@@ -1935,15 +2378,37 @@ export function createBroker(options: BrokerOptions) {
       let changedOrigins = false
       for (const origin of [...dynamicOrigins]) {
         if (matchesOrigin(origin) && !(await options.authorizeOrigin(origin))) {
-          dynamicOrigins.delete(origin)
+          revokedDynamicOrigins.add(origin)
           changedOrigins = true
         }
       }
-      if (changedOrigins) await options.saveDynamicOrigins?.([...dynamicOrigins])
-      if (grantsChanged) {
-        await persist()
+      if (changedOrigins || dynamicOriginsDirty) {
+        const nextDynamic = liveDynamicOrigins()
+        if (options.saveDynamicOrigins) {
+          try {
+            await options.saveDynamicOrigins(nextDynamic)
+            for (const stale of [...revokedDynamicOrigins]) dynamicOrigins.delete(stale)
+            revokedDynamicOrigins.clear()
+            dynamicOriginsDirty = false
+          } catch (error) {
+            dynamicOriginsDirty = true
+            grantRevision++
+            changed("access")
+            throw error
+          }
+        } else {
+          for (const stale of [...revokedDynamicOrigins]) dynamicOrigins.delete(stale)
+          revokedDynamicOrigins.clear()
+          dynamicOriginsDirty = false
+        }
+      }
+      if (grantsChanged || persistenceDirty) {
+        const nextGrants = grants.filter((g) => !matchesOrigin(g.origin) && !revokedGrantIds.has(g.id))
+        await persistRevocation(nextGrants, paused)
+        grantRevision++
         changed("access")
       } else if (changedOrigins) {
+        grantRevision++
         changed("access")
       }
     })
@@ -1953,6 +2418,7 @@ export function createBroker(options: BrokerOptions) {
     attachNative,
     workspaceChanged: () => changed("workspace"),
     invalidateTab(tabId: number) {
+      for (const g of grants) if (g.tabId === tabId) revokedGrantIds.add(g.id)
       for (const session of [...sessions]) if (session.identity.tabId === tabId) session.dispose()
       invalidatedTabs.add(tabId)
       // Browser navigation bursts share one pending write instead of growing a promise queue.
@@ -1961,11 +2427,12 @@ export function createBroker(options: BrokerOptions) {
         while (invalidatedTabs.size) {
           const batch = new Set(invalidatedTabs)
           invalidatedTabs.clear()
-          const previousLength = grants.length
-          grants = grants.filter((g) => !batch.has(g.tabId))
-          if (previousLength !== grants.length) {
-            grantRevision++
-            await persist()
+          for (const g of grants) if (batch.has(g.tabId)) revokedGrantIds.add(g.id)
+          const nextGrants = grants.filter((g) => !batch.has(g.tabId) && !revokedGrantIds.has(g.id))
+          if (nextGrants.length !== grants.length || persistenceDirty) {
+            const removedAny = nextGrants.length !== grants.length
+            await persistRevocation(nextGrants, paused)
+            if (removedAny) grantRevision++
             changed("access")
           }
         }
@@ -1978,6 +2445,8 @@ export function createBroker(options: BrokerOptions) {
     revokeOriginPatterns,
     close() {
       closed = true
+      for (const timer of approvalTimers.values()) clearTimeout(timer)
+      approvalTimers.clear()
       for (const session of [...sessions]) session.dispose()
     },
     // Bounded counters aid tests/diagnostics without exposing document or payload data.
