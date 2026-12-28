@@ -108,19 +108,25 @@ export async function verifyExtensionSettings({
   const displayed = popup.locator("[data-workspace-name]")
   const original = await input.inputValue()
   const stored = () =>
-    options.evaluate(
-      (preview) =>
-        preview
-          ? localStorage.getItem("browser-client-workspace-name")
-          : chrome.storage.local.get("workspaceName").then((value) => value.workspaceName),
-      preview,
-    )
+    options.evaluate((preview) => {
+      if (!preview) return chrome.storage.local.get("workspaceName").then((value) => value.workspaceName)
+      const namespace = document.documentElement.dataset.appNamespace?.trim()
+      const key = namespace ? `browser-client-workspace-name:${namespace}` : "browser-client-workspace-name::unscoped"
+      return localStorage.getItem(key)
+    }, preview)
   const save = async (value: string) => {
     await input.fill(value)
     await button.click()
     await options.getByText("Settings saved.", { exact: true }).waitFor()
     await until(async () => (await displayed.innerText()) === value.trim(), "Popup reflects saved settings without reload")
     assert.equal(await stored(), value.trim())
+    if (preview) {
+      assert.equal(
+        await options.evaluate(() => localStorage.getItem("browser-client-workspace-name")),
+        null,
+        "Preview save must not write the legacy global workspace key",
+      )
+    }
   }
   await save("  My workspace  ")
   await options.reload()

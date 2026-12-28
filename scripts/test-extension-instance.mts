@@ -24,6 +24,14 @@ const workspace = join(runDir, "workspace")
 const app = join(workspace, selected.path)
 const port = positiveTimeout(process.env.EXTENSION_TEST_PORT, 3102, "EXTENSION_TEST_PORT")
 assert(port < 65536, "EXTENSION_TEST_PORT must be less than 65536")
+const bridgePort =
+  process.env.EXTENSION_TEST_BRIDGE_PORT !== undefined
+    ? positiveTimeout(process.env.EXTENSION_TEST_BRIDGE_PORT, 0, "EXTENSION_TEST_BRIDGE_PORT")
+    : undefined
+if (bridgePort !== undefined) {
+  assert(bridgePort < 65536, "EXTENSION_TEST_BRIDGE_PORT must be less than 65536")
+  assert(bridgePort !== port, "EXTENSION_TEST_BRIDGE_PORT must differ from EXTENSION_TEST_PORT")
+}
 const report: MaintenanceReport & { runDir: string; checks: string[]; errors: string[] } = {
   appId: selected.id,
   checks: [],
@@ -118,8 +126,29 @@ async function storageRoundTrip(popup: Page, options: Page, name: string) {
   await options.evaluate((key) => chrome.storage.local.remove(key), key)
 }
 
+function rewriteLocalOriginPort(source: string, fromPort: string, toPort: number) {
+  return source
+    .replaceAll(`http://127.0.0.1:${fromPort}`, `http://127.0.0.1:${toPort}`)
+    .replaceAll(`http://localhost:${fromPort}`, `http://localhost:${toPort}`)
+}
+
+function resolveFixtureUrl(origin: string | undefined, overridePort: number | undefined) {
+  const url = new URL(origin ?? "")
+  assert(
+    ["127.0.0.1", "localhost"].includes(url.hostname) && url.protocol === "http:" && url.origin === origin && Boolean(url.port),
+    "Communication fixture must use an explicit local HTTP origin",
+  )
+  const originalPort = url.port
+  if (overridePort !== undefined) url.port = String(overridePort)
+  return { url, originalPort }
+}
+
 try {
   await assertTestPortAvailable(port)
+  const configuredFixture = sourceConfig.extension?.verifyConnections
+    ? resolveFixtureUrl(sourceConfig.extension.communicationOrigin, bridgePort)
+    : undefined
+  if (configuredFixture) await assertTestPortAvailable(Number(configuredFixture.url.port))
   await phase("Source copy", async () => {
     for (const name of await readdir(root)) {
       if (!ignored(name)) await copySource(join(root, name), join(workspace, name), { root })
@@ -127,10 +156,24 @@ try {
     if (sourceConfig.extension?.editorFixture) {
       // The production template has no editor adapter. Browser acceptance adds
       // a local, reviewed fixture adapter only inside this disposable workspace.
+      const fixtureSource = `${await readFile(join(root, "scripts/fixtures/editor-adapter.ts"), "utf8")}\n`
       await writeFile(
         join(app, "src/lib/editor-adapters.ts"),
-        `${await readFile(join(root, "scripts/fixtures/editor-adapter.ts"), "utf8")}\n`,
+        configuredFixture && bridgePort !== undefined && Number(configuredFixture.originalPort) !== bridgePort
+          ? rewriteLocalOriginPort(fixtureSource, configuredFixture.originalPort, bridgePort)
+          : fixtureSource,
       )
+    }
+    if (configuredFixture && bridgePort !== undefined && Number(configuredFixture.originalPort) !== bridgePort) {
+      const policyPath = join(app, "src/bridge-policy.ts")
+      const policySource = await readFile(policyPath, "utf8")
+      const rewritten = rewriteLocalOriginPort(policySource, configuredFixture.originalPort, bridgePort)
+      assert.notEqual(
+        rewritten,
+        policySource,
+        `EXTENSION_TEST_BRIDGE_PORT could not rewrite port ${configuredFixture.originalPort} in ${policyPath}`,
+      )
+      await writeFile(policyPath, rewritten)
     }
   })
   await run("git", ["init", "--quiet"], "git.log")
@@ -314,13 +357,7 @@ try {
     "Production extension loaded independently after stopping the dev server; background, popup, options and storage passed without external HTTP requests or runtime errors",
   )
   if (config.extension.verifyConnections) {
-    const fixtureUrl = new URL(config.extension.communicationOrigin ?? "")
-    assert(
-      ["127.0.0.1", "localhost"].includes(fixtureUrl.hostname) &&
-        fixtureUrl.protocol === "http:" &&
-        fixtureUrl.origin === config.extension.communicationOrigin,
-      "Communication fixture must use an explicit local HTTP origin",
-    )
+    const { url: fixtureUrl } = resolveFixtureUrl(config.extension.communicationOrigin, bridgePort)
     const fixturePort = Number(fixtureUrl.port)
     await assertTestPortAvailable(fixturePort)
     const fixture = start(

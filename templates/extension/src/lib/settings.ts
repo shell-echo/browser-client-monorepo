@@ -1,6 +1,31 @@
 export const DEFAULT_WORKSPACE_NAME = "Browser Client"
 export const WORKSPACE_NAME_LIMIT = 80
-const previewKey = "browser-client-workspace-name"
+export const PREVIEW_WORKSPACE_KEY = "browser-client-workspace-name"
+export const UNSCOPED_PREVIEW_WORKSPACE_KEY = `${PREVIEW_WORKSPACE_KEY}::unscoped`
+
+function resolvePreviewNamespace(namespace?: string) {
+  const raw =
+    namespace !== undefined
+      ? namespace
+      : typeof document === "undefined"
+        ? undefined
+        : document.documentElement?.dataset?.appNamespace
+  const value = raw?.trim()
+  return value ? value : undefined
+}
+
+export function previewWorkspaceKey(namespace?: string) {
+  const value = resolvePreviewNamespace(namespace)
+  return value ? `${PREVIEW_WORKSPACE_KEY}:${value}` : UNSCOPED_PREVIEW_WORKSPACE_KEY
+}
+
+function canReadLegacyPreviewKey() {
+  return (
+    typeof document !== "undefined" &&
+    Boolean(resolvePreviewNamespace()) &&
+    document.documentElement?.dataset?.appLegacy === "true"
+  )
+}
 
 export function isExtensionContext() {
   return typeof chrome !== "undefined" && Boolean(chrome.runtime?.id)
@@ -15,9 +40,14 @@ export function validateWorkspaceName(value: string) {
 }
 
 export async function readWorkspaceName() {
-  const value: unknown = isExtensionContext()
-    ? (await chrome.storage.local.get("workspaceName")).workspaceName
-    : window.localStorage.getItem(previewKey)
+  let value: unknown
+  if (isExtensionContext()) {
+    value = (await chrome.storage.local.get("workspaceName")).workspaceName
+  } else {
+    const key = previewWorkspaceKey()
+    const saved = window.localStorage.getItem(key)
+    value = saved === null && canReadLegacyPreviewKey() ? window.localStorage.getItem(PREVIEW_WORKSPACE_KEY) : saved
+  }
   // Bound the displayed value without rewriting existing storage.
   return typeof value === "string" && value.trim() ? value.slice(0, WORKSPACE_NAME_LIMIT) : DEFAULT_WORKSPACE_NAME
 }
@@ -25,7 +55,7 @@ export async function readWorkspaceName() {
 export async function saveWorkspaceName(value: string) {
   const name = validateWorkspaceName(value)
   if (isExtensionContext()) await chrome.storage.local.set({ workspaceName: name })
-  else window.localStorage.setItem(previewKey, name)
+  else window.localStorage.setItem(previewWorkspaceKey(), name)
   return name
 }
 
@@ -38,7 +68,10 @@ export function subscribeWorkspaceName(onChange: () => void) {
     return () => chrome.storage.onChanged.removeListener(listener)
   }
   const listener = (event: StorageEvent) => {
-    if (event.key === previewKey || event.key === null) onChange()
+    const key = previewWorkspaceKey()
+    if (event.key === key || event.key === null || (canReadLegacyPreviewKey() && event.key === PREVIEW_WORKSPACE_KEY)) {
+      onChange()
+    }
   }
   window.addEventListener("storage", listener)
   return () => window.removeEventListener("storage", listener)

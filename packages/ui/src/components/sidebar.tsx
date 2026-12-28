@@ -4,7 +4,7 @@ import * as React from "react"
 import { mergeProps } from "@base-ui/react/merge-props"
 import { useRender } from "@base-ui/react/use-render"
 import { cva, type VariantProps } from "class-variance-authority"
-import { cn } from "cn"
+import { cn } from "../lib/utils"
 
 import { useIsMobile } from "@browser-client/ui/hooks/use-mobile"
 import { writeSidebarState } from "@browser-client/ui/lib/sidebar-state"

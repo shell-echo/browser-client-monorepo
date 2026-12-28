@@ -17,7 +17,7 @@
 
 起始扩展模板将 `workspaceName` 保存在 `chrome.storage.local` 中并向 `createBroker` 传入 `workspace` / `setWorkspace` 回调；不需要起始工作区语义的下游产品可直接省略这两个回调，`bridge.capabilities` 会自动排除 `workspace.read`。弹出页、设置页和服务于侧边栏及网站 SDK 的后台共用[同一个读取函数](../../templates/extension/src/lib/settings.ts)（每个扩展实例均包含独立副本，默认三端组合中位于 `apps/extension/src/lib/settings.ts`）。读取最多返回前 80 个 UTF-16 代码单元，与 JavaScript 字符串长度规则一致。缺失、非字符串或仅含空白的值使用既有默认名称 `Browser Client`；其他已有空白保持原样。
 
-读取不会改写存储值或更换存储键。已有的超长名称仍完整保留在存储中，各端看到相同的截取结果。显式保存沿用原有校验：去掉首尾空白，长度须为 1–80 个 UTF-16 代码单元。普通网页预览使用独立的 `browser-client-workspace-name` localStorage 键，读取规则相同。回归测试覆盖已有数据及读取时的数据保留；浏览器验收核对弹出页、设置页、侧边栏、网站订阅与 SDK 返回值，并检查原始存储值未变。
+读取不会改写存储值或更换存储键。已有的超长名称仍完整保留在存储中，各端看到相同的截取结果。显式保存沿用原有校验：去掉首尾空白，长度须为 1–80 个 UTF-16 代码单元。普通网页预览按实例命名空间使用独立的 `browser-client-workspace-name:<app-namespace>` localStorage 键（仅具有有效命名空间且已标记的旧版起始实例在未写入新键时只读回退至旧键 `browser-client-workspace-name`；命名空间缺失或为空时隔离写入 `browser-client-workspace-name::unscoped`，不读取也不覆盖旧键），读取规则相同。回归测试覆盖已有数据及读取时的数据保留；浏览器验收核对弹出页、设置页、侧边栏、网站订阅与 SDK 返回值，并检查原始存储值未变。
 
 ## 配置可信网站
 

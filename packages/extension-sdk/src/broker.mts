@@ -18,6 +18,16 @@ import type {
   EditorWriteInput,
 } from "@browser-client/browser-agent"
 import {
+  agentKey,
+  compileOriginPattern,
+  decodePersistedGrantEnvelope,
+  identify,
+  resolveTabOrigin,
+  sameReference,
+} from "./broker-identity.mts"
+import type { Grant, Identity, Policy, Sender, Session } from "./broker-identity.mts"
+import { createBrokerRateLimiter, createOperationTracker, createTabTurnScheduler } from "./broker-scheduler.mts"
+import {
   boundedJson,
   BridgeError,
   capabilities,
@@ -58,87 +68,8 @@ import type {
   Topic,
 } from "./protocol.mts"
 
-export interface Sender {
-  id?: string
-  url?: string
-  origin?: string
-  documentId?: string
-  documentLifecycle?: string
-  frameId?: number
-  tab?: { id?: number; incognito?: boolean }
-}
-export interface Identity {
-  kind: "ui" | "web" | "agent" | "native"
-  key: string
-  origin: string
-  tabId: number
-  documentId: string
-}
-export interface Policy {
-  extensionId: string
-  origins: string[]
-  incognito: boolean
-}
-export function identify(sender: Sender | undefined, external: boolean, policy: Policy): Identity {
-  if (!sender?.url || (sender.documentLifecycle && sender.documentLifecycle !== "active"))
-    fail("FORBIDDEN", "Inactive or missing document identity")
-  const url = new URL(sender.url)
-  if (
-    !external &&
-    sender.id === policy.extensionId &&
-    url.protocol === "chrome-extension:" &&
-    url.hostname === policy.extensionId &&
-    ["/index.html", "/options.html", "/sidepanel.html"].includes(url.pathname)
-  ) {
-    return {
-      kind: "ui",
-      key: `ui:${url.pathname}`,
-      origin: `chrome-extension://${policy.extensionId}`,
-      tabId: -1,
-      documentId: "",
-    }
-  }
-  if (
-    !["http:", "https:"].includes(url.protocol) ||
-    sender.origin !== url.origin ||
-    sender.frameId !== 0 ||
-    !Number.isSafeInteger(sender.tab?.id) ||
-    Number(sender.tab?.id) < 0 ||
-    !sender.documentId ||
-    sender.documentId.length > 128 ||
-    Boolean(sender.tab?.incognito) !== policy.incognito
-  )
-    fail("FORBIDDEN", "Only an active top-level document may connect")
-  if (external ? Boolean(sender.id) || !policy.origins.includes(url.origin) : sender.id !== policy.extensionId)
-    fail("FORBIDDEN", "Origin is not allowed")
-  const kind = external ? "web" : "agent"
-  return {
-    kind,
-    key: `${kind}:${url.origin}:${sender.tab!.id}:${sender.documentId}`,
-    origin: url.origin,
-    tabId: sender.tab!.id!,
-    documentId: sender.documentId,
-  }
-}
-interface Grant extends AccessRequest {
-  key: string
-}
-interface Session {
-  port: Port
-  editorInstance: string
-  editorSalt: string
-  identity: Identity
-  topics: Set<Topic>
-  pending: Map<string, AbortController>
-  seen: Map<string, number>
-  tokens: number
-  tokenAt: number
-  dirty: Set<Topic>
-  flushing: boolean
-  timer?: ReturnType<typeof setTimeout>
-  requestOutcomes: Map<string, "granted" | "denied" | "expired">
-  dispose: () => void
-}
+export { identify }
+export type { Identity, Policy, Sender }
 export interface BrokerOptions {
   instance: string
   editor?: EditorRuntime
@@ -174,48 +105,6 @@ export interface BrokerOptions {
   /** Explicit exact-`hostId` allowlist mapping each Native Messaging host name to its permitted capabilities (takes precedence over `nativeCapabilities`). */
   nativeHosts?: Readonly<Record<string, readonly Capability[]>>
 }
-function compileOriginPattern(pattern: string): ((origin: string) => boolean) | "all" {
-  if (pattern === "<all_urls>") return "all"
-  const match = /^(\*|http|https):\/\/([^/?#]+)\/.*$/.exec(pattern)
-  if (!match) return "all"
-  const [, scheme, rawHost] = match
-  const host = rawHost.toLowerCase()
-  if (!/^(\*|(\*\.)?[a-z0-9.-]+|\[[0-9a-f:]+\])$/.test(host)) return "all"
-  const matchesScheme = (url: URL) =>
-    scheme === "*" ? url.protocol === "http:" || url.protocol === "https:" : url.protocol === `${scheme}:`
-  if (host === "*") {
-    if (scheme === "*") return "all"
-    return (origin) => {
-      try {
-        return matchesScheme(new URL(origin))
-      } catch {
-        return true
-      }
-    }
-  }
-  if (host.startsWith("*.")) {
-    const suffix = host.slice(2)
-    if (!suffix || suffix.includes("*")) return "all"
-    return (origin) => {
-      try {
-        const url = new URL(origin)
-        if (!matchesScheme(url)) return false
-        const target = url.hostname.toLowerCase()
-        return target === suffix || target.endsWith(`.${suffix}`)
-      } catch {
-        return true
-      }
-    }
-  }
-  return (origin) => {
-    try {
-      const url = new URL(origin)
-      return matchesScheme(url) && url.hostname.toLowerCase() === host
-    } catch {
-      return true
-    }
-  }
-}
 export function createBroker(options: BrokerOptions) {
   const epoch = crypto.randomUUID()
   const sessions = new Set<Session>()
@@ -223,8 +112,8 @@ export function createBroker(options: BrokerOptions) {
   const approvalTimers = new Map<string, ReturnType<typeof setTimeout>>()
   const agents = new Map<string, Session>()
   const agentCalls = new Map<string, { session: Session; resolve: (value: unknown) => void; reject: (error: Error) => void }>()
-  const actionTails = new Map<string, Promise<void>>()
-  const buckets = new Map<string, { tokens: number; at: number }>()
+  const withTabTurn = createTabTurnScheduler()
+  const rateLimiter = createBrokerRateLimiter()
   let grants: Grant[] = []
   const dynamicOrigins = new Set<string>()
   const revokedDynamicOrigins = new Set<string>()
@@ -281,19 +170,12 @@ export function createBroker(options: BrokerOptions) {
   let revision = 0
   let grantRevision = 0
   let revokeEpoch = 0
-  let globalTokens = 120
-  let globalAt = Date.now()
-  let uiGlobalTokens = 120
-  let uiGlobalAt = Date.now()
   let writes: Promise<unknown> = Promise.resolve()
   const invalidatedTabs = new Set<number>()
-  interface ActiveOperation {
-    session: Session
-    grant?: Grant
-    origins: Set<string>
-    abort: (code?: "NOT_AUTHORIZED" | "PAUSED") => void
-  }
-  const activeOps = new Set<ActiveOperation>()
+  const ops = createOperationTracker(() => ({ paused, pauseSeq }))
+  const abortOpsForPredicate = ops.abortForPredicate
+  const opMatchesOrigin = ops.matchesOrigin
+  const trackOperation = ops.track
   let invalidation: Promise<void> | undefined
   let closed = false
   let revokedDuringLoad = false
@@ -317,55 +199,15 @@ export function createBroker(options: BrokerOptions) {
     }
     const value = await options.loadGrants()
     if (value !== undefined) {
-      if (record(value) && value.paused === true) {
-        paused = true
-      }
-      if (
-        !boundedJson(value) ||
-        !record(value) ||
-        value.version !== 1 ||
-        !Array.isArray(value.grants) ||
-        value.grants.length > 64 ||
-        (value.paused !== undefined && typeof value.paused !== "boolean")
-      ) {
+      if (record(value) && value.paused === true) paused = true
+      const decoded = decodePersistedGrantEnvelope(value, isOriginAllowed, descriptors)
+      if (decoded.corrupted) {
         // Fail closed if persisted authorization state is unreadable or corrupted.
         paused = true
         grants = []
       } else {
-        if (!pauseChangedDuringLoad) paused = value.paused === true
-        if (!revokedDuringLoad) {
-          grants = value.grants.filter(
-            (g): g is Grant =>
-              record(g) &&
-              identifier(g.id) &&
-              typeof g.key === "string" &&
-              g.key.length < 512 &&
-              typeof g.origin === "string" &&
-              isOriginAllowed(g.origin) &&
-              Number.isSafeInteger(g.tabId) &&
-              Number(g.tabId) >= 0 &&
-              typeof g.documentId === "string" &&
-              g.documentId.length > 0 &&
-              g.documentId.length <= 128 &&
-              Array.isArray(g.capabilities) &&
-              g.capabilities.length > 0 &&
-              new Set(g.capabilities).size === g.capabilities.length &&
-              g.capabilities.every((c) => capabilities.includes(c as Capability)) &&
-              typeof g.expiresAt === "number" &&
-              g.expiresAt > Date.now() &&
-              g.expiresAt <= Date.now() + 3_600_000 &&
-              (g.editor === undefined ||
-                descriptors.some(
-                  (item) =>
-                    record(g.editor) &&
-                    g.editor.id === item.id &&
-                    g.editor.version === item.version &&
-                    item.origins.includes(g.origin as string),
-                )) &&
-              (!g.capabilities.some(editorMethod) || g.editor !== undefined) &&
-              g.key === `web:${g.origin}:${g.tabId}:${g.documentId}`,
-          )
-        }
+        if (!pauseChangedDuringLoad) paused = decoded.paused
+        if (!revokedDuringLoad) grants = decoded.grants
       }
     }
   })()
@@ -381,57 +223,6 @@ export function createBroker(options: BrokerOptions) {
   }
   function liveDynamicOrigins() {
     return [...dynamicOrigins].filter((origin) => !revokedDynamicOrigins.has(origin))
-  }
-  function abortOpsForPredicate(
-    predicate: (op: ActiveOperation) => boolean,
-    code: "NOT_AUTHORIZED" | "PAUSED" = "NOT_AUTHORIZED",
-  ) {
-    for (const op of activeOps) if (predicate(op)) op.abort(code)
-  }
-  function opMatchesOrigin(op: ActiveOperation, matcher: (origin: string) => boolean): boolean {
-    if (op.session.identity.kind === "web" && matcher(op.session.identity.origin)) return true
-    for (const origin of op.origins) if (matcher(origin)) return true
-    return false
-  }
-  function trackOperation(
-    session: Session,
-    parentSignal: AbortSignal,
-    config: { grant?: Grant; origins?: readonly string[]; label: string },
-  ) {
-    const startPauseSeq = pauseSeq
-    const controller = new AbortController()
-    let abortReason: "NOT_AUTHORIZED" | "PAUSED" | undefined
-    const onParentAbort = () => controller.abort()
-    parentSignal.addEventListener("abort", onParentAbort, { once: true })
-    if (parentSignal.aborted) controller.abort()
-    const origins = new Set<string>(config.origins ?? [])
-    if (session.identity.kind === "web") origins.add(session.identity.origin)
-    const entry: ActiveOperation = {
-      session,
-      grant: config.grant,
-      origins,
-      abort: (code: "NOT_AUTHORIZED" | "PAUSED" = "NOT_AUTHORIZED") => {
-        abortReason ??= code
-        controller.abort()
-      },
-    }
-    activeOps.add(entry)
-    return {
-      entry,
-      signal: controller.signal,
-      addOrigin(origin: string) {
-        origins.add(origin)
-      },
-      rethrowIfAborted() {
-        if (abortReason === "PAUSED" || (session.identity.kind !== "ui" && (paused || pauseSeq !== startPauseSeq)))
-          fail("PAUSED", "Browser Agent automation was paused in the extension")
-        if (abortReason === "NOT_AUTHORIZED") fail("NOT_AUTHORIZED", `Access was revoked during ${config.label}`)
-      },
-      dispose() {
-        activeOps.delete(entry)
-        parentSignal.removeEventListener("abort", onParentAbort)
-      },
-    }
   }
   async function persist(receipts = liveGrants(), pausedState = paused) {
     const value = { version: 1, ...(pausedState ? { paused: true } : {}), grants: receipts }
@@ -669,54 +460,6 @@ export function createBroker(options: BrokerOptions) {
       }
     }
     if (expiredAny) changed("access")
-  }
-  async function withTabTurn<T>(
-    tabId: number,
-    signal: AbortSignal,
-    rethrowIfAborted: () => void,
-    work: () => Promise<T>,
-  ): Promise<T> {
-    const key = `tab:${tabId}`
-    const prior = actionTails.get(key) ?? Promise.resolve()
-    let previousDone = false
-    void prior.then(() => {
-      previousDone = true
-    })
-    let release!: () => void
-    const turn = new Promise<void>((resolve) => {
-      release = resolve
-    })
-    const tail = prior.then(() => turn)
-    actionTails.set(key, tail)
-    try {
-      await new Promise<void>((resolve, reject) => {
-        if (signal.aborted) {
-          reject(new BridgeError("CANCELLED", "Request cancelled"))
-          return
-        }
-        const onAbort = () => reject(new BridgeError("CANCELLED", "Request cancelled"))
-        signal.addEventListener("abort", onAbort, { once: true })
-        void prior.then(() => {
-          signal.removeEventListener("abort", onAbort)
-          resolve()
-        })
-      })
-      rethrowIfAborted()
-      if (signal.aborted) fail("CANCELLED", "Request cancelled")
-      return await work()
-    } finally {
-      release()
-      if (previousDone) {
-        if (actionTails.get(key) === tail) actionTails.delete(key)
-      } else {
-        void prior.then(() => {
-          if (actionTails.get(key) === tail) actionTails.delete(key)
-        })
-      }
-    }
-  }
-  function agentKey(tabId: number, documentId: string) {
-    return `${tabId}:${documentId}`
   }
   async function pageTarget(
     session: Session,
@@ -1101,32 +844,6 @@ export function createBroker(options: BrokerOptions) {
       op.dispose()
     }
   }
-  function parseHttpOrigin(rawUrl: string | undefined): string | undefined {
-    if (!rawUrl) return undefined
-    try {
-      const parsed = new URL(rawUrl)
-      return parsed.protocol === "http:" || parsed.protocol === "https:" ? parsed.origin : undefined
-    } catch {
-      return undefined
-    }
-  }
-  function resolveTabOrigin(entry: { url?: string; pendingUrl?: string } | undefined): string | undefined {
-    if (!entry) return undefined
-    const hasUrl = typeof entry.url === "string" && entry.url.length > 0
-    const hasPending = typeof entry.pendingUrl === "string" && entry.pendingUrl.length > 0
-    if (hasUrl) {
-      const currentOrigin = parseHttpOrigin(entry.url)
-      if (!currentOrigin) return undefined
-      // Fail closed if the tab is actively navigating to a different origin or non-HTTP URL.
-      if (hasPending) {
-        const pendingOrigin = parseHttpOrigin(entry.pendingUrl)
-        if (!pendingOrigin || pendingOrigin !== currentOrigin) return undefined
-      }
-      return currentOrigin
-    }
-    // Only fall back to pendingUrl when the tab has no committed url yet (for example, a newly created tab).
-    return parseHttpOrigin(entry.pendingUrl)
-  }
   async function assertTabFocusOrigin(
     session: Session,
     tabId: number,
@@ -1290,17 +1007,6 @@ export function createBroker(options: BrokerOptions) {
         instanceId: `${agent.editorInstance}_${identity.instance}`,
       },
     }
-  }
-
-  function sameReference(left: EditorReference, right: EditorReference) {
-    return (
-      left.adapterId === right.adapterId &&
-      left.adapterVersion === right.adapterVersion &&
-      left.tabId === right.tabId &&
-      left.documentId === right.documentId &&
-      left.origin === right.origin &&
-      left.instanceId === right.instanceId
-    )
   }
 
   async function editorGuard(session: Session, agent: Session, grant: Grant, signal: AbortSignal) {
@@ -2064,32 +1770,7 @@ export function createBroker(options: BrokerOptions) {
     }
   }
   function budget(session: Session) {
-    const now = Date.now()
-    if (session.identity.kind === "ui") {
-      uiGlobalTokens = Math.min(120, uiGlobalTokens + Math.max(0, now - uiGlobalAt) / 10)
-      uiGlobalAt = now
-      // Packaged extension UI fans out up to 5 read RPCs per revision refresh; allow 90 burst / 20s refill
-      // while remaining bounded by uiGlobalTokens (120 burst / 100s refill).
-      session.tokens = Math.min(90, session.tokens + Math.max(0, now - session.tokenAt) / 50)
-      session.tokenAt = now
-      if (uiGlobalTokens < 1 || session.tokens < 1) return false
-      uiGlobalTokens--
-      session.tokens--
-      return true
-    }
-    globalTokens = Math.min(120, globalTokens + Math.max(0, now - globalAt) / 10)
-    globalAt = now
-    const bucket = buckets.get(session.identity.key) ?? { tokens: 30, at: now }
-    bucket.tokens = Math.min(30, bucket.tokens + Math.max(0, now - bucket.at) / 200)
-    bucket.at = now
-    buckets.set(session.identity.key, bucket)
-    session.tokens = Math.min(30, session.tokens + Math.max(0, now - session.tokenAt) / 200)
-    session.tokenAt = now
-    if (globalTokens < 1 || bucket.tokens < 1 || session.tokens < 1) return false
-    globalTokens--
-    bucket.tokens--
-    session.tokens--
-    return true
+    return rateLimiter.consume(session)
   }
   function attach(port: Port, sender: Sender | undefined, external: boolean, name = PORT_NAME) {
     let identity: Identity
@@ -2128,12 +1809,9 @@ export function createBroker(options: BrokerOptions) {
         port.disconnect()
         return
       }
-      if (buckets.size >= 128 && !buckets.has(identity.key)) {
-        for (const [key, bucket] of buckets) if (Date.now() - bucket.at > 60_000) buckets.delete(key)
-        if (buckets.size >= 128) {
-          port.disconnect()
-          return
-        }
+      if (!rateLimiter.hasCapacityForNonUiKey(identity.key)) {
+        port.disconnect()
+        return
       }
     }
     const session: Session = {
@@ -2153,7 +1831,7 @@ export function createBroker(options: BrokerOptions) {
     }
     function dispose() {
       if (!sessions.delete(session)) return
-      if (session.timer) clearTimeout(session.timer)
+      if (session.timer) clearTimeout(session.timer as ReturnType<typeof setTimeout>)
       port.onMessage.removeListener(receive)
       port.onDisconnect.removeListener(dispose)
       for (const controller of session.pending.values()) controller.abort()
@@ -2461,6 +2139,11 @@ export function createBroker(options: BrokerOptions) {
       for (const session of [...sessions]) session.dispose()
     },
     // Bounded counters aid tests/diagnostics without exposing document or payload data.
-    counts: () => ({ sessions: sessions.size, approvals: approvals.size, reads: agentCalls.size, buckets: buckets.size }),
+    counts: () => ({
+      sessions: sessions.size,
+      approvals: approvals.size,
+      reads: agentCalls.size,
+      buckets: rateLimiter.bucketCount(),
+    }),
   }
 }

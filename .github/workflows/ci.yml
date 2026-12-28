@@ -50,6 +50,73 @@ jobs:
             done < <(tail -n 80 "$check_log")
             exit "$status"
           fi
+      - name: Verify composition lifecycle previews
+        run: |
+          pnpm app list
+          pnpm app doctor
+          node --input-type=module <<'NODE'
+          import { execFileSync } from "node:child_process"
+          import { existsSync } from "node:fs"
+          import { join } from "node:path"
+          import { assertAvailablePackageName, readApplications } from "./scripts/lib/apps.mts"
+          import { assertRemovable } from "./scripts/lib/maintenance.mts"
+
+          const apps = await readApplications(".")
+          const usedIds = new Set(apps.map((app) => app.id))
+          const usedPorts = new Set(apps.map((app) => app.port))
+          const pickId = async (prefix) => {
+            for (let index = 0; ; index += 1) {
+              const candidate = index === 0 ? prefix : `${prefix}-${index}`
+              if (usedIds.has(candidate) || existsSync(join("apps", candidate))) continue
+              try {
+                await assertAvailablePackageName(".", candidate)
+              } catch (error) {
+                if (error instanceof Error && error.message.startsWith("Workspace package name is already in use")) {
+                  continue
+                }
+                throw error
+              }
+              usedIds.add(candidate)
+              return candidate
+            }
+          }
+          const pickPort = (start) => {
+            for (let port = start; port <= 65535; port += 1) {
+              if (!usedPorts.has(port)) {
+                usedPorts.add(port)
+                return String(port)
+              }
+            }
+            throw new Error(`No free preview port starting from ${start}`)
+          }
+
+          execFileSync(
+            "pnpm",
+            ["app", "add", await pickId("ci-preview-web"), "--type", "web", "--port", pickPort(3199)],
+            { stdio: "inherit" },
+          )
+          execFileSync(
+            "pnpm",
+            ["app", "add", await pickId("ci-preview-ext"), "--type", "extension", "--port", pickPort(5299)],
+            { stdio: "inherit" },
+          )
+
+          let removable
+          for (const app of apps) {
+            try {
+              await assertRemovable(".", app)
+              removable = app.id
+              break
+            } catch (error) {
+              if (error instanceof Error && error.message.startsWith("Application is still referenced:")) {
+                continue
+              }
+              throw error
+            }
+          }
+          if (removable) execFileSync("pnpm", ["app", "remove", removable], { stdio: "inherit" })
+          else console.log("Skipping remove preview: no unreferenced registered application.")
+          NODE
       - run: pnpm audit:security
 
   browser:

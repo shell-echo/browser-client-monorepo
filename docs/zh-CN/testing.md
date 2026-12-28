@@ -102,7 +102,7 @@ runner 始终保留主题与持久化、共享组件和样式热更新、不靠�
 
 扩展测试在 `.reinit/verification/` 使用源码副本与隔离 Chromium 配置，默认端口 3102。覆盖真实加载、后台初始化、弹出页与设置、存储往返、页面与共享组件/样式热更新和 React 状态保留。内置交互还验名称长度与去空格、真实保存、持久化、实时同步、未保存草稿、读写失败重试、真实设置入口失败恢复、长文本和多种移动宽度。停止开发服务后重新构建生产产物，独立加载重验并拒绝外部 HTTP 请求，随后可选检查网页预览和独立存储。
 
-扩展副本按锁文件离线安装，因此先准备根依赖缓存。`EXTENSION_TEST_PORT` 可覆盖端口，`EXTENSION_TEST_COMMAND_TIMEOUT_MS` 控制单个子命令，默认三分钟。取消时关闭所属浏览器和进程。生产产物从全部 JS 解析静态导入、转导出和字符串动态导入，拒绝缺失、远程或越界资源；计算出的运行时路径仍依赖浏览器覆盖。
+扩展副本按锁文件离线安装，因此先准备根依赖缓存。`EXTENSION_TEST_PORT` 可覆盖开发与预览端口，`EXTENSION_TEST_BRIDGE_PORT` 可覆盖本地通信夹具端口（仅在隔离验收副本中同步改写桥接白名单与编辑器夹具），`EXTENSION_TEST_COMMAND_TIMEOUT_MS` 控制单个子命令，默认三分钟。取消时关闭所属浏览器和进程。生产产物从全部 JS 解析静态导入、转导出和字符串动态导入，拒绝缺失、远程或越界资源；计算出的运行时路径仍依赖浏览器覆盖。
 
 `pnpm check` 不启动浏览器。Vite / CRXJS 变化后另跑扩展验收，reinit 在替换前要求完整注册组合。自动化使用 Playwright Chromium，Chrome / Edge 扩展管理和商店发布仍需对应浏览器人工验证。
 
@@ -118,7 +118,7 @@ lint 回归要求业务目录中名为 `dist`、`dist-dev`、`.turbo`、`.reinit
 
 ## 持续集成
 
-`.github/workflows/ci.yml` 在 push / pull request 时冻结安装、执行 `pnpm check` 和安全审计，随后稳定的 `browser` job 根据注册表串行执行 `pnpm test:browser`。缺失、重复、跳过或旧源码报告失败。报告、日志和截图保留七天，不上传源码、环境、配置或依赖，没有部署步骤。
+`.github/workflows/ci.yml` 在 push / pull request 时冻结安装、执行 `pnpm check`、基于当前注册表动态选择无冲突 ID/端口与未被引用的实例执行只读应用组合生命周期预览（`pnpm app list` / `doctor` / `add` / `remove` 演练）和安全审计，随后稳定的 `browser` job 根据注册表串行执行 `pnpm test:browser`。缺失、重复、跳过或旧源码报告失败。报告、日志和截图保留七天，不上传源码、环境、配置或依赖，没有部署步骤。
 
 应用单元测试跟随实例，移除应用后根测试不会继续导入其源码。根测试用独立夹具覆盖配置、适配器、依赖、恢复与清理，包括真实 SIGKILL 打断替换和回滚、重复恢复及冲突保护。[应用生命周期](applications.md)说明注册表与命名空间。
 

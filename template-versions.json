@@ -870,38 +870,6 @@
         "reasons": []
       },
       {
-        "id": "packages/ui:dependencies:cn",
-        "name": "cn",
-        "previous": "0.5.2",
-        "current": "0.5.2",
-        "location": {
-          "path": "packages/ui",
-          "field": "dependencies",
-          "name": "cn"
-        },
-        "required": [],
-        "strictLatest": false,
-        "latest": "0.5.2",
-        "version": "0.5.2",
-        "reasons": []
-      },
-      {
-        "id": "packages/ui:dependencies:next-themes",
-        "name": "next-themes",
-        "previous": "0.4.6",
-        "current": "0.4.6",
-        "location": {
-          "path": "packages/ui",
-          "field": "dependencies",
-          "name": "next-themes"
-        },
-        "required": [],
-        "strictLatest": false,
-        "latest": "0.4.6",
-        "version": "0.4.6",
-        "reasons": []
-      },
-      {
         "id": "packages/ui:dependencies:tailwind-merge",
         "name": "tailwind-merge",
         "previous": "3.7.3",
