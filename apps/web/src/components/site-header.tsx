@@ -15,6 +15,7 @@ import {
 import { ThemeSwitcher } from "@browser-client/ui/components/theme-switcher"
 import { useIsMobile } from "@browser-client/ui/hooks/use-mobile"
 import { additionalLinks } from "./additional-links"
+import { PROJECT_REPOSITORY_TITLE, PROJECT_REPOSITORY_URL } from "@/lib/project"
 
 const links = [
   { href: "#overview", label: "Overview" },
@@ -47,7 +48,7 @@ export function SiteHeader() {
           ))}
         </nav>
         <div className="flex shrink-0 items-center gap-1.5">
-          <RepositoryLink />
+          <RepositoryLink href={PROJECT_REPOSITORY_URL} title={PROJECT_REPOSITORY_TITLE} />
           <ThemeSwitcher />
           {isMobile && <MobileNavigation />}
         </div>

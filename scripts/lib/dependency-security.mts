@@ -15,6 +15,7 @@ import { createHash } from "node:crypto"
 import { readFile, realpath } from "node:fs/promises"
 import { createRequire } from "node:module"
 import { join } from "node:path"
+import semver from "semver"
 import { parse } from "yaml"
 import { parsePnpmLockfile } from "./lockfile.mts"
 
@@ -153,4 +154,163 @@ export function classifyAudit(
     else unresolved.push(advisory)
   }
   return { mitigated, unresolved }
+}
+
+const NPM_PACKAGE_NAME = /^(?:@[a-z0-9][a-z0-9._-]*\/)?[a-z0-9][a-z0-9._-]*$/
+
+export interface ExactPackageSpec {
+  name: string
+  version: string
+}
+
+export type ParsedWorkspaceOverride =
+  | { kind: "peer"; selector: string; parentName: string; parentVersion: string; peerName: string; target: string }
+  | { kind: "version"; selector: string; name: string; range: string; target: string }
+
+export function parseExactPackageSpec(spec: string): ExactPackageSpec | null {
+  if (typeof spec !== "string" || /\s|\*/.test(spec)) return null
+  const at = spec.lastIndexOf("@")
+  if (at <= 0) return null
+  const name = spec.slice(0, at)
+  const version = spec.slice(at + 1)
+  if (!NPM_PACKAGE_NAME.test(name) || semver.valid(version) !== version) return null
+  return { name, version }
+}
+
+function isBoundedVersionRange(range: string): boolean {
+  if (range.length === 0) return false
+  const normalized = semver.validRange(range)
+  if (!normalized || normalized === "*") return false
+  const parsed = new semver.Range(range)
+  return (
+    parsed.set.length > 0 &&
+    parsed.set.every((branch) => {
+      const hasExact = branch.some((c) => c.operator === "" && c.value !== "")
+      if (hasExact) return true
+      const hasLower = branch.some((c) => c.operator === ">" || c.operator === ">=")
+      const hasUpper = branch.some((c) => c.operator === "<" || c.operator === "<=")
+      return hasLower && hasUpper
+    })
+  )
+}
+
+export function parseScopedWorkspaceOverride(selector: string, target: unknown): ParsedWorkspaceOverride | null {
+  if (typeof selector !== "string" || typeof target !== "string") return null
+  if (selector.length === 0 || target.trim().length === 0 || /\s/.test(selector)) return null
+  if (selector.endsWith(":peer")) {
+    const parts = selector.split(">")
+    if (parts.length !== 2) return null
+    const parent = parseExactPackageSpec(parts[0])
+    const peerName = parts[1].slice(0, -":peer".length)
+    const normalizedTarget = semver.validRange(target)
+    if (!parent || !NPM_PACKAGE_NAME.test(peerName) || !normalizedTarget || normalizedTarget === "*") return null
+    return { kind: "peer", selector, parentName: parent.name, parentVersion: parent.version, peerName, target }
+  }
+  if (selector.includes(">")) return null
+  const at = selector.lastIndexOf("@")
+  if (at <= 0) return null
+  const name = selector.slice(0, at)
+  const range = selector.slice(at + 1)
+  if (!NPM_PACKAGE_NAME.test(name) || !isBoundedVersionRange(range) || semver.valid(target) !== target) return null
+  return { kind: "version", selector, name, range, target }
+}
+
+export interface WorkspacePolicyGovernanceSummary {
+  versionOverrides: number
+  peerRelaxations: number
+  releaseAgeExclusions: number
+}
+
+export async function verifyWorkspacePolicyGovernance(root: string): Promise<WorkspacePolicyGovernanceSummary> {
+  const workspace = parse(await readFile(join(root, "pnpm-workspace.yaml"), "utf8")) as {
+    overrides?: unknown
+    minimumReleaseAgeExclude?: unknown
+  } | null
+  assert(workspace && typeof workspace === "object" && !Array.isArray(workspace), "Invalid pnpm-workspace.yaml")
+
+  const [enSecurityDoc, zhSecurityDoc] = await Promise.all([
+    readFile(join(root, "docs/security.md"), "utf8"),
+    readFile(join(root, "docs/zh-CN/security.md"), "utf8"),
+  ])
+
+  let versionOverrides = 0
+  let peerRelaxations = 0
+  if (workspace.overrides !== undefined) {
+    assert(
+      workspace.overrides !== null && typeof workspace.overrides === "object" && !Array.isArray(workspace.overrides),
+      "pnpm-workspace.yaml overrides must be a key/value map",
+    )
+    for (const [selector, target] of Object.entries(workspace.overrides)) {
+      const parsed = parseScopedWorkspaceOverride(selector, target)
+      assert(
+        parsed !== null,
+        `Workspace override ${JSON.stringify(selector)} -> ${JSON.stringify(target)} must be explicitly scoped with an exact target version or exact parent peer relaxation`,
+      )
+      const docToken = `\`${selector}\``
+      assert(
+        enSecurityDoc.includes(docToken) && zhSecurityDoc.includes(docToken),
+        `Workspace override ${docToken} must document its scope and exit criteria in both docs/security.md and docs/zh-CN/security.md`,
+      )
+      if (parsed.kind === "peer") peerRelaxations += 1
+      else versionOverrides += 1
+    }
+  }
+
+  let releaseAgeExclusions = 0
+  if (workspace.minimumReleaseAgeExclude !== undefined) {
+    assert(Array.isArray(workspace.minimumReleaseAgeExclude), "pnpm-workspace.yaml minimumReleaseAgeExclude must be an array")
+    const seen = new Set<string>()
+    for (const entry of workspace.minimumReleaseAgeExclude) {
+      assert(typeof entry === "string", "minimumReleaseAgeExclude entries must be strings")
+      assert(
+        parseExactPackageSpec(entry) !== null,
+        `minimumReleaseAgeExclude entry ${JSON.stringify(entry)} must pin an exact name@semver without wildcards`,
+      )
+      assert(!seen.has(entry), `Duplicate minimumReleaseAgeExclude entry: ${entry}`)
+      seen.add(entry)
+      releaseAgeExclusions += 1
+    }
+  }
+
+  return { versionOverrides, peerRelaxations, releaseAgeExclusions }
+}
+
+export interface StaleWorkspaceRulesReport {
+  staleVersionOverrides: string[]
+  stalePeerRelaxations: string[]
+  staleReleaseAgeExclusions: string[]
+}
+
+export async function inspectStaleWorkspaceRules(root: string): Promise<StaleWorkspaceRulesReport> {
+  const workspace = parse(await readFile(join(root, "pnpm-workspace.yaml"), "utf8")) as {
+    overrides?: Record<string, unknown>
+    minimumReleaseAgeExclude?: unknown[]
+  } | null
+  const lock = parsePnpmLockfile<{ packages?: Record<string, unknown> }>(await readFile(join(root, "pnpm-lock.yaml"), "utf8"))
+  const lockedPackages = new Set(Object.keys(lock.packages ?? {}))
+
+  const staleVersionOverrides: string[] = []
+  const stalePeerRelaxations: string[] = []
+  if (workspace?.overrides && typeof workspace.overrides === "object" && !Array.isArray(workspace.overrides)) {
+    for (const [selector, target] of Object.entries(workspace.overrides)) {
+      const parsed = parseScopedWorkspaceOverride(selector, target)
+      if (!parsed) continue
+      if (parsed.kind === "peer") {
+        if (!lockedPackages.has(`${parsed.parentName}@${parsed.parentVersion}`)) stalePeerRelaxations.push(selector)
+      } else {
+        if (!lockedPackages.has(`${parsed.name}@${parsed.target}`)) staleVersionOverrides.push(selector)
+      }
+    }
+  }
+
+  const staleReleaseAgeExclusions: string[] = []
+  if (Array.isArray(workspace?.minimumReleaseAgeExclude)) {
+    for (const entry of workspace.minimumReleaseAgeExclude) {
+      if (typeof entry === "string" && parseExactPackageSpec(entry) && !lockedPackages.has(entry)) {
+        staleReleaseAgeExclusions.push(entry)
+      }
+    }
+  }
+
+  return { staleVersionOverrides, stalePeerRelaxations, staleReleaseAgeExclusions }
 }

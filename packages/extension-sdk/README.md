@@ -13,3 +13,9 @@ Chrome / Edge Manifest V3 native Port client, Service Worker broker, isolated pa
 - `@browser-client/extension-sdk/dom-agent`: reusable isolated-world DOM handlers (`createDomPageHandlers`) and singleton BFCache-aware content-script mounter (`mountDomPageAgent`)
 - `@browser-client/extension-sdk/editor`: strict read/write `EditorAdapterRegistration` runtime and page handlers
 - `@browser-client/extension-sdk/testing`: `createMemoryPortPair`, `createMemoryBridgeHarness`, `verifyEditorAdapterCompliance`, and `verifyEditorAdapterComplianceAsync`
+
+## Installation & Compatibility
+
+- Distributed as compiled ESM (`dist/*.mjs` + `dist/*.d.mts`) in lockstep with `@browser-client/browser-agent` under `sdk-vX.Y.Z` GitHub Releases.
+- When consuming both `.tgz` tarballs offline with pnpm (without a registry), bind `@browser-client/browser-agent` to the verified local tarball in your root `pnpm-workspace.yaml` `overrides` so transitive resolution never hits an external registry.
+- Verified under TypeScript `NodeNext` (minimal Node, `@types/node`, DOM) and `Bundler` + DOM (`skipLibCheck: false`). See `docs/upgrading.md` (or `docs/zh-CN/upgrading.md`) in the repository for the full compatibility matrix and minimal standalone consumer layout.

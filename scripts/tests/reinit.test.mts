@@ -389,6 +389,202 @@ test("unsupported upstream layout fails instead of silently omitting integration
   await put(root, "apps/admin/package.json", JSON.stringify({ scripts: {}, dependencies: {} }))
   await put(root, "apps/admin/vite.config.ts", "export default newConfigAPI()")
   await assert.rejects(integrate(root, "admin"), /Official template structure changed/)
+
+  // Ambiguous or non-canonical turbopack/defineConfig layouts fail closed instead of corrupting generated configs (A-08a).
+  for (const [label, nextConfig] of [
+    ["non-object turbopack", "const nextConfig: NextConfig = { turbopack: customTurbopack }; export default nextConfig;"],
+    [
+      "duplicate standard and compact turbopack",
+      "const nextConfig: NextConfig = { turbopack: {}, turbopack:{} }; export default nextConfig;",
+    ],
+    [
+      "duplicate identifier and quoted turbopack",
+      'const nextConfig: NextConfig = { turbopack: {}, "turbopack": {} }; export default nextConfig;',
+    ],
+    ["spread inside nextConfig", "const nextConfig: NextConfig = { ...baseConfig }; export default nextConfig;"],
+    [
+      "preexisting turbopack root",
+      'const nextConfig: NextConfig = { turbopack: { root: "/tmp" } }; export default nextConfig;',
+    ],
+    ["preexisting transpilePackages", "const nextConfig: NextConfig = { transpilePackages: [] }; export default nextConfig;"],
+    [
+      "destructured resolve binding",
+      "const { resolve } = { resolve: () => 1 }; const nextConfig: NextConfig = {}; export default nextConfig;",
+    ],
+    [
+      "array destructured helper binding",
+      "const [withVerificationResources] = [(x: unknown) => x]; const nextConfig: NextConfig = {}; export default nextConfig;",
+    ],
+    [
+      "class helper binding",
+      "class withVerificationResources {}\nconst nextConfig: NextConfig = {}; export default nextConfig;",
+    ],
+    [
+      "hoisted var resolve binding",
+      'if (true) { var resolve = () => ""; }\nconst nextConfig: NextConfig = {}; export default nextConfig;',
+    ],
+    [
+      "imported resolve binding",
+      'import { resolve } from "node:path";\nconst nextConfig: NextConfig = {}; export default nextConfig;',
+    ],
+    [
+      "hoisted duplicate var nextConfig",
+      "var nextConfig = {}; if (true) { var nextConfig = { reactStrictMode: true }; } export default nextConfig;",
+    ],
+    [
+      "imported duplicate nextConfig",
+      'import { nextConfig } from "./other";\nconst nextConfig: NextConfig = {}; export default nextConfig;',
+    ],
+    [
+      "reassigned let nextConfig",
+      "let nextConfig: NextConfig = {}; nextConfig = { reactStrictMode: true }; export default nextConfig;",
+    ],
+    ["mutated const nextConfig", "const nextConfig: NextConfig = {}; nextConfig.turbopack = {}; export default nextConfig;"],
+    ["await using nextConfig", "await using nextConfig = {}; export default nextConfig;"],
+    ["using nextConfig", "using nextConfig = {}; export default nextConfig;"],
+  ]) {
+    const nextRoot = await fixture(t)
+    await sharedConfigs(nextRoot)
+    await put(nextRoot, "packages/ui/components.json", JSON.stringify({ tailwind: {} }))
+    await put(nextRoot, "apps/web/package.json", JSON.stringify({ scripts: {}, dependencies: {} }))
+    await put(nextRoot, "apps/web/next.config.ts", nextConfig)
+    await put(nextRoot, "apps/web/tsconfig.json", '{"compilerOptions":{}}')
+    await put(nextRoot, "apps/web/eslint.config.mjs", "export default defineConfig([])")
+    await assert.rejects(integrate(nextRoot, "web"), /Official template structure changed/, label)
+  }
+
+  // AST-aware Next integration ignores commented turbopack examples and patches quoted/compact turbopack objects cleanly.
+  for (const [label, nextConfig, check] of [
+    [
+      "commented turbopack",
+      "/* turbopack: {} */\nconst nextConfig: NextConfig = {}; export default nextConfig;",
+      (out: string) => {
+        assert(out.includes("/* turbopack: {} */"))
+        assert(out.includes('turbopack: { root: resolve(process.cwd(), "../..") },'))
+      },
+    ],
+    [
+      "quoted turbopack property",
+      'const nextConfig: NextConfig = { "turbopack": { rules: { "*.css": {} } } }; export default nextConfig;',
+      (out: string) => {
+        assert.equal((out.match(/turbopack/g) ?? []).length, 1, "must not duplicate quoted turbopack property")
+        assert(out.includes('root: resolve(process.cwd(), "../.."),'))
+        assert(out.includes('"*.css"'))
+      },
+    ],
+    [
+      "compact turbopack property",
+      'const nextConfig: NextConfig = { turbopack:{ rules: { "*.css": {} } } }; export default nextConfig;',
+      (out: string) => {
+        assert.equal((out.match(/turbopack/g) ?? []).length, 1, "must not duplicate compact turbopack property")
+        assert(out.includes('root: resolve(process.cwd(), "../.."),'))
+      },
+    ],
+    [
+      "namespace-scoped var resolve does not collide with top-level import",
+      "namespace Inner { export var resolve = 1 }\nconst nextConfig: NextConfig = {}; export default nextConfig;",
+      (out: string) => {
+        assert(out.includes("namespace Inner { export var resolve = 1 }"))
+        assert(out.includes('turbopack: { root: resolve(process.cwd(), "../..") },'))
+      },
+    ],
+  ] as const) {
+    const nextRoot = await fixture(t)
+    await sharedConfigs(nextRoot)
+    await put(nextRoot, "packages/ui/components.json", JSON.stringify({ tailwind: {} }))
+    await put(nextRoot, "apps/web/package.json", JSON.stringify({ scripts: {}, dependencies: {} }))
+    await put(nextRoot, "apps/web/next.config.ts", nextConfig)
+    await put(nextRoot, "apps/web/tsconfig.json", '{"compilerOptions":{}}')
+    await put(nextRoot, "apps/web/eslint.config.mjs", "export default defineConfig([])")
+    await integrate(nextRoot, "web")
+    const out = await readFile(join(nextRoot, "apps/web/next.config.ts"), "utf8")
+    check(out)
+    assert(out.includes('transpilePackages: ["@browser-client/ui"]'), label)
+    assert(out.includes("export default withVerificationResources(nextConfig)"), label)
+  }
+
+  for (const [label, eslintConfig] of [
+    ["missing defineConfig", "export default []"],
+    ["duplicate defineConfig", "const a = defineConfig([]); export default defineConfig([])"],
+  ]) {
+    const eslintRoot = await fixture(t)
+    await sharedConfigs(eslintRoot)
+    await put(eslintRoot, "packages/ui/components.json", JSON.stringify({ tailwind: {} }))
+    await put(eslintRoot, "apps/web/package.json", JSON.stringify({ scripts: {}, dependencies: {} }))
+    await put(eslintRoot, "apps/web/next.config.ts", "const nextConfig: NextConfig = {}; export default nextConfig;")
+    await put(eslintRoot, "apps/web/tsconfig.json", '{"compilerOptions":{}}')
+    await put(eslintRoot, "apps/web/eslint.config.mjs", eslintConfig)
+    await assert.rejects(integrate(eslintRoot, "web"), /Official template structure changed/, label)
+  }
+
+  const dupViteRoot = await fixture(t)
+  await sharedConfigs(dupViteRoot)
+  await put(dupViteRoot, "packages/ui/components.json", JSON.stringify({ tailwind: {} }))
+  await put(dupViteRoot, "apps/admin/package.json", JSON.stringify({ scripts: {}, dependencies: {} }))
+  await put(
+    dupViteRoot,
+    "apps/admin/vite.config.ts",
+    "const base = defineConfig({ plugins: [react()] })\nexport default defineConfig({ plugins: [react()] })\n",
+  )
+  await assert.rejects(integrate(dupViteRoot, "admin"), /Official template structure changed/)
+})
+
+test("engineering library modules have no runtime or type-level import cycles (D-04)", async () => {
+  const { readdir } = await import("node:fs/promises")
+  const ts = (await import("typescript")).default
+  const libDir = fileURLToPath(new URL("../lib/", import.meta.url))
+  const files = (await readdir(libDir)).filter((name) => name.endsWith(".mts")).sort()
+  assert(files.includes("contracts.mts") && files.includes("apps.mts"))
+  const edges = new Map<string, string[]>()
+  for (const file of files) {
+    const source = await readFile(join(libDir, file), "utf8")
+    const sf = ts.createSourceFile(file, source, ts.ScriptTarget.Latest, true, ts.ScriptKind.TS)
+    const deps = new Set<string>()
+    const recordSpecifier = (specifier: string) => {
+      if (specifier.startsWith("./") && specifier.endsWith(".mts")) deps.add(specifier.slice(2))
+    }
+    const visitNode = (node: import("typescript").Node) => {
+      if (
+        (ts.isImportDeclaration(node) || ts.isExportDeclaration(node)) &&
+        node.moduleSpecifier &&
+        ts.isStringLiteral(node.moduleSpecifier)
+      ) {
+        recordSpecifier(node.moduleSpecifier.text)
+      } else if (
+        ts.isImportTypeNode(node) &&
+        ts.isLiteralTypeNode(node.argument) &&
+        ts.isStringLiteral(node.argument.literal)
+      ) {
+        recordSpecifier(node.argument.literal.text)
+      } else if (
+        ts.isCallExpression(node) &&
+        node.expression.kind === ts.SyntaxKind.ImportKeyword &&
+        node.arguments.length >= 1 &&
+        ts.isStringLiteral(node.arguments[0]!)
+      ) {
+        recordSpecifier(node.arguments[0]!.text)
+      }
+      ts.forEachChild(node, visitNode)
+    }
+    visitNode(sf)
+    edges.set(file, [...deps].sort())
+  }
+  assert.deepEqual(edges.get("contracts.mts"), [], "contracts.mts must stay a leaf contract module")
+  const state = new Map<string, number>()
+  const cycles: string[][] = []
+  function visit(node: string, stack: string[]) {
+    state.set(node, 1)
+    for (const next of edges.get(node) ?? []) {
+      const stateNext = state.get(next)
+      if (stateNext === 1) cycles.push([...stack.slice(stack.indexOf(next)), next])
+      else if (stateNext === undefined) visit(next, [...stack, next])
+    }
+    state.set(node, 2)
+  }
+  for (const file of files) {
+    if (!state.has(file)) visit(file, [file])
+  }
+  assert.deepEqual(cycles, [], `Found circular imports in scripts/lib: ${JSON.stringify(cycles)}`)
 })
 
 test("extension reinit reapplies CRXJS and shared UI while preserving the manifest", async (t) => {

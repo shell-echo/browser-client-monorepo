@@ -6,6 +6,7 @@ import { RepositoryLink } from "@browser-client/ui/components/repository-link"
 import { Skeleton } from "@browser-client/ui/components/skeleton"
 import { ThemeSwitcher } from "@browser-client/ui/components/theme-switcher"
 import { useWorkspaceName } from "../hooks/use-workspace-name"
+import { PROJECT_REPOSITORY_TITLE, PROJECT_REPOSITORY_URL } from "../lib/project"
 import { isExtensionContext } from "../lib/settings"
 
 export function PopupPage() {
@@ -89,7 +90,7 @@ export function PopupPage() {
         <span className="text-xs text-muted-foreground">
           {isExtensionContext() ? "Make yourself at home." : "Browser preview"}
         </span>
-        <RepositoryLink />
+        <RepositoryLink href={PROJECT_REPOSITORY_URL} title={PROJECT_REPOSITORY_TITLE} />
       </footer>
     </div>
   )

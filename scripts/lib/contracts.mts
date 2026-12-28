@@ -2,6 +2,26 @@ import type { ChildProcess, StdioOptions } from "node:child_process"
 import type { Browser, BrowserContext, Page } from "playwright"
 
 export type Target = "web" | "admin" | "extension"
+export interface AppDefinition {
+  type: Target
+  port: number
+}
+export interface AppsConfig {
+  $schema?: string
+  schemaVersion: 1
+  apps: Record<string, AppDefinition>
+}
+export interface AppIdentity {
+  instanceId: string
+  type: Target
+  legacy: boolean
+  integrationVersion: number
+}
+export interface Application extends AppDefinition, AppIdentity {
+  id: string
+  path: string
+  packageName: string
+}
 export type DependencyField = "dependencies" | "devDependencies"
 export type VersionMap = Record<string, string>
 export interface PackageManifest {
@@ -67,7 +87,7 @@ export interface GeneratorRecord {
 }
 export type TemplateVersions = Partial<Record<Target, GeneratorRecord>> & {
   schemaVersion?: 2
-  applications?: Record<string, import("./apps.mts").AppIdentity & Partial<GeneratorRecord>>
+  applications?: Record<string, AppIdentity & Partial<GeneratorRecord>>
   dependencies?: DependencyReceipt
 }
 export interface RegistryMetadata {

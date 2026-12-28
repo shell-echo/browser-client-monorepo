@@ -614,3 +614,27 @@ test("themeStorageKey emits a once-only dev warning on localhost when data-app-n
   assert.equal(warnings.length, 1)
   assert.match(warnings[0]!, /data-app-namespace/)
 })
+
+test("shared UI package remains free of repository branding defaults and starter pages (B-02)", async () => {
+  const { readdir, stat } = await import("node:fs/promises")
+  const uiSrc = join(root, "packages/ui/src")
+  async function walk(dir: string): Promise<string[]> {
+    const out: string[] = []
+    for (const entry of await readdir(dir, { withFileTypes: true })) {
+      const full = join(dir, entry.name)
+      if (entry.isDirectory()) out.push(...(await walk(full)))
+      else out.push(full)
+    }
+    return out
+  }
+  const files = await walk(uiSrc)
+  assert(files.length > 0)
+  for (const file of files) {
+    const text = await readFile(file, "utf8")
+    assert.equal(/shell-echo|browser-client-monorepo/i.test(text), false, `Unexpected repository branding in ${file}`)
+  }
+  await assert.rejects(stat(join(uiSrc, "components/client-page.tsx")), { code: "ENOENT" })
+  const repoLinkSource = await readFile(join(uiSrc, "components/repository-link.tsx"), "utf8")
+  assert.match(repoLinkSource, /\bhref:\s*string\b/)
+  assert.equal(repoLinkSource.includes("export const repositoryUrl"), false)
+})

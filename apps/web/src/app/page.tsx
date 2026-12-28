@@ -1,7 +1,7 @@
 import { ButtonLink } from "@browser-client/ui/components/button-link"
 import { Card, CardContent, CardHeader } from "@browser-client/ui/components/card"
-import { repositoryUrl } from "@browser-client/ui/components/repository-link"
 import { SiteHeader } from "@/components/site-header"
+import { PROJECT_REPOSITORY_URL } from "@/lib/project"
 
 const features = [
   {
@@ -55,7 +55,7 @@ export default function Home() {
                 Explore features <span aria-hidden="true">↗</span>
               </ButtonLink>
               <ButtonLink
-                href={`${repositoryUrl}#readme`}
+                href={`${PROJECT_REPOSITORY_URL}#readme`}
                 target="_blank"
                 rel="noopener noreferrer"
                 variant="outline"
@@ -102,7 +102,13 @@ export default function Home() {
               Find setup instructions and project details in the documentation, then start building your experience.
             </p>
           </div>
-          <ButtonLink href={`${repositoryUrl}#readme`} target="_blank" rel="noopener noreferrer" variant="outline" size="lg">
+          <ButtonLink
+            href={`${PROJECT_REPOSITORY_URL}#readme`}
+            target="_blank"
+            rel="noopener noreferrer"
+            variant="outline"
+            size="lg"
+          >
             Project documentation <span aria-hidden="true">↗</span>
             <span className="sr-only">(opens in a new tab)</span>
           </ButtonLink>

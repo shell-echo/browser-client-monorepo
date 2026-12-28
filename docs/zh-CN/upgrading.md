@@ -42,6 +42,7 @@
 
 ```json
 {
+  "type": "module",
   "dependencies": {
     "@browser-client/browser-agent": "file:./vendor/browser-client/browser-client-browser-agent-0.1.0.tgz",
     "@browser-client/extension-sdk": "file:./vendor/browser-client/browser-client-extension-sdk-0.1.0.tgz"
@@ -73,6 +74,57 @@ pnpm test
 
 如果升级出现回归，只需将 `package.json`、`pnpm-workspace.yaml`、`vendor/browser-client/` 与 `pnpm-lock.yaml` 回退到上一个已验证提交即可。
 
+### 兼容矩阵与最小独立离线消费样例
+
+| 维度                | 模式 A · 分发压缩包（`sdk-vX.Y.Z`）                                                              | 模式 B · Monorepo 工作区（`workspace:*`）                     |
+| ------------------- | ------------------------------------------------------------------------------------------------ | ------------------------------------------------------------- |
+| **产物形态**        | 编译后的 ESM `dist/*.mjs` + `dist/*.d.mts`（双包共 13 个公开子路径）                             | 工作区源码 `src/*.mts`（构建/打包时编译输出 `dist/`）         |
+| **运行时要求**      | Agent / MCP / 测试夹具使用 Node.js 26 LTS（或现代 ESM）；扩展侧使用 Chrome / Edge Manifest V3    | Node.js 26 LTS + pnpm 12（`packageManager`）                  |
+| **TypeScript 解析** | 兼容 `NodeNext`（极简 Node、`@types/node`、DOM）与 `Bundler` + DOM（`skipLibCheck: false` 验证） | 继承 `@browser-client/typescript-config/*` 共享预设           |
+| **双包版本配对**    | 严格同版本 `X.Y.Z`；无 registry 安装时须在根目录 `pnpm-workspace.yaml#overrides` 绑定本地 `.tgz` | 通过 `workspace:*` 始终保持同源同版本                         |
+| **运行时外部依赖**  | `@browser-client/browser-agent` 零外部依赖；`extension-sdk` 仅依赖同版本 `browser-agent`         | 依赖图一致；UI 与应用框架依赖隔离在 `apps/*` 与 `packages/ui` |
+
+最小独立离线消费目录示例（与本 monorepo 零耦合）：
+
+```text
+my-agent-consumer/
+├── vendor/browser-client/
+│   ├── browser-client-browser-agent-0.1.0.tgz
+│   ├── browser-client-extension-sdk-0.1.0.tgz
+│   ├── release-manifest.json
+│   └── SHA256SUMS.txt
+├── pnpm-workspace.yaml
+├── package.json
+├── tsconfig.json
+└── src/smoke.ts
+```
+
+```json
+// tsconfig.json（NodeNext 与 Bundler 均受支持）
+{
+  "compilerOptions": {
+    "target": "ES2023",
+    "module": "NodeNext",
+    "moduleResolution": "NodeNext",
+    "strict": true,
+    "noEmit": true
+  },
+  "include": ["src"]
+}
+```
+
+```ts
+// src/smoke.ts（NodeNext 下使用顶层 await 需在 package.json 中声明 `"type": "module"`）
+import { browserAgentDescriptor, createMcpBrowserAgentServer } from "@browser-client/browser-agent"
+import { createMemoryBridgeHarness } from "@browser-client/extension-sdk/testing"
+
+const harness = createMemoryBridgeHarness({ origin: "https://app.example" })
+const mcp = createMcpBrowserAgentServer(async () => ({ capabilities: browserAgentDescriptor.capabilities }))
+const initialized = await mcp.handleMessage({ jsonrpc: "2.0", id: 1, method: "initialize", params: {} })
+harness.close()
+void initialized
+```
+
 ### 从源码本地打包验证
 
 维护者或离线环境可以直接在仓库根目录运行同一套打包与离线消费者验证流程：
@@ -99,3 +151,17 @@ pnpm sdk:pack --out dist/sdk --tag sdk-v0.1.0 --git-sha "$(git rev-parse HEAD)"
   - `MINOR`（`1.0.0` 后的 `1.x.0`）：向后兼容的新增能力、辅助接口或可选策略扩展点。
   - `MAJOR`（以及 `1.0.0` 之前的 `0.x.0`）：涉及协议、能力契约或 TypeScript API 的破坏性变更，会在 [CHANGELOG.md](../../CHANGELOG.md) 中提供迁移说明。
 - **不可变发布**：已发布的 `sdk-vX.Y.Z` GitHub Release 不会覆盖修改；任何修复都会以新的补丁版本发布。
+
+### 维护者发布前与不可变性检查清单
+
+`.github/workflows/sdk-release.yml` 会在发布前核验远端标签解引用后的提交 SHA 一致性并拒绝覆盖既有 Release，但端到端不可变性仍依赖 GitHub 仓库级保护配置。推送任何 `sdk-vX.Y.Z` 标签前请确认：
+
+1. **GitHub 仓库保护设置**：
+   - 已对 `sdk-v*` 启用 **Tag Ruleset / Tag Protection**（仅限发布维护者创建，禁止更新与删除，防止已发布标签被重指或重建）。
+   - 已在仓库设置中开启 **Immutable Releases**，确保已发布的 Release 资产（`*.tgz`、`release-manifest.json`、`SHA256SUMS.txt`）不可再修改或替换。
+2. **版本与变更日志一致**：
+   - 确认 `packages/browser-agent/package.json` 与 `packages/extension-sdk/package.json` 版本号同为 `X.Y.Z`，并已更新 [CHANGELOG.md](../../CHANGELOG.md)。
+3. **本地全量验证**：
+   - 在拟打标签的精确提交上通过 `pnpm check`、`pnpm audit:security` 及 `pnpm sdk:pack --out dist/sdk --tag sdk-vX.Y.Z --git-sha "$(git rev-parse HEAD)"`。
+4. **推送附注标签**：
+   - 使用附注标签推送（`git tag -a sdk-vX.Y.Z -m "SDK sdk-vX.Y.Z" && git push origin sdk-vX.Y.Z`），并确认 `SDK Release` 工作流完整通过。

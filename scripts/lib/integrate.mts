@@ -2,6 +2,7 @@ import type { PackageManifest, VersionMap, Target } from "./contracts.mts"
 import type { ToolConfig } from "./tooling.mts"
 import { readFile, writeFile, mkdir, rm } from "node:fs/promises"
 import { join } from "node:path"
+import ts from "typescript"
 import { integrateTooling, readConfig } from "./tooling.mts"
 import { applyCatalogs, readCatalogs } from "./catalogs.mts"
 import { integrateGitignore } from "./gitignore.mts"
@@ -89,11 +90,199 @@ export function templateType(value: string): Target {
 }
 
 function replaceRequired(text: string, from: string, to: string, filename: string) {
-  if (!text.includes(from))
+  const first = text.indexOf(from)
+  if (first === -1 || text.indexOf(from, first + from.length) !== -1)
     throw new Error(
       `Official template structure changed; cannot integrate ${filename}. Update scripts/lib/integrate.mts; the original app has not been replaced.`,
     )
-  return text.replace(from, to)
+  return text.replace(from, () => to)
+}
+
+function staticPropertyName(name: ts.PropertyName | undefined): string | null {
+  if (!name) return null
+  if (ts.isIdentifier(name) || ts.isStringLiteralLike(name) || ts.isNumericLiteral(name)) return name.text
+  if (ts.isComputedPropertyName(name)) {
+    if (ts.isStringLiteralLike(name.expression) || ts.isNumericLiteral(name.expression)) return name.expression.text
+  }
+  return null
+}
+
+function collectBindingNames(name: ts.BindingName, out: Set<string>) {
+  if (ts.isIdentifier(name)) {
+    out.add(name.text)
+    return
+  }
+  for (const element of name.elements) {
+    if (ts.isBindingElement(element)) collectBindingNames(element.name, out)
+  }
+}
+
+function collectHoistedVars(node: ts.Node, record: (name: string) => void) {
+  if (ts.isFunctionLike(node) || ts.isClassLike(node) || ts.isModuleDeclaration(node)) return
+  if (ts.isVariableDeclarationList(node) && (node.flags & ts.NodeFlags.BlockScoped) === 0) {
+    const names = new Set<string>()
+    for (const decl of node.declarations) collectBindingNames(decl.name, names)
+    for (const name of names) record(name)
+  }
+  ts.forEachChild(node, (child) => collectHoistedVars(child, record))
+}
+
+function containsIdentifier(node: ts.Node, target: string): boolean {
+  let found = false
+  const visit = (current: ts.Node) => {
+    if (found) return
+    if (ts.isIdentifier(current) && current.text === target) {
+      found = true
+      return
+    }
+    ts.forEachChild(current, visit)
+  }
+  visit(node)
+  return found
+}
+
+function patchNextConfig(config: string, transpilePackages: readonly string[], filename: string): string {
+  const fail: () => never = () => {
+    throw new Error(
+      `Official template structure changed; cannot integrate ${filename}. Update scripts/lib/integrate.mts; the original app has not been replaced.`,
+    )
+  }
+  const inputCheck = ts.transpileModule(config, {
+    fileName: filename,
+    reportDiagnostics: true,
+    compilerOptions: { target: ts.ScriptTarget.ESNext, module: ts.ModuleKind.ESNext },
+  })
+  if (inputCheck.diagnostics?.length) fail()
+
+  const sourceFile = ts.createSourceFile(filename, config, ts.ScriptTarget.Latest, true, ts.ScriptKind.TS)
+  let nextConfigObject: ts.ObjectLiteralExpression | null = null
+  let nextConfigStatement: ts.VariableStatement | null = null
+  let exportNextConfig: ts.Expression | null = null
+  let exportStatement: ts.ExportAssignment | null = null
+  const bindingCounts = new Map<string, number>()
+  const recordBinding = (name: string) => {
+    bindingCounts.set(name, (bindingCounts.get(name) ?? 0) + 1)
+  }
+
+  for (const statement of sourceFile.statements) {
+    if (ts.isImportDeclaration(statement) && statement.importClause) {
+      const { name, namedBindings } = statement.importClause
+      if (name) recordBinding(name.text)
+      if (namedBindings && ts.isNamespaceImport(namedBindings)) {
+        recordBinding(namedBindings.name.text)
+      } else if (namedBindings && ts.isNamedImports(namedBindings)) {
+        for (const el of namedBindings.elements) recordBinding(el.name.text)
+      }
+    } else if (ts.isImportEqualsDeclaration(statement)) {
+      recordBinding(statement.name.text)
+    } else if (ts.isVariableStatement(statement)) {
+      const isConst = (statement.declarationList.flags & ts.NodeFlags.BlockScoped) === ts.NodeFlags.Const
+      for (const decl of statement.declarationList.declarations) {
+        const names = new Set<string>()
+        collectBindingNames(decl.name, names)
+        for (const name of names) recordBinding(name)
+        if (ts.isIdentifier(decl.name) && decl.name.text === "nextConfig") {
+          if (
+            !isConst ||
+            statement.declarationList.declarations.length !== 1 ||
+            nextConfigObject !== null ||
+            !decl.initializer ||
+            !ts.isObjectLiteralExpression(decl.initializer)
+          )
+            fail()
+          nextConfigObject = decl.initializer
+          nextConfigStatement = statement
+        }
+      }
+    } else if (
+      (ts.isFunctionDeclaration(statement) ||
+        ts.isClassDeclaration(statement) ||
+        ts.isEnumDeclaration(statement) ||
+        ts.isInterfaceDeclaration(statement) ||
+        ts.isTypeAliasDeclaration(statement) ||
+        ts.isModuleDeclaration(statement)) &&
+      statement.name &&
+      ts.isIdentifier(statement.name)
+    ) {
+      recordBinding(statement.name.text)
+    } else if (ts.isExportAssignment(statement) && !statement.isExportEquals) {
+      if (exportNextConfig !== null) fail()
+      if (!ts.isIdentifier(statement.expression) || statement.expression.text !== "nextConfig") fail()
+      exportNextConfig = statement.expression
+      exportStatement = statement
+    } else {
+      collectHoistedVars(statement, recordBinding)
+    }
+  }
+
+  if ((bindingCounts.get("resolve") ?? 0) > 0 || (bindingCounts.get("withVerificationResources") ?? 0) > 0) fail()
+  if (
+    !nextConfigObject ||
+    !nextConfigStatement ||
+    !exportNextConfig ||
+    !exportStatement ||
+    bindingCounts.get("nextConfig") !== 1
+  )
+    fail()
+  for (const statement of sourceFile.statements) {
+    if (statement === nextConfigStatement || statement === exportStatement) continue
+    if (containsIdentifier(statement, "nextConfig")) fail()
+  }
+
+  let turbopackObj: ts.ObjectLiteralExpression | null = null
+  for (const prop of nextConfigObject.properties) {
+    if (ts.isSpreadAssignment(prop)) fail()
+    const key = staticPropertyName(prop.name)
+    if (key === null || key === "transpilePackages") fail()
+    if (key === "turbopack") {
+      if (turbopackObj !== null || !ts.isPropertyAssignment(prop) || !ts.isObjectLiteralExpression(prop.initializer)) fail()
+      turbopackObj = prop.initializer
+    }
+  }
+
+  const edits: Array<{ start: number; end: number; text: string }> = []
+  const transpileLine = `\n  transpilePackages: [${transpilePackages.map((name) => JSON.stringify(name)).join(", ")}],`
+  const nextConfigInsertAt = nextConfigObject.getStart(sourceFile) + 1
+
+  if (turbopackObj) {
+    for (const prop of turbopackObj.properties) {
+      if (ts.isSpreadAssignment(prop)) fail()
+      const key = staticPropertyName(prop.name)
+      if (key === null || key === "root") fail()
+    }
+    const turbopackInsertAt = turbopackObj.getStart(sourceFile) + 1
+    edits.push({ start: turbopackInsertAt, end: turbopackInsertAt, text: '\n    root: resolve(process.cwd(), "../.."),' })
+    edits.push({ start: nextConfigInsertAt, end: nextConfigInsertAt, text: transpileLine })
+  } else {
+    edits.push({
+      start: nextConfigInsertAt,
+      end: nextConfigInsertAt,
+      text: `${transpileLine}\n  turbopack: { root: resolve(process.cwd(), "../..") },`,
+    })
+  }
+
+  edits.push({
+    start: exportNextConfig.getStart(sourceFile),
+    end: exportNextConfig.getEnd(),
+    text: "withVerificationResources(nextConfig)",
+  })
+
+  edits.sort((a, b) => b.start - a.start)
+  let updated = config
+  for (const edit of edits) {
+    updated = updated.slice(0, edit.start) + edit.text + updated.slice(edit.end)
+  }
+
+  const result =
+    'import { withVerificationResources } from "../../scripts/lib/verification-resources.mts";\nimport { resolve } from "node:path";\n' +
+    updated
+  const outputCheck = ts.transpileModule(result, {
+    fileName: filename,
+    reportDiagnostics: true,
+    compilerOptions: { target: ts.ScriptTarget.ESNext, module: ts.ModuleKind.ESNext },
+  })
+  if (outputCheck.diagnostics?.length) fail()
+  return result
 }
 
 async function patchJsonc(path: string, edit: (value: ToolConfig) => void) {
@@ -144,26 +333,7 @@ export async function integrate(
     if (dependencies[agent] || dependencies[sdk]) transpilePackages.push(agent)
     if (dependencies[sdk]) transpilePackages.push(sdk)
     const file = join(app, "next.config.ts")
-    let config = await readFile(file, "utf8")
-    config =
-      'import { withVerificationResources } from "../../scripts/lib/verification-resources.mts";\nimport { resolve } from "node:path";\n' +
-      config
-    config = replaceRequired(
-      config,
-      "const nextConfig: NextConfig = {",
-      `const nextConfig: NextConfig = {\n  transpilePackages: [${transpilePackages.map((name) => JSON.stringify(name)).join(", ")}],`,
-      file,
-    )
-    // Retain the current official CSS loader and any future template settings.
-    if (config.includes("turbopack: {")) {
-      config = config.replace("turbopack: {", 'turbopack: {\n    root: resolve(process.cwd(), "../.."),')
-    } else {
-      config = config.replace(
-        "const nextConfig: NextConfig = {",
-        'const nextConfig: NextConfig = {\n  turbopack: { root: resolve(process.cwd(), "../..") },',
-      )
-    }
-    config = replaceRequired(config, "export default nextConfig", "export default withVerificationResources(nextConfig)", file)
+    const config = patchNextConfig(await readFile(file, "utf8"), transpilePackages, file)
     await writeFile(file, config)
   } else {
     const file = join(app, "vite.config.ts")

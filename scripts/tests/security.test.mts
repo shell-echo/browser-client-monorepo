@@ -8,7 +8,8 @@ import assert from "node:assert/strict"
 import { test } from "node:test"
 import { fileURLToPath, pathToFileURL } from "node:url"
 import { createRequire } from "node:module"
-import { readFile, realpath } from "node:fs/promises"
+import { mkdir, mkdtemp, readFile, realpath, rm, writeFile } from "node:fs/promises"
+import { tmpdir } from "node:os"
 import { join } from "node:path"
 import semver from "semver"
 import { parsePnpmLockfile } from "../lib/lockfile.mts"
@@ -17,8 +18,10 @@ import {
   bracesAdvisory,
   classifyAudit,
   deepmergeAdvisory,
+  inspectStaleWorkspaceRules,
   verifyBracesPatch,
   verifyDeepmergePatch,
+  verifyWorkspacePolicyGovernance,
 } from "../lib/dependency-security.mts"
 
 const root = fileURLToPath(new URL("../../", import.meta.url))
@@ -173,4 +176,129 @@ test("deepmerge advisory classification requires its own verified receipt and ex
   ]) {
     assert.equal(classifyAudit(audit(advisory), undefined, receipt).unresolved.length, 1)
   }
+})
+
+test("workspace overrides, peer relaxations, and release-age exclusions obey strict scoping and exit-contract docs (E-05)", async (t) => {
+  const summary = await verifyWorkspacePolicyGovernance(root)
+  assert(summary.versionOverrides >= 0 && summary.peerRelaxations >= 0 && summary.releaseAgeExclusions >= 0)
+
+  async function makePolicyFixture(yaml: string, enDoc: string, zhDoc: string, lockYaml?: string) {
+    const dir = await mkdtemp(join(tmpdir(), "browser-client-policy-"))
+    t.after(() => rm(dir, { recursive: true, force: true }))
+    await mkdir(join(dir, "docs/zh-CN"), { recursive: true })
+    await writeFile(join(dir, "pnpm-workspace.yaml"), yaml)
+    await writeFile(join(dir, "docs/security.md"), enDoc)
+    await writeFile(join(dir, "docs/zh-CN/security.md"), zhDoc)
+    if (lockYaml !== undefined) await writeFile(join(dir, "pnpm-lock.yaml"), lockYaml)
+    return dir
+  }
+
+  // Reject unscoped version overrides, unscoped peer relaxations, wildcard/unpinned release-age entries, duplicates, and undocumented overrides.
+  for (const [label, yaml, enDoc, zhDoc, pattern] of [
+    ["unscoped override", 'overrides:\n  minimatch: "11.0.10"\n', "`minimatch`", "`minimatch`", /explicitly scoped/],
+    [
+      "wildcard range override",
+      'overrides:\n  "minimatch@*": "11.0.10"\n',
+      "`minimatch@*`",
+      "`minimatch@*`",
+      /explicitly scoped/,
+    ],
+    ["empty range override", 'overrides:\n  "minimatch@": "11.0.10"\n', "`minimatch@`", "`minimatch@`", /explicitly scoped/],
+    ["x wildcard override", 'overrides:\n  "minimatch@x": "11.0.10"\n', "`minimatch@x`", "`minimatch@x`", /explicitly scoped/],
+    [
+      "star-dot-star override",
+      'overrides:\n  "minimatch@*.*": "11.0.10"\n',
+      "`minimatch@*.*`",
+      "`minimatch@*.*`",
+      /explicitly scoped/,
+    ],
+    [
+      "union wildcard override",
+      'overrides:\n  "minimatch@^0.0.1||*": "11.0.10"\n',
+      "`minimatch@^0.0.1||*`",
+      "`minimatch@^0.0.1||*`",
+      /explicitly scoped/,
+    ],
+    [
+      "unbounded lower-only override",
+      'overrides:\n  "minimatch@>=0.0.0": "11.0.10"\n',
+      "`minimatch@>=0.0.0`",
+      "`minimatch@>=0.0.0`",
+      /explicitly scoped/,
+    ],
+    [
+      "unbounded major override",
+      'overrides:\n  "minimatch@>=1.0.0": "11.0.10"\n',
+      "`minimatch@>=1.0.0`",
+      "`minimatch@>=1.0.0`",
+      /explicitly scoped/,
+    ],
+    [
+      "unbounded upper-only override",
+      'overrides:\n  "minimatch@<11.0.0": "11.0.10"\n',
+      "`minimatch@<11.0.0`",
+      "`minimatch@<11.0.0`",
+      /explicitly scoped/,
+    ],
+    [
+      "unscoped peer relaxation",
+      'overrides:\n  "eslint-plugin-react>eslint:peer": "^10.0.0"\n',
+      "`eslint-plugin-react>eslint:peer`",
+      "`eslint-plugin-react>eslint:peer`",
+      /explicitly scoped/,
+    ],
+    [
+      "wildcard peer target",
+      'overrides:\n  "eslint-plugin-react@7.37.5>eslint:peer": "*"\n',
+      "`eslint-plugin-react@7.37.5>eslint:peer`",
+      "`eslint-plugin-react@7.37.5>eslint:peer`",
+      /explicitly scoped/,
+    ],
+    [
+      "undocumented override",
+      'overrides:\n  "minimatch@^10.2.4": "11.0.10"\n',
+      "no entry here",
+      "`minimatch@^10.2.4`",
+      /must document its scope and exit criteria/,
+    ],
+    ["wildcard release-age exclusion", 'minimumReleaseAgeExclude:\n  - "next@*"\n', "", "", /exact name@semver/],
+    ["unversioned release-age exclusion", 'minimumReleaseAgeExclude:\n  - "next"\n', "", "", /exact name@semver/],
+    [
+      "duplicate release-age exclusion",
+      'minimumReleaseAgeExclude:\n  - "next@16.5.3"\n  - "next@16.5.3"\n',
+      "",
+      "",
+      /Duplicate minimumReleaseAgeExclude/,
+    ],
+  ] as const) {
+    const dir = await makePolicyFixture(yaml, enDoc, zhDoc)
+    await assert.rejects(verifyWorkspacePolicyGovernance(dir), pattern, label)
+  }
+
+  // Stale rule detector flags overrides, peer relaxations, and release-age exclusions absent from pnpm-lock.yaml.
+  const staleDir = await makePolicyFixture(
+    [
+      "overrides:",
+      '  "semver@^7.0.0": 7.8.6',
+      '  "minimatch@^10.2.4": 11.0.10',
+      '  "eslint-plugin-react@7.37.5>eslint:peer": "^10.0.0"',
+      "minimumReleaseAgeExclude:",
+      '  - "next@16.5.3"',
+      '  - "lucide-react@1.94.0"',
+      "",
+    ].join("\n"),
+    "`semver@^7.0.0` `minimatch@^10.2.4` `eslint-plugin-react@7.37.5>eslint:peer`",
+    "`semver@^7.0.0` `minimatch@^10.2.4` `eslint-plugin-react@7.37.5>eslint:peer`",
+    ["lockfileVersion: '9.0'", "packages:", "  semver@7.8.6: {}", "  next@16.5.3: {}", ""].join("\n"),
+  )
+  assert.deepEqual(await verifyWorkspacePolicyGovernance(staleDir), {
+    versionOverrides: 2,
+    peerRelaxations: 1,
+    releaseAgeExclusions: 2,
+  })
+  assert.deepEqual(await inspectStaleWorkspaceRules(staleDir), {
+    staleVersionOverrides: ["minimatch@^10.2.4"],
+    stalePeerRelaxations: ["eslint-plugin-react@7.37.5>eslint:peer"],
+    staleReleaseAgeExclusions: ["lucide-react@1.94.0"],
+  })
 })

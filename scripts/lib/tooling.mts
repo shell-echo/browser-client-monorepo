@@ -108,11 +108,13 @@ export async function integrateTooling(root: string, target: string, type = targ
     const file = join(app, "eslint.config.mjs")
     let config = await readFile(file, "utf8")
     if (!config.includes('"@browser-client/eslint-config/base"')) {
-      if (!config.includes("defineConfig(["))
+      const marker = "defineConfig(["
+      const first = config.indexOf(marker)
+      if (first === -1 || config.indexOf(marker, first + marker.length) !== -1)
         throw new Error(`Official template structure changed; cannot integrate shared ESLint configuration into ${file}.`)
       config =
         'import sharedConfig from "@browser-client/eslint-config/base";\n' +
-        config.replace("defineConfig([", "defineConfig([\n  ...sharedConfig,")
+        config.replace(marker, () => "defineConfig([\n  ...sharedConfig,")
       await writeFile(file, config)
     }
   } else {

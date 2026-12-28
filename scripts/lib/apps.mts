@@ -1,32 +1,21 @@
-import type { PackageManifest, TemplateVersions, Target } from "./contracts.mts"
+import type {
+  AppDefinition,
+  AppIdentity,
+  Application,
+  AppsConfig,
+  PackageManifest,
+  TemplateVersions,
+  Target,
+} from "./contracts.mts"
 import assert from "node:assert/strict"
 import { readFile, readdir, lstat, realpath } from "node:fs/promises"
 import { join } from "node:path"
 import { parseTree, type Node as JsonNode, type ParseError } from "jsonc-parser"
 import { parseDocument } from "yaml"
 
+export type { AppDefinition, AppIdentity, Application, AppsConfig } from "./contracts.mts"
 export const appTypes = ["web", "admin", "extension"] as const
 export const integrationVersion = 1
-export interface AppDefinition {
-  type: Target
-  port: number
-}
-export interface AppsConfig {
-  $schema?: string
-  schemaVersion: 1
-  apps: Record<string, AppDefinition>
-}
-export interface AppIdentity {
-  instanceId: string
-  type: Target
-  legacy: boolean
-  integrationVersion: number
-}
-export interface Application extends AppDefinition, AppIdentity {
-  id: string
-  path: string
-  packageName: string
-}
 
 function object(value: unknown): asserts value is Record<string, unknown> {
   assert(value !== null && typeof value === "object" && !Array.isArray(value), "Expected a configuration object")

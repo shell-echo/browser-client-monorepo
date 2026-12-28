@@ -7,6 +7,7 @@ import { Label } from "@browser-client/ui/components/label"
 import { RepositoryLink } from "@browser-client/ui/components/repository-link"
 import { ThemeSwitcher } from "@browser-client/ui/components/theme-switcher"
 import { useWorkspaceName } from "../hooks/use-workspace-name"
+import { PROJECT_REPOSITORY_TITLE, PROJECT_REPOSITORY_URL } from "../lib/project"
 import { isExtensionContext, validateWorkspaceName, WORKSPACE_NAME_LIMIT } from "../lib/settings"
 
 export function OptionsPage() {
@@ -44,7 +45,7 @@ export function OptionsPage() {
       <header className="border-b">
         <div className="mx-auto flex h-16 max-w-3xl items-center justify-between gap-4 px-4 sm:px-6">
           <span className="text-sm font-semibold">Browser Client</span>
-          <RepositoryLink />
+          <RepositoryLink href={PROJECT_REPOSITORY_URL} title={PROJECT_REPOSITORY_TITLE} />
         </div>
       </header>
       <main className="mx-auto w-full max-w-3xl flex-1 space-y-6 px-4 py-10 sm:px-6 sm:py-14">

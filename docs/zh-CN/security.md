@@ -53,6 +53,8 @@ Express 工具链在原有 `^6.14.0` 范围内解析到锁定的 `qs@6.16.1`，�
 | `overrides` peer 放宽：`eslint-plugin-react@7.37.5>eslint:peer`、`eslint-plugin-import@2.32.0>eslint:peer`、`eslint-plugin-jsx-a11y@6.10.2>eslint:peer`（`^10.0.0`）                                                                                        | `eslint-config-next` 当前仍拉取尚未声明 ESLint 10 peer 的旧版插件，而仓库要求 ESLint >= 10 且开启 `strictPeerDependencies: true`。                                                                 | 当 `eslint-config-next` 升级到原生声明支持 `eslint >= 10` 的插件版本后立即移除对应条目。                  |
 | `minimumReleaseAgeExclude`：精确包名版本白名单（`next@16.5.3`、`eslint-config-next@16.5.3`、`@next/env@16.5.3`、`@next/eslint-plugin-next@16.5.3`、8 个平台 `@next/swc-*@16.5.3` 包、`lucide-react@1.94.0`、`playwright@1.66.1`、`playwright-core@1.66.1`） | 为 reinit 时已验收的新近框架 / 图标 / 测试发布版本提供无通配的精确包名冷却期例外。                                                                                                                 | 当已锁定版本超过 pnpm 发布冷却期窗口或在下一次 reinit 更新版本时同步清理。                                |
 
+`pnpm check` 会通过 `verifyWorkspacePolicyGovernance` 自动强制上述治理契约：每条 `overrides` 必须具备明确作用范围（禁止无范围或 `*` 全局覆盖），每条 peer 放宽必须锁定精确父包版本，每条 `minimumReleaseAgeExclude` 必须锁定精确 `name@semver`，且每条覆盖选择器都须同时记录在 `docs/security.md` 与 `docs/zh-CN/security.md` 中。`pnpm audit:security` 还会对照 `pnpm-lock.yaml` 执行 `inspectStaleWorkspaceRules`，自动提示可清理的过期覆盖、peer 放宽或冷却期白名单条目。
+
 ## 定时检查
 
 `.github/workflows/security-audit.yml` 每周一 UTC 01:23，即北京时间 09:23，冻结安装并运行同一审计，也可手动触发。定时任务在发布到默认分支后生效，实际运行时间由 GitHub 调度决定。它只检查现有锁文件，不升级依赖或改源码；未解决问题使工作流失败并保留日志。

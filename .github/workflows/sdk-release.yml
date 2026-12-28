@@ -1,3 +1,7 @@
+# Publishes lockstep SDK tarballs for `sdk-v*` tags.
+# True end-to-end immutability also requires GitHub repository settings outside
+# this workflow: protect `sdk-v*` tags (forbid updates/deletions) and enable
+# GitHub Immutable Releases. See docs/upgrading.md for the pre-release checklist.
 name: SDK Release
 
 on:
