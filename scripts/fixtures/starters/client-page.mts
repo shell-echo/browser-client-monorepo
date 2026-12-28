@@ -1,9 +1,10 @@
 import type { Page } from "playwright"
 import assert from "node:assert/strict"
 
-const repository = "https://github.com/shell-echo/browser-client-monorepo"
+const DEFAULT_REPOSITORY = "https://github.com/shell-echo/browser-client-monorepo"
 
-export async function verifyPageFoundation(page: Page) {
+export async function verifyPageFoundation(page: Page, options: { repositoryUrl?: string } = {}) {
+  const repository = options.repositoryUrl ?? DEFAULT_REPOSITORY
   assert.equal(await page.locator("html").getAttribute("lang"), "en", "Pages must declare English as their default language")
   assert(!/\p{Script=Han}/u.test(await page.title()), "Page title must use English")
   const font = await page.evaluate(async () => {
@@ -48,8 +49,8 @@ export async function verifyPageFoundation(page: Page) {
   assert(parseFloat(styles.radius) > 0, "Shared Button border radius is not applied")
 }
 
-export async function verifyClientPage(page: Page, title: string) {
-  await verifyPageFoundation(page)
+export async function verifyClientPage(page: Page, title: string, options: { repositoryUrl?: string } = {}) {
+  await verifyPageFoundation(page, options)
   const main = page.getByRole("main")
   const heading = main.getByRole("heading", { level: 1 })
   await heading.waitFor()

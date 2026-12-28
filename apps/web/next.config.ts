@@ -1,6 +1,6 @@
 import { resolve } from "node:path"
 import type { NextConfig } from "next"
-import { withVerificationResources } from "../../scripts/lib/verification-resources.mts"
+import { withVerificationResources } from "@browser-client/build-config/next"
 
 const nextConfig: NextConfig = {
   transpilePackages: ["@browser-client/ui", "@browser-client/browser-agent", "@browser-client/extension-sdk"],

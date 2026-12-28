@@ -26,6 +26,7 @@
     "eslint-config-next": "16.5.3",
     "tailwindcss": "catalog:",
     "typescript": "catalog:next",
+    "@browser-client/build-config": "workspace:*",
     "@browser-client/typescript-config": "workspace:*",
     "@browser-client/eslint-config": "workspace:*"
   }

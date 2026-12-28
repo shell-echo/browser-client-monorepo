@@ -4,7 +4,7 @@ import tailwindcss from "@tailwindcss/vite"
 import { fileURLToPath, URL } from "node:url"
 import react from "@vitejs/plugin-react"
 import { defineConfig } from "vite"
-import { applicationSettings, crxWorkerUrlPlugin, identityPlugin } from "../../scripts/lib/app-runtime.mts"
+import { applicationSettings, crxWorkerUrlPlugin, identityPlugin } from "@browser-client/build-config/vite"
 
 // https://vite.dev/config/
 const application = applicationSettings(import.meta.url)

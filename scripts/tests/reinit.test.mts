@@ -51,6 +51,7 @@ test("official versions win while custom dependencies and scripts survive", () =
   assert.equal(result.scripts.build, "next build")
   assert.equal(result.dependencies["@browser-client/ui"], "workspace:*")
   assert.equal(result.version, "1.2.3")
+  assert.equal(result.devDependencies["@browser-client/build-config"], "workspace:*")
   assert.equal(result.devDependencies["@browser-client/typescript-config"], "workspace:*")
   assert.equal(result.devDependencies["@browser-client/eslint-config"], "workspace:*")
 })
@@ -181,15 +182,17 @@ test("Welcome, Overview, Workspace and Settings pages and browser hooks survive 
   for (const path of [
     "packages/ui",
     "packages/browser-agent",
+    "packages/build-config",
     "packages/extension-sdk",
     "docs/browser-agent.md",
     "docs/zh-CN/browser-agent.md",
     "docs/extension-communication.md",
     "packages/eslint-config",
     "browser-tests.config.mts",
-    "scripts/lib/web-verification.mts",
-    "scripts/lib/admin-verification.mts",
-    "scripts/lib/extension-verification.mts",
+    "scripts/fixtures/starters/client-page.mts",
+    "scripts/fixtures/starters/web.mts",
+    "scripts/fixtures/starters/admin.mts",
+    "scripts/fixtures/starters/extension.mts",
     "scripts/lib/theme-verification.mts",
     "scripts/lib/resource-guard.mts",
     "scripts/lib/resource-probes.mts",
@@ -356,7 +359,7 @@ test("Next adapter retains upstream CSS settings and removes the nested workspac
   const config = await readFile(join(root, "apps/web/next.config.ts"), "utf8")
   assert(config.includes("upstream-loader"))
   assert(config.includes('transpilePackages: ["@browser-client/ui"]'))
-  assert(config.includes('import { withVerificationResources } from "../../scripts/lib/verification-resources.mts"'))
+  assert(config.includes('import { withVerificationResources } from "@browser-client/build-config/next"'))
   assert(config.includes("export default withVerificationResources(nextConfig)"))
   assert.equal(await exists(join(root, "apps/web/pnpm-workspace.yaml")), false)
   const gitignore = await readFile(join(root, "apps/web/.gitignore"), "utf8")
@@ -633,7 +636,7 @@ test("extension reinit reapplies CRXJS and shared UI while preserving the manife
   assert(config.includes('name: "browser-client:theme-bootstrap"'))
   assert(config.includes('if (id === "/theme-init.js")'))
   assert(config.includes('new URL("../../packages/ui/src/lib/theme-init.js", import.meta.url)'))
-  assert(config.includes('import { crxWorkerUrlPlugin } from "../../scripts/lib/app-runtime.mts"'))
+  assert(config.includes('import { crxWorkerUrlPlugin } from "@browser-client/build-config/vite"'))
   assert(config.includes("crxWorkerUrlPlugin()"))
   assert(!config.includes("rollupOptions"))
   assert.deepEqual(JSON.parse(await readFile(join(app, "tsconfig.app.json"), "utf8")).compilerOptions.types, ["chrome"])

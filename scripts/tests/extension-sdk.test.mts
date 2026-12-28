@@ -1,7 +1,7 @@
 import assert from "node:assert/strict"
 import { test } from "node:test"
 import { setTimeout as delay } from "node:timers/promises"
-import { mkdtemp, mkdir, readFile, writeFile, rm } from "node:fs/promises"
+import { cp, mkdtemp, mkdir, readFile, writeFile, rm } from "node:fs/promises"
 import { tmpdir } from "node:os"
 import { join } from "node:path"
 import { fileURLToPath, pathToFileURL } from "node:url"
@@ -1417,6 +1417,10 @@ test("content entry retains its reconnect hook across persisted pagehide and pag
     await readFile(new URL("../fixtures/editor-adapter.ts", import.meta.url)),
   )
   await writeFile(
+    join(root, "lib/agent-policy.ts"),
+    await readFile(new URL("../../templates/extension/src/lib/agent-policy.ts", import.meta.url)),
+  )
+  await writeFile(
     join(root, "bridge-policy.ts"),
     await readFile(new URL("../../templates/extension/src/bridge-policy.ts", import.meta.url)),
   )
@@ -1446,6 +1450,80 @@ test("content entry retains its reconnect hook across persisted pagehide and pag
   assert.equal(scope.__browserClientPageAgent, undefined)
   transition("pageshow", true)
   assert.equal(connections.length, 2)
+
+  // Dynamic origin (not in static autoConnectOrigins) does not auto-connect on load or BFCache pageshow,
+  // suspends cleanly on pagehide(persisted=true), and recovers immediately when preparePage() invokes connect() (A-08c).
+  const dynamicConnections: ReturnType<typeof pair>[] = []
+  t.after(() => {
+    for (const connection of dynamicConnections) connection.client.disconnect()
+  })
+  const dynamicEvents = new Map<string, Set<(event: PageTransitionEvent) => void>>()
+  Object.defineProperty(globalThis, "location", { configurable: true, value: { origin: "http://127.0.0.1:45123" } })
+  Object.defineProperty(globalThis, "window", {
+    configurable: true,
+    value: {
+      addEventListener: (name: string, fn: (event: PageTransitionEvent) => void) => {
+        const set = dynamicEvents.get(name) ?? new Set()
+        set.add(fn)
+        dynamicEvents.set(name, set)
+      },
+      removeEventListener: (name: string, fn: (event: PageTransitionEvent) => void) => {
+        dynamicEvents.get(name)?.delete(fn)
+      },
+    },
+  })
+  Object.defineProperty(globalThis, "chrome", {
+    configurable: true,
+    value: {
+      runtime: {
+        connect: () => {
+          const ports = pair()
+          dynamicConnections.push(ports)
+          return ports.client
+        },
+        lastError: undefined,
+      },
+    },
+  })
+  const dynamicRoot = await mkdtemp(join(tmpdir(), "browser-client-dynamic-bfcache-"))
+  t.after(() => rm(dynamicRoot, { recursive: true, force: true }))
+  await mkdir(join(dynamicRoot, "lib"))
+  await cp(join(root, "node_modules"), join(dynamicRoot, "node_modules"), { recursive: true })
+  await writeFile(
+    join(dynamicRoot, "lib/editor-adapters.ts"),
+    await readFile(new URL("../../templates/extension/src/lib/editor-adapters.ts", import.meta.url)),
+  )
+  await writeFile(
+    join(dynamicRoot, "lib/agent-policy.ts"),
+    await readFile(new URL("../../templates/extension/src/lib/agent-policy.ts", import.meta.url)),
+  )
+  await writeFile(
+    join(dynamicRoot, "bridge-policy.ts"),
+    await readFile(new URL("../../templates/extension/src/bridge-policy.ts", import.meta.url)),
+  )
+  await writeFile(
+    join(dynamicRoot, "content.ts"),
+    await readFile(new URL("../../templates/extension/src/content.ts", import.meta.url)),
+  )
+  await import(pathToFileURL(join(dynamicRoot, "content.ts")).href)
+  const readHook = () => (globalThis as { __browserClientPageAgent?: { connect(): void } }).__browserClientPageAgent
+  assert.equal(dynamicConnections.length, 0, "Dynamic origin must not auto-connect before preparePage()")
+  assert.equal(typeof readHook()?.connect, "function")
+  readHook()!.connect()
+  assert.equal(dynamicConnections.length, 1)
+  const dynamicTransition = (name: string, persisted: boolean) => {
+    for (const listener of dynamicEvents.get(name) ?? [])
+      listener({ type: name, persisted, isTrusted: true } as PageTransitionEvent)
+  }
+  dynamicTransition("pagehide", true)
+  assert.equal(dynamicConnections[0]!.stopped(), true)
+  assert.equal(typeof readHook()?.connect, "function")
+  dynamicTransition("pageshow", true)
+  assert.equal(dynamicConnections.length, 1, "Dynamic origin must stay dormant until preparePage() wakes it")
+  readHook()!.connect()
+  assert.equal(dynamicConnections.length, 2, "On-demand preparePage() must reconnect a BFCache-restored dynamic document")
+  dynamicTransition("pagehide", false)
+  assert.equal(readHook(), undefined)
 })
 
 test("content agent requires confirmation for focused high-impact typing and never falsely passes indeterminate negative waits", async (t) => {
@@ -1587,6 +1665,10 @@ test("content agent requires confirmation for focused high-impact typing and nev
   await writeFile(
     join(root, "lib/editor-adapters.ts"),
     await readFile(new URL("../../templates/extension/src/lib/editor-adapters.ts", import.meta.url)),
+  )
+  await writeFile(
+    join(root, "lib/agent-policy.ts"),
+    await readFile(new URL("../../templates/extension/src/lib/agent-policy.ts", import.meta.url)),
   )
   await writeFile(
     join(root, "bridge-policy.ts"),

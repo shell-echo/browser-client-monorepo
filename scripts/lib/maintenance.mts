@@ -32,6 +32,7 @@ import { createCommandRunner, handleCancellation } from "./commands.mts"
 import { createRegistry, updateDependencies, verifyResolvedUpdates } from "./updates.mts"
 import { parsePnpmLockfile, updatePnpmLockfile } from "./lockfile.mts"
 import { validateBeforePromotion } from "./reinit-validation.mts"
+import { migrateRestoredApplication } from "./restore-migration.mts"
 import { createMaintenanceReport } from "./maintenance-report.mts"
 import { reinitTimeouts, timeoutForCommand } from "./reinit-timeouts.mts"
 import { createCommandScope } from "./command-scopes.mts"
@@ -303,6 +304,7 @@ export async function runMaintenance(
       await writeFile(lockPath, updatedLock)
       const archived = restored.metadata.dependencies?.entries.filter((entry) => entry.location?.path === app.path) ?? []
       versions.dependencies = { ...versions.dependencies, entries: [...(versions.dependencies?.entries ?? []), ...archived] }
+      await migrateRestoredApplication(stage, app)
     }
     await hooks.boundary?.("candidate-configured")
     const registry = createRegistry(async (specifier, fields) =>

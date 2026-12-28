@@ -8,16 +8,17 @@
 - `apps/<id>`：每个实例拥有独立目录、`@browser-client/<id>` 包名及 `app-identity.json`；目录和记录必须与注册表、`template-versions.json` 一致。默认实例名为 `web`、`admin`、`extension`。
 - Web 实例：Next.js App Router；路由在 `src/app/`，静态资源在 `public/`。
 - Admin 实例：Vite + React；源码在 `src/`，静态资源在 `public/`。
-- Extension 实例：Vite + React + CRXJS，面向 Chrome / Edge Manifest V3。`manifest.config.ts` 是唯一 manifest 源码；`index.html` / `src/main.tsx` 为 popup，`options.html` 与 `sidepanel.html` 也加载同一 React 入口，后台为 `src/background.ts` / `src/bridge-background.ts`，站点白名单在 `src/bridge-policy.ts`，隔离页面代理为 `src/content.ts`。
+- Extension 实例：Vite + React + CRXJS，面向 Chrome / Edge Manifest V3。`manifest.config.ts` 是唯一 manifest 源码；`index.html` / `src/main.tsx` 为 popup，`options.html` 与 `sidepanel.html` 也加载同一 React 入口，后台为 `src/background.ts` / `src/bridge-background.ts`，静态站点白名单在 `src/bridge-policy.ts`，应用级策略统一装配入口在 `src/lib/agent-policy.ts`（收敛站点白名单、编辑器适配器与隐私策略选项），隔离页面代理为 `src/content.ts`。
 - `templates/<type>`：独立的新实例种子，包含业务起始页、静态资源及实例测试；另含条件叠加层 `templates/web-extension-demo/`（仅在注册表存在 Extension 实例时叠加到新建 Web 实例）。新增实例不复制现有业务应用。实例机制详见 `docs/applications.md`。
 - `packages/browser-agent`：与模板和业务无关的 Browser Agent 公开能力契约、受控编辑器契约及 MCP / OpenAI / LangChain 工具定义。
 - `packages/extension-sdk`：Chrome / Edge MV3 原生 Port 客户端、Service Worker 路由器、可复用隔离世界 DOM 页面 Agent（`@browser-client/extension-sdk/dom-agent`）、统一隐私策略与受控编辑器运行时；生产模板的编辑器适配器注册表默认保持为空。
 - **基础设施边界原则**：基础项目定义通用能力、协议、约束和扩展机制，下游项目决定具体网站、编辑器 API、业务语义和编排方式。评估新增需求是否应进入本仓库时，须同时满足三点：（1）可被多个互不相关的下游项目复用；（2）可脱离具体网站、产品和业务领域独立定义与验证；（3）可通过公开契约和通用测试夹具完成验收。
 - `packages/ui`：共享 shadcn/ui（Base UI / base-nova）、工具函数及 Tailwind CSS v4 主题；组件在 `src/components/`，主题在 `src/styles/globals.css`。
+- `packages/build-config`：私有 Next.js / Vite / CRXJS 构建适配包（`@browser-client/build-config/next`、`/vite`），消除应用构建配置对 `scripts/lib/*` 的相对路径导入。
 - `packages/typescript-config`：基础、React、Next.js、Vite 页面及构建配置、Node 工程脚本的 TypeScript 预设。
 - `packages/eslint-config`：共享 ESLint 基础和 Node 脚本预设。
 - `packages/oxlint-config`：共享 React / Fast Refresh 规则。
-- `scripts/`：实例管理、模板重建、恢复、备份清理和浏览器验收；入口及公共实现使用 `.mts`，公共实现位于 `scripts/lib/`，共享 Node 测试位于 `scripts/tests/*.test.mts`。应用专属测试位于实例的 `tests/*.test.mts`；浏览器断言和 HMR 钩子位于实例的 `browser-tests.config.mts`，根级同名文件按实例 ID 提供覆盖。
+- `scripts/`：实例管理、模板重建、恢复、备份清理和浏览器验收；入口及公共实现使用 `.mts`，通用工程实现位于 `scripts/lib/`，起始模板浏览器断言夹具位于 `scripts/fixtures/starters/`，共享 Node 测试位于 `scripts/tests/*.test.mts`。应用专属测试位于实例的 `tests/*.test.mts`；浏览器断言和 HMR 钩子位于实例的 `browser-tests.config.mts`，根级同名文件按实例 ID 提供覆盖。
 - 根工程配置：`package.json`、`pnpm-workspace.yaml`、`pnpm-lock.yaml`、`turbo.json`、`eslint.config.mjs`、`template-versions.json`；工作流位于 `.github/workflows/{ci,reinit-acceptance,security-audit,sdk-release}.yml`。
 
 ## 工具与常用命令

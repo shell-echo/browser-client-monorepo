@@ -8,12 +8,18 @@ export async function verifyExtensionBridge({
   options,
   until,
   fixtureOrigin,
+  dynamicFixtureOrigin,
+  expectConnectProbe = false,
+  passed,
 }: {
   context: BrowserContext
   popup: Page
   options: Page
   until: Until
   fixtureOrigin: string
+  dynamicFixtureOrigin?: string
+  expectConnectProbe?: boolean
+  passed?(message: string): void
 }) {
   const extensionId = new URL(options.url()).hostname
   const site = await context.newPage()
@@ -21,6 +27,9 @@ export async function verifyExtensionBridge({
   const originalName: unknown = await options.evaluate(
     async () => (await chrome.storage.local.get("workspaceName")).workspaceName,
   )
+  let hasOuterPrimaryError = false
+  let outerPrimaryError: unknown
+  const outerCleanupErrors: unknown[] = []
   try {
     await panel.goto(`chrome-extension://${extensionId}/sidepanel.html`)
     await panel.getByRole("heading", { name: "Browser connection", exact: true }).waitFor()
@@ -419,12 +428,374 @@ export async function verifyExtensionBridge({
     } finally {
       await agentSite.close()
     }
+
+    // Verify dynamic-origin BFCache pageshow recovery on demand via preparePage() in real Chromium (A-08c).
+    if (dynamicFixtureOrigin) {
+      type UiResponse<T> = { ok: true; value: T } | { ok: false; code: string; message: string }
+      const uiRequestRaw = async <T,>(method: string, params: Record<string, unknown>): Promise<UiResponse<T>> =>
+        (await options.evaluate(
+          async ({ method, params }) => {
+            const port = chrome.runtime.connect({ name: "browser-client/v1" })
+            const id = crypto.randomUUID()
+            return await new Promise<{ ok: true; value: unknown } | { ok: false; code: string; message: string }>((resolve) => {
+              let settled = false
+              const finish = (outcome: { ok: true; value: unknown } | { ok: false; code: string; message: string }) => {
+                if (settled) return
+                settled = true
+                clearTimeout(timer)
+                port.onMessage.removeListener(onMessage)
+                port.onDisconnect.removeListener(onDisconnect)
+                try {
+                  port.disconnect()
+                } catch {
+                  /* Port already closed. */
+                }
+                resolve(outcome)
+              }
+              const timer = setTimeout(() => {
+                finish({ ok: false, code: "TIMEOUT", message: `UI bridge timeout for ${method}` })
+              }, 10_000)
+              const onMessage = (message: { kind?: string; id?: string; value?: unknown; code?: string; message?: string }) => {
+                if (message.id !== id) return
+                if (message.kind === "result") finish({ ok: true, value: message.value })
+                else finish({ ok: false, code: message.code ?? "UNKNOWN", message: message.message ?? "UI bridge error" })
+              }
+              const onDisconnect = () => {
+                finish({ ok: false, code: "DISCONNECTED", message: `UI bridge disconnected during ${method}` })
+              }
+              port.onMessage.addListener(onMessage)
+              port.onDisconnect.addListener(onDisconnect)
+              port.postMessage({ v: 1, kind: "request", id, method, params, deadline: Date.now() + 9_000 })
+            })
+          },
+          { method, params },
+        )) as UiResponse<T>
+
+      const uiRequest = async <T,>(method: string, params: Record<string, unknown>): Promise<T> => {
+        const outcome = await uiRequestRaw<T>(method, params)
+        if (!outcome.ok) {
+          throw Object.assign(new Error(`${method} failed (${outcome.code}): ${outcome.message}`), { code: outcome.code })
+        }
+        return outcome.value
+      }
+
+      const uiRequestErrorCode = async (method: string, params: Record<string, unknown>): Promise<string> => {
+        const outcome = await uiRequestRaw<unknown>(method, params)
+        return outcome.ok ? "UNEXPECTED_SUCCESS" : outcome.code
+      }
+
+      type ConnectProbeSnapshot = {
+        probe: {
+          mountId: string
+          mountCount: number
+          connectCount: number
+          disconnectCount: number
+          activeConnections: number
+        } | null
+        hookPresent: boolean
+        sameHookInstance: boolean
+      }
+      const readConnectProbe = async (tabId: number): Promise<ConnectProbeSnapshot | null> =>
+        await options.evaluate(async (id) => {
+          const entries = await chrome.scripting.executeScript({
+            target: { tabId: id, frameIds: [0] },
+            func: () => {
+              const scope = globalThis as typeof globalThis & {
+                __browserClientConnectProbe?: {
+                  mountId: string
+                  mountCount: number
+                  connectCount: number
+                  disconnectCount: number
+                  activeConnections: number
+                  initialHook?: unknown
+                }
+                __browserClientPageAgent?: { connect?: unknown }
+              }
+              const probe = scope.__browserClientConnectProbe
+              const currentHook = scope.__browserClientPageAgent
+              return {
+                probe: probe
+                  ? {
+                      mountId: probe.mountId,
+                      mountCount: probe.mountCount,
+                      connectCount: probe.connectCount,
+                      disconnectCount: probe.disconnectCount,
+                      activeConnections: probe.activeConnections,
+                    }
+                  : null,
+                hookPresent: typeof currentHook?.connect === "function",
+                sameHookInstance: Boolean(probe?.initialHook && currentHook && probe.initialHook === currentHook),
+              }
+            },
+          })
+          return entries[0]?.result ?? null
+        }, tabId)
+
+      const sitesBefore = await uiRequest<{ staticOrigins: string[]; dynamicOrigins: string[] }>("sites.list", {})
+      assert.equal(
+        sitesBefore.staticOrigins.includes(dynamicFixtureOrigin),
+        false,
+        `Dynamic BFCache fixture origin ${dynamicFixtureOrigin} must not be in staticOrigins`,
+      )
+      assert.equal(
+        sitesBefore.dynamicOrigins.includes(dynamicFixtureOrigin),
+        false,
+        `Dynamic BFCache fixture origin ${dynamicFixtureOrigin} must not be pre-authorized`,
+      )
+
+      const dynamicPage = await context.newPage()
+      let needsDynamicCleanup = false
+      let hasPrimaryError = false
+      let primaryError: unknown
+      const cleanupErrors: unknown[] = []
+      try {
+        needsDynamicCleanup = true
+        const allowResult = await uiRequest<{ origin: string; added: boolean }>("sites.allow", {
+          origin: dynamicFixtureOrigin,
+        })
+        assert.equal(allowResult.origin, dynamicFixtureOrigin)
+        assert.equal(allowResult.added, true)
+
+        await dynamicPage.goto(`${dynamicFixtureOrigin}/bfcache`)
+        await dynamicPage.getByRole("heading", { name: "Dynamic BFCache fixture", exact: true }).waitFor()
+        await dynamicPage.bringToFront()
+
+        const tabsBefore = await uiRequest<{ tabs: Array<{ tabId: number; origin: string; title: string }> }>("tabs.list", {})
+        const dynamicTab = tabsBefore.tabs.find((tab) => tab.origin === dynamicFixtureOrigin)
+        assert(dynamicTab, "Expected dynamically allowed origin tab in tabs.list")
+
+        // Stage 1: Confirm the dynamic origin mounted its isolated hook without auto-connecting on initial load.
+        let initialMountId: string | undefined
+        if (expectConnectProbe) {
+          await until(async () => {
+            const snapshot = await readConnectProbe(dynamicTab.tabId)
+            return Boolean(snapshot?.probe?.mountId && snapshot.hookPresent && snapshot.sameHookInstance)
+          }, "Isolated-world content script mount on dynamic origin")
+          const mountedProbe = await readConnectProbe(dynamicTab.tabId)
+          assert(mountedProbe?.probe, "Expected isolated-world connect probe on dynamic origin")
+          assert.equal(mountedProbe.probe.mountCount, 1, "Expected single isolated-world mount on initial load")
+          assert.equal(mountedProbe.hookPresent, true, "Expected __browserClientPageAgent bootstrap hook")
+          assert.equal(mountedProbe.sameHookInstance, true, "Expected initial mounted hook reference identity")
+          assert.equal(
+            mountedProbe.probe.connectCount,
+            0,
+            "Dynamic origin must NOT auto-connect on initial page load before preparePage()",
+          )
+          assert.equal(mountedProbe.probe.activeConnections, 0)
+          initialMountId = mountedProbe.probe.mountId
+        }
+
+        // Stage 2: First bridge request triggers on-demand preparePage() -> connectCount becomes 1.
+        const initialRead = await uiRequest<{ title: string; url: string; selection: string }>("page.read", {
+          tabId: dynamicTab.tabId,
+        })
+        assert.equal(initialRead.title, "Dynamic BFCache fixture")
+        assert.equal(initialRead.url, `${dynamicFixtureOrigin}/bfcache`)
+
+        if (expectConnectProbe) {
+          const afterInitialRead = await readConnectProbe(dynamicTab.tabId)
+          assert.equal(afterInitialRead?.probe?.mountId, initialMountId)
+          assert.equal(afterInitialRead?.probe?.mountCount, 1, "Initial preparePage() must not remount content agent")
+          assert.equal(afterInitialRead?.sameHookInstance, true)
+          assert.equal(afterInitialRead?.probe?.connectCount, 1, "First page.read must open exactly 1 Port on demand")
+          assert.equal(afterInitialRead?.probe?.activeConnections, 1)
+        }
+
+        // Stage 3: Navigate away so pagehide(persisted=true) suspends the Port cleanly, then restore from genuine BFCache.
+        await dynamicPage.goto(`${dynamicFixtureOrigin}/bfcache-away`)
+        await dynamicPage.getByRole("heading", { name: "Dynamic BFCache away", exact: true }).waitFor()
+        await dynamicPage.goBack({ waitUntil: "commit" })
+        await dynamicPage.getByRole("heading", { name: "Dynamic BFCache fixture", exact: true }).waitFor()
+
+        const transitions = await dynamicPage.evaluate(() => window.__bfcacheTransitions ?? [])
+        const persistedHideIndex = transitions.findIndex(
+          (entry) => entry.type === "pagehide" && entry.persisted && entry.isTrusted,
+        )
+        const persistedShowIndex = transitions.findIndex(
+          (entry, index) => index > persistedHideIndex && entry.type === "pageshow" && entry.persisted && entry.isTrusted,
+        )
+        assert(
+          persistedHideIndex >= 0 && persistedShowIndex > persistedHideIndex,
+          `Expected trusted Chromium BFCache pagehide(persisted=true) -> pageshow(persisted=true) sequence, observed: ${JSON.stringify(transitions)}`,
+        )
+
+        // Before ANY post-BFCache bridge call, verify the original mounted hook object survived by strict reference
+        // identity, mountCount stayed 1, the old Port was suspended, and pageshow(persisted=true) did NOT auto-reconnect.
+        if (expectConnectProbe) {
+          const afterBfcacheBeforeRead = await readConnectProbe(dynamicTab.tabId)
+          assert.equal(
+            afterBfcacheBeforeRead?.probe?.mountId,
+            initialMountId,
+            "BFCache restoration must preserve the original isolated-world bootstrap instance",
+          )
+          assert.equal(afterBfcacheBeforeRead?.probe?.mountCount, 1, "BFCache restoration must not remount the content script")
+          assert.equal(
+            afterBfcacheBeforeRead?.hookPresent,
+            true,
+            "BFCache restoration must retain the __browserClientPageAgent reconnect hook",
+          )
+          assert.equal(
+            afterBfcacheBeforeRead?.sameHookInstance,
+            true,
+            "BFCache restoration must retain the exact original mounted hook object reference",
+          )
+          assert.equal(
+            afterBfcacheBeforeRead?.probe?.connectCount,
+            1,
+            "Dynamic origin must NOT auto-reconnect on BFCache pageshow(persisted=true) before preparePage()",
+          )
+          assert(
+            (afterBfcacheBeforeRead?.probe?.disconnectCount ?? 0) >= 1,
+            "Expected persisted pagehide to suspend the prior Port cleanly",
+          )
+          assert.equal(
+            afterBfcacheBeforeRead?.probe?.activeConnections,
+            0,
+            "Dynamic origin must stay dormant (0 active connections) until preparePage() wakes it",
+          )
+        }
+
+        // Stage 4: Without reloading, the first post-BFCache operation on the dynamic origin recovers on demand via preparePage().
+        const restoredRead = await uiRequest<{ title: string; url: string; selection: string }>("page.read", {
+          tabId: dynamicTab.tabId,
+        })
+        assert.equal(restoredRead.title, "Dynamic BFCache fixture")
+        assert.equal(restoredRead.url, `${dynamicFixtureOrigin}/bfcache`)
+
+        if (expectConnectProbe) {
+          const afterRestoredRead = await readConnectProbe(dynamicTab.tabId)
+          assert.equal(afterRestoredRead?.probe?.mountId, initialMountId)
+          assert.equal(afterRestoredRead?.probe?.mountCount, 1, "Post-BFCache preparePage() must reuse existing mount")
+          assert.equal(
+            afterRestoredRead?.sameHookInstance,
+            true,
+            "Post-BFCache preparePage() must invoke the preserved original mounted hook instance",
+          )
+          assert.equal(
+            afterRestoredRead?.probe?.connectCount,
+            2,
+            "Post-BFCache page.read must reconnect on demand via preparePage() (connectCount=2)",
+          )
+          assert.equal(afterRestoredRead?.probe?.activeConnections, 1)
+        }
+
+        // Stage 5: A subsequent page.observe reuses the recovered Port without opening an extra connection.
+        const restoredObs = await uiRequest<{
+          page: { title: string; url: string }
+          snapshot?: { elements: Array<{ role: string; name: string }> }
+        }>("page.observe", {
+          tabId: dynamicTab.tabId,
+          includeScreenshot: false,
+          includeSnapshot: true,
+        })
+        assert.equal(restoredObs.page.title, "Dynamic BFCache fixture")
+        assert(
+          restoredObs.snapshot?.elements.some((el) => el.role === "button" && el.name === "Ping dynamic page"),
+          "Expected interactive snapshot on BFCache-restored dynamic origin",
+        )
+
+        if (expectConnectProbe) {
+          const afterRestoredObserve = await readConnectProbe(dynamicTab.tabId)
+          assert.equal(afterRestoredObserve?.probe?.mountId, initialMountId)
+          assert.equal(afterRestoredObserve?.probe?.mountCount, 1)
+          assert.equal(afterRestoredObserve?.sameHookInstance, true)
+          assert.equal(
+            afterRestoredObserve?.probe?.connectCount,
+            2,
+            "Subsequent post-BFCache page.observe must reuse the recovered Port without reconnecting",
+          )
+          assert.equal(afterRestoredObserve?.probe?.activeConnections, 1)
+        }
+
+        // Stage 6: Revoke dynamic origin and verify removal from sites.list, tabs.list, and FORBIDDEN on tabs.focus.
+        const revokeResult = await uiRequest<{ origin: string; removed: boolean }>("sites.revoke", {
+          origin: dynamicFixtureOrigin,
+        })
+        assert.equal(revokeResult.origin, dynamicFixtureOrigin)
+        assert.equal(revokeResult.removed, true)
+        needsDynamicCleanup = false
+
+        const sitesAfter = await uiRequest<{ staticOrigins: string[]; dynamicOrigins: string[] }>("sites.list", {})
+        assert.equal(
+          sitesAfter.dynamicOrigins.includes(dynamicFixtureOrigin),
+          false,
+          "Revoked dynamic origin must be removed from sites.list",
+        )
+        const tabsAfter = await uiRequest<{ tabs: Array<{ tabId: number; origin: string }> }>("tabs.list", {})
+        assert.equal(
+          tabsAfter.tabs.some((tab) => tab.origin === dynamicFixtureOrigin),
+          false,
+          "Revoked dynamic origin must no longer appear in tabs.list",
+        )
+        const focusAfterRevokeCode = await uiRequestErrorCode("tabs.focus", { tabId: dynamicTab.tabId })
+        assert.equal(focusAfterRevokeCode, "FORBIDDEN", "Focusing a tab on a revoked dynamic origin must fail with FORBIDDEN")
+
+        passed?.(
+          expectConnectProbe
+            ? "Dynamic-origin BFCache pageshow(persisted=true) and on-demand preparePage() recovery passed with isolated-world probe verification"
+            : "Dynamic-origin BFCache pageshow(persisted=true) recovery passed",
+        )
+      } catch (caught) {
+        hasPrimaryError = true
+        primaryError = caught
+      } finally {
+        if (needsDynamicCleanup) {
+          try {
+            const sitesNow = await uiRequest<{ dynamicOrigins: string[] }>("sites.list", {})
+            if (sitesNow.dynamicOrigins.includes(dynamicFixtureOrigin)) {
+              await uiRequest("sites.revoke", { origin: dynamicFixtureOrigin })
+            }
+          } catch (caught) {
+            cleanupErrors.push(caught)
+          }
+        }
+        try {
+          await dynamicPage.close()
+        } catch (caught) {
+          cleanupErrors.push(caught)
+        }
+      }
+      if (hasPrimaryError && cleanupErrors.length > 0) {
+        throw new AggregateError([primaryError, ...cleanupErrors], "Dynamic BFCache verification and cleanup both failed")
+      }
+      if (hasPrimaryError) throw primaryError
+      if (cleanupErrors.length === 1) throw cleanupErrors[0]
+      if (cleanupErrors.length > 1) {
+        throw new AggregateError(cleanupErrors, "Multiple dynamic BFCache cleanup errors occurred")
+      }
+    }
+  } catch (caught) {
+    hasOuterPrimaryError = true
+    outerPrimaryError = caught
   } finally {
-    await site.close()
-    await panel.close()
-    await options.evaluate(async (name) => {
-      if (typeof name === "string") await chrome.storage.local.set({ workspaceName: name })
-      else await chrome.storage.local.remove("workspaceName")
-    }, originalName)
+    try {
+      await site.close()
+    } catch (caught) {
+      outerCleanupErrors.push(caught)
+    }
+    try {
+      await panel.close()
+    } catch (caught) {
+      outerCleanupErrors.push(caught)
+    }
+    try {
+      await options.evaluate(async (name) => {
+        if (typeof name === "string") await chrome.storage.local.set({ workspaceName: name })
+        else await chrome.storage.local.remove("workspaceName")
+      }, originalName)
+    } catch (caught) {
+      outerCleanupErrors.push(caught)
+    }
+  }
+  if (hasOuterPrimaryError && outerCleanupErrors.length > 0) {
+    throw new AggregateError(
+      [outerPrimaryError, ...outerCleanupErrors],
+      "Extension bridge verification and cleanup both failed",
+    )
+  }
+  if (hasOuterPrimaryError) throw outerPrimaryError
+  if (outerCleanupErrors.length === 1) throw outerCleanupErrors[0]
+  if (outerCleanupErrors.length > 1) {
+    throw new AggregateError(outerCleanupErrors, "Multiple extension bridge cleanup errors occurred")
   }
 }

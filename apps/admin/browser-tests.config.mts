@@ -1,6 +1,6 @@
 import type { BrowserConfig } from "../../scripts/lib/contracts.mts"
-import { verifyClientPage } from "../../scripts/lib/client-page-verification.mts"
-import { verifyAdminTemplates } from "../../scripts/lib/admin-verification.mts"
+import { verifyClientPage } from "../../scripts/fixtures/starters/client-page.mts"
+import { verifyAdminTemplates } from "../../scripts/fixtures/starters/admin.mts"
 import { join } from "node:path"
 
 export default {

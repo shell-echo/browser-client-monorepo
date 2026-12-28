@@ -1,7 +1,7 @@
-import type { BrowserAssertions } from "./contracts.mts"
+import type { BrowserAssertions } from "../../lib/contracts.mts"
 import assert from "node:assert/strict"
 import { join } from "node:path"
-import { verifyPageFoundation } from "./client-page-verification.mts"
+import { verifyPageFoundation } from "./client-page.mts"
 
 export async function verifyStandaloneWebTemplate(assertions: BrowserAssertions) {
   await verifyWebTemplate(assertions)

@@ -27,5 +27,6 @@ declare global {
     }
     __openOptions?: typeof chrome.runtime.openOptionsPage
     __openedOptions?: number
+    __bfcacheTransitions?: Array<{ type: string; persisted: boolean; isTrusted: boolean }>
   }
 }

@@ -30,6 +30,7 @@
     "tailwindcss": "catalog:",
     "typescript": "catalog:vite",
     "vite": "8.4.4",
+    "@browser-client/build-config": "workspace:*",
     "@browser-client/typescript-config": "workspace:*",
     "@browser-client/oxlint-config": "workspace:*"
   }

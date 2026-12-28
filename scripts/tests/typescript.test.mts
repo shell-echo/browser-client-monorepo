@@ -131,7 +131,7 @@ test("shared Node lint rules remain effective for TypeScript scripts", async () 
     )
   }
   const [browser] = await eslint.lintText("export const read = () => document.title", {
-    filePath: "scripts/lib/web-verification.mts",
+    filePath: "scripts/fixtures/starters/web.mts",
   })
   assert.equal(browser.errorCount, 0, JSON.stringify(browser.messages))
 })

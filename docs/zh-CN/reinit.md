@@ -41,7 +41,7 @@ pnpm reinit --apply --offline  # 重放记录与缓存，不查询最新版本
 
 Git 忽略规则锚定仓库和工作区边界，`public/dist/`、`src/dist/`、`src/cache.tsbuildinfo` 等业务路径仍可提交。真实 `.env*` 私有，脱敏示例可提交。`scripts/lib/gitignore.mts` 将该规则接回官方模板，同时保留上游其他排除项；回归调用真实 Git 验证。
 
-需要长期保留的框架定制写入 `scripts/lib/integrate.mts`，不要只改生成配置。reinit 不自动迁移业务 API，上游结构或接口不兼容时在隔离阶段停止，先修适配器或源码再重试。生成器版本存于 `template-versions.json`，普通安装遵循锁文件。
+Next.js / Vite / CRXJS 的运行时构建适配逻辑维护在 `packages/build-config`（`@browser-client/build-config`），需要长期保留的生成配置接线写入 `scripts/lib/integrate.mts`，不要只改应用生成配置。reinit 不自动迁移业务 API，上游结构或接口不兼容时在隔离阶段停止，先修适配器或源码再重试。生成器版本存于 `template-versions.json`，普通安装遵循锁文件。
 
 扩展从官方 `create-vite --template react-ts` 生成，并要求最新稳定 Vite 与 CRXJS，精确版本写入清单和记录，每次在线重新查询。最新版本 peer 冲突时停止，不偷偷使用旧框架。该要求也适用于框架依赖经默认或命名 catalog 声明的情况；与未重建应用共用 catalog 不能削弱最新框架策略。普通共享依赖允许兼容回退。离线框架收据若记录了回退，或缺少对应最新稳定版本，应先在线重建；无依赖收据的旧记录仍走明确标记的旧版离线路径。
 

@@ -1,23 +1,26 @@
 import { createBroker } from "@browser-client/extension-sdk/broker"
+import { createChromeEditorRuntime } from "@browser-client/extension-sdk/editor"
 import { BridgeError, PORT_NAME } from "@browser-client/extension-sdk/protocol"
-import { webMatches, webOrigins } from "./bridge-policy"
+import { extensionAgentPolicy } from "./lib/agent-policy"
 import { readWorkspaceName, validateWorkspaceName } from "./lib/settings"
 import { createDynamicOriginStore } from "./lib/site-authorization"
 import { createViewportCapture } from "./lib/viewport-capture"
-import { createChromeEditorRuntime } from "@browser-client/extension-sdk/editor"
-import { editorAdapters } from "./lib/editor-adapters.ts"
 
 const profileScope = chrome.extension.inIncognitoContext ? "private" : "regular"
 const grantKey = `bridge:grants:v1:${profileScope}`
 const dynamicOriginStore = createDynamicOriginStore(chrome.storage.local, chrome.permissions, {
   profileScope,
-  staticMatches: webMatches,
+  staticMatches: extensionAgentPolicy.staticMatches,
 })
 const captureViewport = createViewportCapture()
 const broker = createBroker({
   instance: chrome.runtime.id,
-  editor: createChromeEditorRuntime(editorAdapters, chrome.scripting),
-  policy: { extensionId: chrome.runtime.id, origins: webOrigins, incognito: chrome.extension.inIncognitoContext },
+  editor: createChromeEditorRuntime(extensionAgentPolicy.editorAdapters, chrome.scripting),
+  policy: {
+    extensionId: chrome.runtime.id,
+    origins: extensionAgentPolicy.staticOrigins,
+    incognito: chrome.extension.inIncognitoContext,
+  },
   loadGrants: async () => (await chrome.storage.session.get(grantKey))[grantKey],
   saveGrants: async (value) => {
     await chrome.storage.session.set({ [grantKey]: value })

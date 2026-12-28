@@ -104,7 +104,10 @@ export function application(id: string, definition: AppDefinition, identity: App
     `Invalid development port: ${id}`,
   )
   assert.equal(identity.type, definition.type, `Application type changed: ${id}; use an explicit migration`)
-  assert(/^[a-z0-9-]{1,80}$/.test(identity.instanceId), `Invalid instance identity: ${id}`)
+  assert(
+    typeof identity.instanceId === "string" && /^[a-z0-9-]{1,80}$/.test(identity.instanceId),
+    `Invalid instance identity: ${id}`,
+  )
   assert.equal(typeof identity.legacy, "boolean", `Invalid legacy storage policy: ${id}`)
   assert.equal(identity.integrationVersion, integrationVersion, `Unsupported application integration: ${id}`)
   return { ...definition, ...identityOf(identity), id, path: `apps/${id}`, packageName: `@browser-client/${id}` }

@@ -173,10 +173,11 @@ packages/
   ui/                   共享组件、本地字体与主题
   browser-agent/        与模板无关的 Agent 能力契约和能力目录
   extension-sdk/        运行时协议校验、客户端和授权路由
+  build-config/         私有 Next.js / Vite / CRXJS 构建适配包
   typescript-config/    TypeScript 预设
   eslint-config/        共享 ESLint 规则
   oxlint-config/        共享 Oxlint 规则
-scripts/                实例管理、模板更新、依赖策略与验证
+scripts/                实例管理、模板更新、依赖策略、起始浏览器夹具（`fixtures/starters/`）与验证
 docs/                   英文指南、截图和 zh-CN 中文指南
 browser-tests.config.mts  按实例覆盖的浏览器断言与热更新钩子
 template-versions.json    生成器版本与依赖收据

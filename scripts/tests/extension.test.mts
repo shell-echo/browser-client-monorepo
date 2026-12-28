@@ -7,6 +7,8 @@ import { tmpdir } from "node:os"
 import { assertCompatible } from "../check-extension-compat.mts"
 import { assetPath, checkExtension } from "../check-extension.mts"
 import { crxWorkerUrlPlugin, transformCrxWorkerUrl } from "../lib/app-runtime.mts"
+import { instrumentContentConnectProbe } from "../lib/extension-connect-probe.mts"
+import ts from "typescript"
 
 test("CRX worker URL patch enforces 3-state contract (legacy rewrite, upstream fix passthrough, unrecognized mutation fails) (E-04)", () => {
   const plugin = crxWorkerUrlPlugin()
@@ -198,15 +200,25 @@ test("independent extension and web-extension-demo seeds retain full browser-age
   const extRoot = new URL("../../templates/extension/", import.meta.url)
   const background = await readFile(new URL("src/bridge-background.ts", extRoot), "utf8")
   const content = await readFile(new URL("src/content.ts", extRoot), "utf8")
+  const agentPolicy = await readFile(new URL("src/lib/agent-policy.ts", extRoot), "utf8")
   const capture = await readFile(new URL("src/lib/viewport-capture.ts", extRoot), "utf8")
   const captureTest = await readFile(new URL("tests/viewport-capture.test.mts", extRoot), "utf8")
   assert(
-    background.includes("capturePage") && background.includes("navigatePage") && background.includes("createViewportCapture"),
+    background.includes("capturePage") &&
+      background.includes("navigatePage") &&
+      background.includes("createViewportCapture") &&
+      background.includes("extensionAgentPolicy"),
   )
   assert(
     content.includes("@browser-client/extension-sdk/dom-agent") &&
       content.includes("mountDomPageAgent") &&
-      content.includes("isRegisteredEditorTarget"),
+      content.includes("extensionAgentPolicy"),
+  )
+  assert(
+    agentPolicy.includes("webOrigins") &&
+      agentPolicy.includes("editorAdapters") &&
+      agentPolicy.includes("isRegisteredEditorTarget") &&
+      agentPolicy.includes("privacyPolicyOptions"),
   )
   assert(capture.includes("createViewportCapture") && captureTest.includes("createViewportCapture"))
   const demoRoot = new URL("../../templates/web-extension-demo/", import.meta.url)
@@ -275,4 +287,137 @@ test("production checker rejects leaked dev permissions, CSP, clients and missin
   await manifest(source)
   await rm(join(dist, "assets/main.js"))
   await assert.rejects(checkExtension(dist, source), /ENOENT/)
+})
+
+test("AST connect probe instrumentation preserves expression positions and tracks mount and Port lifecycle", async () => {
+  const starterContent = await readFile(new URL("../../templates/extension/src/content.ts", import.meta.url), "utf8")
+  const starterResult = instrumentContentConnectProbe(starterContent)
+  assert.equal(starterResult.instrumented, true)
+  const starterAst = ts.createSourceFile("content.ts", starterResult.code, ts.ScriptTarget.Latest, true, ts.ScriptKind.TS)
+  assert.equal((starterAst as ts.SourceFile & { parseDiagnostics?: readonly ts.Diagnostic[] }).parseDiagnostics?.length ?? 0, 0)
+
+  // Expression positions such as `export const agent = mountDomPageAgent(...)` and arrow `connect` must parse cleanly.
+  const exportedAgentSource = [
+    'import { mountDomPageAgent } from "@browser-client/extension-sdk/dom-agent"',
+    "export const agent = mountDomPageAgent({",
+    "  connect() {",
+    '    return chrome.runtime.connect({ name: "browser-client/v1" })',
+    "  },",
+    "})",
+    "",
+  ].join("\n")
+  const exportedResult = instrumentContentConnectProbe(exportedAgentSource)
+  assert.equal(exportedResult.instrumented, true)
+  assert(exportedResult.code.includes("export const agent = __browserClientRecordMount(mountDomPageAgent("))
+  const exportedAst = ts.createSourceFile("content.ts", exportedResult.code, ts.ScriptTarget.Latest, true, ts.ScriptKind.TS)
+  assert.equal(
+    (exportedAst as ts.SourceFile & { parseDiagnostics?: readonly ts.Diagnostic[] }).parseDiagnostics?.length ?? 0,
+    0,
+  )
+
+  const arrowConnectSource = [
+    "export const agent = mountDomPageAgent({",
+    '  connect: () => chrome.runtime.connect({ name: "browser-client/v1" }),',
+    "})",
+    "",
+  ].join("\n")
+  const arrowResult = instrumentContentConnectProbe(arrowConnectSource)
+  assert.equal(arrowResult.instrumented, true)
+  const arrowAst = ts.createSourceFile("content.ts", arrowResult.code, ts.ScriptTarget.Latest, true, ts.ScriptKind.TS)
+  assert.equal((arrowAst as ts.SourceFile & { parseDiagnostics?: readonly ts.Diagnostic[] }).parseDiagnostics?.length ?? 0, 0)
+
+  // String-named method `"connect"()` and outer-scope `connect()` shadowing must both produce valid, non-recursive code.
+  const stringMethodSource = [
+    "const connect = () => makePort()",
+    'export const agent = mountDomPageAgent({ "connect"() { return connect() } })',
+    "",
+  ].join("\n")
+  const stringMethodResult = instrumentContentConnectProbe(stringMethodSource)
+  assert.equal(stringMethodResult.instrumented, true)
+  assert(stringMethodResult.code.includes("connect: __browserClientWrapConnect(function() { return connect() })"))
+
+  const shadowingSource = [
+    "const connect = () => makePort()",
+    "export const agent = mountDomPageAgent({",
+    "  connect() {",
+    "    return connect()",
+    "  },",
+    "})",
+    "",
+  ].join("\n")
+  const shadowingResult = instrumentContentConnectProbe(shadowingSource)
+  assert.equal(shadowingResult.instrumented, true)
+  assert.equal(shadowingResult.code.includes("function connect("), false)
+
+  // Execute string-named method `"connect"()`, shadowing `connect()`, and arrow `connect:` through live runtime assertions.
+  const runtimeCases = [
+    { name: "string-method", code: stringMethodResult.code },
+    { name: "shadowing-method", code: shadowingResult.code },
+    {
+      name: "arrow-connect",
+      code: instrumentContentConnectProbe("export const agent = mountDomPageAgent({ connect: () => makePort() })\n").code,
+    },
+  ]
+  const probeDir = await mkdtemp(join(tmpdir(), "connect-probe-runtime-"))
+  try {
+    for (const runtimeCase of runtimeCases) {
+      const runtimeFile = join(probeDir, `${runtimeCase.name}.mts`)
+      const runtimeBody = [
+        "const listeners: Array<() => void> = []",
+        "let outerConnectCalls = 0",
+        "const makePort = () => {",
+        "  outerConnectCalls += 1",
+        "  return {",
+        "    postMessage(_msg: unknown) {},",
+        "    disconnect() { for (const fn of [...listeners]) fn() },",
+        "    onMessage: { addListener(_fn: (msg: unknown) => void) {}, removeListener(_fn: (msg: unknown) => void) {} },",
+        "    onDisconnect: { addListener(fn: () => void) { listeners.push(fn) }, removeListener(fn: () => void) { const i = listeners.indexOf(fn); if (i >= 0) listeners.splice(i, 1) } },",
+        "  }",
+        "}",
+        "let mountedConnect: (() => ReturnType<typeof makePort>) | undefined",
+        "function mountDomPageAgent(opts: { connect(): ReturnType<typeof makePort> }) {",
+        "  mountedConnect = opts.connect",
+        "  return { connect: opts.connect }",
+        "}",
+        runtimeCase.code,
+        "export function runConnectCycle() {",
+        "  const port = mountedConnect!()",
+        "  const beforeDisconnect = { ...(globalThis as { __browserClientConnectProbe?: Record<string, unknown> }).__browserClientConnectProbe }",
+        "  port.disconnect()",
+        "  const afterDisconnect = { ...(globalThis as { __browserClientConnectProbe?: Record<string, unknown> }).__browserClientConnectProbe }",
+        "  return { outerConnectCalls, beforeDisconnect, afterDisconnect }",
+        "}",
+      ].join("\n")
+      await writeFile(runtimeFile, runtimeBody)
+      const prevProbe = Object.getOwnPropertyDescriptor(globalThis, "__browserClientConnectProbe")
+      Reflect.deleteProperty(globalThis, "__browserClientConnectProbe")
+      try {
+        const mod = (await import(pathToFileURL(runtimeFile).href)) as {
+          agent: unknown
+          runConnectCycle(): {
+            outerConnectCalls: number
+            beforeDisconnect: Record<string, unknown>
+            afterDisconnect: Record<string, unknown>
+          }
+        }
+        const { outerConnectCalls, beforeDisconnect, afterDisconnect } = mod.runConnectCycle()
+        assert.equal(outerConnectCalls, 1, `${runtimeCase.name}: outer connect must be called exactly once`)
+        assert.equal(beforeDisconnect.mountCount, 1, runtimeCase.name)
+        assert.equal(beforeDisconnect.initialHook, mod.agent, runtimeCase.name)
+        assert.equal(beforeDisconnect.connectCount, 1, runtimeCase.name)
+        assert.equal(beforeDisconnect.activeConnections, 1, runtimeCase.name)
+        assert.equal(afterDisconnect.disconnectCount, 1, runtimeCase.name)
+        assert.equal(afterDisconnect.activeConnections, 0, runtimeCase.name)
+      } finally {
+        if (prevProbe) Object.defineProperty(globalThis, "__browserClientConnectProbe", prevProbe)
+        else Reflect.deleteProperty(globalThis, "__browserClientConnectProbe")
+      }
+    }
+  } finally {
+    await rm(probeDir, { recursive: true, force: true })
+  }
+
+  // Custom scripts without mountDomPageAgent pass through untouched.
+  const customSource = 'console.log("custom content script")\n'
+  assert.deepEqual(instrumentContentConnectProbe(customSource), { instrumented: false, code: customSource })
 })

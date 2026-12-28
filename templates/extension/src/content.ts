@@ -1,7 +1,6 @@
 import { mountDomPageAgent } from "@browser-client/extension-sdk/dom-agent"
 import { PORT_NAME } from "@browser-client/extension-sdk/protocol"
-import { webOrigins } from "./bridge-policy.ts"
-import { editorCommit, editorIdentity, isRegisteredEditorTarget } from "./lib/editor-adapters.ts"
+import { extensionAgentPolicy } from "./lib/agent-policy.ts"
 
 // ISOLATED world only. No window.postMessage/CustomEvent bridge into page scripts.
 mountDomPageAgent({
@@ -16,9 +15,9 @@ mountDomPageAgent({
     })
     return port
   },
-  autoConnectOrigins: webOrigins,
-  editorIdentity,
-  editorCommit,
-  // Registered editors require explicit editor.* grants rather than general page reads, screenshots, snapshots, or waits.
-  isProtectedTarget: (element) => element instanceof Element && isRegisteredEditorTarget(element),
+  autoConnectOrigins: extensionAgentPolicy.staticOrigins,
+  policyOptions: extensionAgentPolicy.privacyPolicyOptions,
+  editorIdentity: extensionAgentPolicy.editorIdentity,
+  editorCommit: extensionAgentPolicy.editorCommit,
+  isProtectedTarget: extensionAgentPolicy.isProtectedTarget,
 })

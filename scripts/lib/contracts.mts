@@ -217,6 +217,9 @@ export interface BrowserConfig {
       options: Page
       until: Until
       fixtureOrigin: string
+      dynamicFixtureOrigin?: string
+      expectConnectProbe?: boolean
+      passed?(message: string): void
     }): Promise<void>
     hmr: HmrConfig
   }

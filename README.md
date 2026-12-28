@@ -174,10 +174,11 @@ packages/
   ui/                   Shared shadcn/ui, bundled fonts, and themes
   browser-agent/        Template-independent Agent capability contract
   extension-sdk/        Runtime-validated protocol, clients, and authorization broker
+  build-config/         Private Next.js / Vite / CRXJS build adapters
   typescript-config/    TypeScript presets
   eslint-config/        Shared ESLint rules
   oxlint-config/        Shared Oxlint rules
-scripts/                Reinit, dependency policies, tests, and browser verification
+scripts/                Reinit, dependency policies, tests, starter browser fixtures (`fixtures/starters/`), and browser verification
 docs/                   Guides and screenshots
 browser-tests.config.mts  Application browser assertions and HMR hooks
 template-versions.json    Generator versions and dependency receipts

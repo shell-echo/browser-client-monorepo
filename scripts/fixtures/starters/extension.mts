@@ -1,7 +1,7 @@
-import type { BrowserConfig } from "./contracts.mts"
+import type { BrowserConfig } from "../../lib/contracts.mts"
 import assert from "node:assert/strict"
 import { join } from "node:path"
-import { verifyPageFoundation } from "./client-page-verification.mts"
+import { verifyPageFoundation } from "./client-page.mts"
 
 async function verifyConcurrentSave({
   popup,

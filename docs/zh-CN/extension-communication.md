@@ -57,7 +57,7 @@ stopWorkspace()
 sdk.close()
 ```
 
-扩展实例的隔离内容脚本（`src/content.ts`）只是 `@browser-client/extension-sdk/dom-agent`（`mountDomPageAgent`）的薄装配层，只负责接入站点白名单与可选受控编辑器钩子。
+扩展实例的隔离内容脚本（`src/content.ts`）与后台入口（`src/bridge-background.ts`）统一消费应用级策略装配模块（`src/lib/agent-policy.ts`），由该模块集中汇聚静态站点白名单（`src/bridge-policy.ts`）、受审受控编辑器注册（`src/lib/editor-adapters.ts`）以及传入 `@browser-client/extension-sdk/dom-agent`（`mountDomPageAgent`）的 `PagePrivacyPolicyOptions` 与受保护目标钩子。
 
 每个挂载的应用上下文使用一个客户端，卸载时释放。`diagnostics()` 只报告有界的请求与等待数量，不暴露文档 ID 或载荷。SDK 可以在 SSR 时导入，连接前不调用 Chrome；Next.js 将其加入 `transpilePackages`。`apps/web/src/app/extension` 提供客户端组件示例。
 
@@ -69,7 +69,7 @@ sdk.close()
 
 通信消息有版本号并在请求、响应、错误、事件与页面 Agent 信封上执行严格字段集运行时校验，不能只依赖 TypeScript 类型。线上传输错误收敛到公开的 `bridgeErrorCodes`（`browserAgentErrorCodes`）与单行有界摘要（非标准错误码在客户端脱敏为 `UNKNOWN`、页面 Agent 错误收敛为 `ACTION_FAILED`、路由器回调异常收敛为 `INTERNAL`）。请求 ID 与截止时间均有界，每次路由器启动产生新的 epoch。订阅提供带修订号的快照，不保证补发断线期间每一个事件；重复响应与事件会忽略，收到的事件不会回传。
 
-Service Worker 同步注册监听器，可正常终止并从会话存储恢复文档授权。有活跃订阅的客户端最多进行五次指数退避并带抖动的重连，不轮询或保活，之后仍可由手动请求重新连接。内容脚本断开后，在显式、已授权的读取时重新引导。浏览器可信的 `pagehide` 暂停 Port，进入往返缓存的文档保留引导钩子，并在可信且 `persisted` 的 `pageshow` 时恢复；网站伪造的生命周期事件不能触发这些操作。关闭弹出页属于正常释放。
+Service Worker 同步注册监听器，可正常终止并从会话存储恢复文档授权。有活跃订阅的客户端最多进行五次指数退避并带抖动的重连，不轮询或保活，之后仍可由手动请求重新连接。内容脚本断开后，在显式、已授权的读取时重新引导。浏览器可信的 `pagehide` 暂停 Port，进入往返缓存的文档保留引导钩子：静态白名单来源在可信且 `persisted` 的 `pageshow` 时自动重连，动态授权来源保持休眠并在下一次已授权操作时通过 `preparePage()` 按需唤醒；网站伪造的生命周期事件不能触发这些操作。关闭弹出页属于正常释放。
 
 | 限制               | 数值                                                                                                                           |
 | ------------------ | ------------------------------------------------------------------------------------------------------------------------------ |
@@ -87,7 +87,7 @@ Service Worker 同步注册监听器，可正常终止并从会话存储恢复�
 
 `packages/extension-sdk` 只依赖工作区能力契约 `@browser-client/browser-agent`，没有运行时第三方依赖。网站和扩展通过 `workspace:*` 引用两个包，reinit 恢复这些依赖及 Next.js 转译设置。源码树、manifest、侧边栏 HTML 和共享包由现有保留流程维护。种子显式同步，新实例不复制现有业务应用；维护命令不会自动扩大来源白名单。
 
-`scripts/tests/extension-sdk.test.mts` 覆盖协议攻击、来源/frame/document 身份、批准与撤销、状态重建、文档路由、观察和动作、截图抑制、确认门、重复响应、截止时间、断开清理、突发消息和慢消费者。生产 manifest 检查覆盖外部入口策略、内容脚本资源与侧边栏 HTML。真实 Chromium 另外验证网站到 worker、内容脚本再返回网站的完整链路，界面订阅、撤销、导航和 worker 终止恢复。模拟 Port 或可信生命周期回调不能替代真实浏览器验收，以及 Chrome / Edge 人工检查。
+`scripts/tests/extension-sdk.test.mts` 覆盖协议攻击、来源/frame/document 身份、批准与撤销、状态重建、文档路由、观察和动作、截图抑制、确认门、重复响应、截止时间、断开清理、突发消息和慢消费者。生产 manifest 检查覆盖外部入口策略、内容脚本资源与侧边栏 HTML。真实 Chromium 另外验证网站到 worker、内容脚本再返回网站的完整链路，界面订阅、撤销、导航、动态授权来源 BFCache `pageshow(persisted=true)` 按需恢复（通过验收副本内的隔离世界探针核对加载与 `pageshow` 零自动重连、`pagehide` 暂停、原引导实例保留、`preparePage()` 精确连接计数以及同主机 `http://127.0.0.1/*` 下的精确来源撤销边界）和 worker 终止恢复。模拟 Port 或可信生命周期回调不能替代真实浏览器验收，以及 Chrome / Edge 人工检查。
 
 执行验证时留足主机资源，按需使用[资源保护](testing.md)。实现、单元测试和真实浏览器验收分别记录，未执行不能表述为通过。[部署与交付](deployment.md)。
 

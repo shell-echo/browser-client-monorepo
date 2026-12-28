@@ -6,7 +6,7 @@ import {
   verifyExtensionPage,
   verifyExtensionSettings,
   verifyExtensionPreview,
-} from "../../scripts/lib/extension-verification.mts"
+} from "../../scripts/fixtures/starters/extension.mts"
 
 export default {
   verifyPage: verifyExtensionPage,

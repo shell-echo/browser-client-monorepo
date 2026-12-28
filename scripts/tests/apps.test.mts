@@ -1,6 +1,6 @@
 import assert from "node:assert/strict"
 import { test } from "node:test"
-import { mkdtemp, mkdir, readFile, writeFile, rm, symlink, realpath, readdir } from "node:fs/promises"
+import { mkdtemp, mkdir, readFile, writeFile, rm, symlink, realpath, readdir, cp } from "node:fs/promises"
 import { tmpdir } from "node:os"
 import { randomUUID } from "node:crypto"
 import { execFileSync } from "node:child_process"
@@ -13,6 +13,7 @@ import { planCleanup } from "../clean-reinit.mts"
 import { createCommandRunner } from "../lib/commands.mts"
 import { exists, fingerprint } from "../lib/workspace.mts"
 import { parsePnpmLockfile, updatePnpmLockfile } from "../lib/lockfile.mts"
+import { verifyTemplateSync } from "../lib/template-sync.mts"
 
 const config = (apps: AppsConfig["apps"]) => ({ schemaVersion: 1, apps })
 async function fixture(
@@ -356,4 +357,289 @@ test("updatePnpmLockfile preserves pnpm 12 multi-document packageManagerDependen
   assert.match(updated, /\n---\n/)
   const main = parsePnpmLockfile<{ importers: Record<string, unknown> }>(updated)
   assert.deepEqual(main.importers["apps/portal"], { dependencies: { next: { specifier: "16.5.3", version: "16.5.3" } } })
+})
+
+test("restoring pre-Batch-10 archives migrates build adapters, starter fixtures, and unmodified legacy extension policy without mutating the archive", async (t) => {
+  const repoRoot = fileURLToPath(new URL("../../", import.meta.url))
+  const preB04Content = [
+    'import { mountDomPageAgent } from "@browser-client/extension-sdk/dom-agent"',
+    'import { PORT_NAME } from "@browser-client/extension-sdk/protocol"',
+    'import { webOrigins } from "./bridge-policy.ts"',
+    'import { editorCommit, editorIdentity, isRegisteredEditorTarget } from "./lib/editor-adapters.ts"',
+    "",
+    "// ISOLATED world only. No window.postMessage/CustomEvent bridge into page scripts.",
+    "mountDomPageAgent({",
+    "  connect() {",
+    "    const port = chrome.runtime.connect({ name: PORT_NAME })",
+    "    port.onDisconnect.addListener(() => {",
+    "      try {",
+    "        void chrome.runtime.lastError",
+    "      } catch {",
+    "        /* Extension context was reloaded. */",
+    "      }",
+    "    })",
+    "    return port",
+    "  },",
+    "  autoConnectOrigins: webOrigins,",
+    "  editorIdentity,",
+    "  editorCommit,",
+    "  // Registered editors require explicit editor.* grants rather than general page reads, screenshots, snapshots, or waits.",
+    "  isProtectedTarget: (element) => element instanceof Element && isRegisteredEditorTarget(element),",
+    "})",
+    "",
+  ].join("\n")
+
+  const currentBg = await readFile(join(repoRoot, "templates/extension/src/bridge-background.ts"), "utf8")
+  const preB04Bg = currentBg
+    .replace(
+      [
+        'import { createBroker } from "@browser-client/extension-sdk/broker"',
+        'import { createChromeEditorRuntime } from "@browser-client/extension-sdk/editor"',
+        'import { BridgeError, PORT_NAME } from "@browser-client/extension-sdk/protocol"',
+        'import { extensionAgentPolicy } from "./lib/agent-policy"',
+        'import { readWorkspaceName, validateWorkspaceName } from "./lib/settings"',
+        'import { createDynamicOriginStore } from "./lib/site-authorization"',
+        'import { createViewportCapture } from "./lib/viewport-capture"',
+      ].join("\n"),
+      [
+        'import { createBroker } from "@browser-client/extension-sdk/broker"',
+        'import { BridgeError, PORT_NAME } from "@browser-client/extension-sdk/protocol"',
+        'import { webMatches, webOrigins } from "./bridge-policy"',
+        'import { readWorkspaceName, validateWorkspaceName } from "./lib/settings"',
+        'import { createDynamicOriginStore } from "./lib/site-authorization"',
+        'import { createViewportCapture } from "./lib/viewport-capture"',
+        'import { createChromeEditorRuntime } from "@browser-client/extension-sdk/editor"',
+        'import { editorAdapters } from "./lib/editor-adapters.ts"',
+      ].join("\n"),
+    )
+    .replace("staticMatches: extensionAgentPolicy.staticMatches,", "staticMatches: webMatches,")
+    .replace(
+      "editor: createChromeEditorRuntime(extensionAgentPolicy.editorAdapters, chrome.scripting),",
+      "editor: createChromeEditorRuntime(editorAdapters, chrome.scripting),",
+    )
+    .replace(
+      [
+        "  policy: {",
+        "    extensionId: chrome.runtime.id,",
+        "    origins: extensionAgentPolicy.staticOrigins,",
+        "    incognito: chrome.extension.inIncognitoContext,",
+        "  },",
+      ].join("\n"),
+      "  policy: { extensionId: chrome.runtime.id, origins: webOrigins, incognito: chrome.extension.inIncognitoContext },",
+    )
+
+  const scenarios = [
+    {
+      name: "web",
+      id: "web",
+      type: "web" as const,
+      port: 3000,
+      legacy: true,
+      files: {
+        "package.json": JSON.stringify({ name: "@browser-client/web", devDependencies: {} }, null, 2) + "\n",
+        "next.config.ts":
+          'import { withVerificationResources } from "../../scripts/lib/verification-resources.mts"\nexport default withVerificationResources({})\n',
+        "browser-tests.config.mts":
+          'import { verifyWebTemplate } from "../../scripts/lib/web-verification.mts"\nexport default { path: "/", verify: verifyWebTemplate }\n',
+      },
+      expectedConfig: { file: "next.config.ts", contains: "@browser-client/build-config/next" },
+      expectedBrowserContains: "../../scripts/fixtures/starters/web.mts",
+    },
+    {
+      name: "admin",
+      id: "admin",
+      type: "admin" as const,
+      port: 5173,
+      legacy: true,
+      files: {
+        "package.json": JSON.stringify({ name: "@browser-client/admin", devDependencies: {} }, null, 2) + "\n",
+        "vite.config.ts":
+          'import { applicationSettings, identityPlugin } from "../../scripts/lib/app-runtime.mts"\nexport { applicationSettings, identityPlugin }\n',
+        "browser-tests.config.mts":
+          'import { verifyClientPage } from "../../scripts/lib/client-page-verification.mts"\nimport { verifyAdminTemplates } from "../../scripts/lib/admin-verification.mts"\nexport { verifyClientPage, verifyAdminTemplates }\n',
+      },
+      expectedConfig: { file: "vite.config.ts", contains: "@browser-client/build-config/vite" },
+      expectedBrowserContains: "../../scripts/fixtures/starters/admin.mts",
+    },
+    {
+      name: "extension-legacy-unmodified",
+      id: "extension",
+      type: "extension" as const,
+      port: 5174,
+      legacy: true,
+      files: {
+        "package.json": JSON.stringify({ name: "@browser-client/extension", devDependencies: {} }, null, 2) + "\n",
+        "vite.config.ts":
+          'import { applicationSettings, crxWorkerUrlPlugin, identityPlugin } from "../../scripts/lib/app-runtime.mts"\nexport { applicationSettings, crxWorkerUrlPlugin, identityPlugin }\n',
+        "browser-tests.config.mts":
+          'import { verifyExtensionPage } from "../../scripts/lib/extension-verification.mts"\nexport { verifyExtensionPage }\n',
+        "manifest.config.ts": await readFile(join(repoRoot, "templates/extension/manifest.config.ts"), "utf8"),
+        "src/pages/connections.tsx": await readFile(join(repoRoot, "templates/extension/src/pages/connections.tsx"), "utf8"),
+        "src/lib/editor-adapters.ts": "// Custom downstream editor adapter registration\nexport const editorAdapters = []\n",
+        "src/content.ts": preB04Content,
+        "src/bridge-background.ts": preB04Bg,
+      },
+      expectedConfig: { file: "vite.config.ts", contains: "@browser-client/build-config/vite" },
+      expectedBrowserContains: "../../scripts/fixtures/starters/extension.mts",
+      expectPolicyMigrated: true,
+      expectTemplateSyncPass: true,
+      expectedSyncedPairs: 5,
+    },
+    {
+      name: "extension-custom-instance",
+      id: "addon",
+      type: "extension" as const,
+      port: 5214,
+      legacy: false,
+      files: {
+        "package.json": JSON.stringify({ name: "@browser-client/addon", devDependencies: {} }, null, 2) + "\n",
+        "vite.config.ts":
+          'import { applicationSettings, crxWorkerUrlPlugin, identityPlugin } from "../../scripts/lib/app-runtime.mts"\nexport { applicationSettings, crxWorkerUrlPlugin, identityPlugin }\n',
+        "browser-tests.config.mts":
+          'import { verifyExtensionPage } from "../../scripts/lib/extension-verification.mts"\nexport { verifyExtensionPage }\n',
+        "src/content.ts": `// Custom non-legacy extension content logic\n${preB04Content}`,
+        "src/bridge-background.ts": preB04Bg,
+      },
+      expectedConfig: { file: "vite.config.ts", contains: "@browser-client/build-config/vite" },
+      expectedBrowserContains: "../../scripts/fixtures/starters/extension.mts",
+      expectPolicyMigrated: false,
+      expectTemplateSyncPass: true,
+      expectedSyncedPairs: 0,
+    },
+    {
+      name: "extension-legacy-customized-guard",
+      id: "extension",
+      type: "extension" as const,
+      port: 5174,
+      legacy: true,
+      files: {
+        "package.json": JSON.stringify({ name: "@browser-client/extension", devDependencies: {} }, null, 2) + "\n",
+        "vite.config.ts":
+          'import { applicationSettings, crxWorkerUrlPlugin, identityPlugin } from "../../scripts/lib/app-runtime.mts"\nexport { applicationSettings, crxWorkerUrlPlugin, identityPlugin }\n',
+        "browser-tests.config.mts":
+          'import { verifyExtensionPage } from "../../scripts/lib/extension-verification.mts"\nexport { verifyExtensionPage }\n',
+        "manifest.config.ts": await readFile(join(repoRoot, "templates/extension/manifest.config.ts"), "utf8"),
+        "src/pages/connections.tsx": await readFile(join(repoRoot, "templates/extension/src/pages/connections.tsx"), "utf8"),
+        "src/content.ts": `// Custom downstream content logic\n${preB04Content}`,
+        "src/bridge-background.ts": preB04Bg,
+      },
+      expectedConfig: { file: "vite.config.ts", contains: "@browser-client/build-config/vite" },
+      expectedBrowserContains: "../../scripts/fixtures/starters/extension.mts",
+      expectPolicyMigrated: false,
+      expectTemplateSyncPass: false,
+    },
+  ]
+
+  for (const scenario of scenarios) {
+    const root = await fixture(t, {})
+    await writeFile(join(root, "pnpm-lock.yaml"), "lockfileVersion: '9.0'\nimporters:\n  .: {}\n")
+    await cp(join(repoRoot, ".prettierrc.json"), join(root, ".prettierrc.json"))
+    await cp(join(repoRoot, "templates"), join(root, "templates"), { recursive: true })
+
+    const archiveId = `legacy-${scenario.name}`
+    const archiveDir = join(root, ".reinit/archives", archiveId)
+    const archiveAppDir = join(archiveDir, "app")
+    await mkdir(archiveAppDir, { recursive: true })
+    const identity = {
+      instanceId: `starter-${scenario.id}`,
+      type: scenario.type,
+      legacy: scenario.legacy,
+      integrationVersion: 1,
+    }
+    await writeFile(join(archiveAppDir, "app-identity.json"), JSON.stringify(identity, null, 2) + "\n")
+    for (const [relPath, contents] of Object.entries(scenario.files)) {
+      const fullPath = join(archiveAppDir, relPath)
+      await mkdir(join(fullPath, ".."), { recursive: true })
+      await writeFile(fullPath, contents)
+    }
+    const archiveAppFingerprint = await fingerprint(archiveAppDir)
+    await writeFile(
+      join(archiveDir, "archive.json"),
+      JSON.stringify(
+        {
+          schemaVersion: 1,
+          archiveId,
+          id: scenario.id,
+          definition: { type: scenario.type, port: scenario.port },
+          record: identity,
+          fingerprint: archiveAppFingerprint,
+          importer: { devDependencies: {} },
+        },
+        null,
+        2,
+      ) + "\n",
+    )
+
+    let inspectedStage = false
+    await assert.rejects(
+      runMaintenance(root, { kind: "restore", archive: archiveId }, true, {
+        boundary: async (name) => {
+          if (name !== "candidate-configured") return
+          const [stageId] = await readdir(join(root, ".reinit/staging"))
+          const stagedRoot = join(root, ".reinit/staging", stageId)
+          const stagedApp = join(stagedRoot, "apps", scenario.id)
+          const cfgSource = await readFile(join(stagedApp, scenario.expectedConfig.file), "utf8")
+          assert(cfgSource.includes(scenario.expectedConfig.contains), `${scenario.name}: missing migrated build adapter`)
+          assert.equal(cfgSource.includes("scripts/lib/"), false, `${scenario.name}: old scripts/lib import remained`)
+
+          const manifest = JSON.parse(await readFile(join(stagedApp, "package.json"), "utf8")) as {
+            devDependencies?: Record<string, string>
+          }
+          assert.equal(manifest.devDependencies?.["@browser-client/build-config"], "workspace:*")
+
+          const btSource = await readFile(join(stagedApp, "browser-tests.config.mts"), "utf8")
+          assert(btSource.includes(scenario.expectedBrowserContains), `${scenario.name}: missing migrated starter fixture`)
+          assert.equal(
+            btSource.includes("-verification.mts"),
+            false,
+            `${scenario.name}: old starter verification import remained`,
+          )
+
+          if (scenario.expectPolicyMigrated === true) {
+            for (const rel of ["src/lib/agent-policy.ts", "src/content.ts", "src/bridge-background.ts"]) {
+              const stagedBytes = await readFile(join(stagedApp, rel))
+              const templateBytes = await readFile(join(repoRoot, "templates/extension", rel))
+              assert.equal(
+                stagedBytes.equals(templateBytes),
+                true,
+                `Unmodified legacy extension restore must migrate ${rel} to match templates/extension`,
+              )
+            }
+            const customAdapters = await readFile(join(stagedApp, "src/lib/editor-adapters.ts"), "utf8")
+            assert(
+              customAdapters.includes("Custom downstream editor adapter registration"),
+              "Legacy extension policy migration must preserve customized editor-adapters.ts",
+            )
+          } else if (scenario.expectPolicyMigrated === false) {
+            assert.equal(await exists(join(stagedApp, "src/lib/agent-policy.ts")), false)
+            const stagedContent = await readFile(join(stagedApp, "src/content.ts"), "utf8")
+            assert(
+              stagedContent.startsWith("// Custom "),
+              "Customized extension src/content.ts must be preserved untouched during restore",
+            )
+          }
+
+          // Run the actual template-sync check against the restored candidate stage.
+          if (scenario.expectTemplateSyncPass === false) {
+            await assert.rejects(verifyTemplateSync(stagedRoot), /Template drift detected|ENOENT/)
+          } else {
+            const syncResult = await verifyTemplateSync(stagedRoot)
+            if (scenario.expectedSyncedPairs !== undefined) {
+              assert.equal(syncResult.checkedPairs, scenario.expectedSyncedPairs)
+            }
+          }
+
+          inspectedStage = true
+          throw new Error("stop after verifying restored candidate migration")
+        },
+      }),
+      /stop after verifying restored candidate migration/,
+    )
+    assert(inspectedStage, `${scenario.name}: restore never reached candidate-configured boundary`)
+    assert.equal(
+      await fingerprint(archiveAppDir),
+      archiveAppFingerprint,
+      `${scenario.name}: stored archive in .reinit/archives must remain immutable`,
+    )
+  }
 })

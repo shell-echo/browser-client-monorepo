@@ -1,0 +1,13 @@
+{
+  "name": "@browser-client/build-config",
+  "version": "0.0.0",
+  "private": true,
+  "type": "module",
+  "exports": {
+    "./next": "./src/next.mts",
+    "./vite": "./src/vite.mts"
+  },
+  "dependencies": {
+    "typescript": "catalog:tooling"
+  }
+}

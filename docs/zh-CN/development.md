@@ -77,7 +77,7 @@ reinit 保留这些源码、共享界面、后台路由和图标依赖。浏览�
 
 应用 `.env*` 参与缓存输入，真实值不提交 Git。Turbo 识别 `NEXT_PUBLIC_*` / `VITE_*`，未来影响构建的服务端变量加入 `build.env`。`APP_INSTANCE_ID`、`APP_DEV_PORT` 与 `EXTENSION_DEV_PORT` 透传给 `dev` 开发服务。
 
-reinit 重新连接共享预设和包依赖。项目托管 TypeScript 选项与 Oxlint 规则优先于模板，差异会报告；新增上游选项、继承、环境类型和 lint 覆盖继续保留。集成位于 `scripts/lib/tooling.mts`。共享规则改配置包，框架适配改工程脚本，应用生成配置中的直接覆盖会被重建。
+reinit 重新连接共享预设和包依赖。项目托管 TypeScript 选项与 Oxlint 规则优先于模板，差异会报告；新增上游选项、继承、环境类型和 lint 覆盖继续保留。工具链集成位于 `scripts/lib/tooling.mts`，Next.js / Vite / CRXJS 运行时构建适配逻辑维护在私有包 `@browser-client/build-config`（`packages/build-config`），框架配置生成与重建接线维护在 `scripts/lib/integrate.mts`。共享规则改配置包，运行时构建适配改 `packages/build-config`，生成配置接线改 `scripts/lib/integrate.mts`，应用生成配置中的直接覆盖会被重建。
 
 ## 工程脚本
 

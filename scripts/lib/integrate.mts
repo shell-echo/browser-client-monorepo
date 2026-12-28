@@ -64,6 +64,7 @@ export function mergeManifest(
     merged.dependencies["@browser-client/browser-agent"] = "workspace:*"
     merged.dependencies["@browser-client/extension-sdk"] = "workspace:*"
   }
+  merged.devDependencies["@browser-client/build-config"] = "workspace:*"
   merged.devDependencies["@browser-client/typescript-config"] = "workspace:*"
   merged.devDependencies[type === "web" ? "@browser-client/eslint-config" : "@browser-client/oxlint-config"] = "workspace:*"
   if (type === "web") {
@@ -274,7 +275,7 @@ function patchNextConfig(config: string, transpilePackages: readonly string[], f
   }
 
   const result =
-    'import { withVerificationResources } from "../../scripts/lib/verification-resources.mts";\nimport { resolve } from "node:path";\n' +
+    'import { withVerificationResources } from "@browser-client/build-config/next";\nimport { resolve } from "node:path";\n' +
     updated
   const outputCheck = ts.transpileModule(result, {
     fileName: filename,
@@ -342,9 +343,9 @@ export async function integrate(
     const extension = type === "extension"
     if (definition)
       config =
-        `import { applicationSettings, ${extension ? "crxWorkerUrlPlugin, " : ""}identityPlugin } from "../../scripts/lib/app-runtime.mts"\nconst application = applicationSettings(import.meta.url)\n` +
+        `import { applicationSettings, ${extension ? "crxWorkerUrlPlugin, " : ""}identityPlugin } from "@browser-client/build-config/vite"\nconst application = applicationSettings(import.meta.url)\n` +
         config
-    else if (extension) config = 'import { crxWorkerUrlPlugin } from "../../scripts/lib/app-runtime.mts"\n' + config
+    else if (extension) config = 'import { crxWorkerUrlPlugin } from "@browser-client/build-config/vite"\n' + config
     config = replaceRequired(
       config,
       "plugins: [react()]",

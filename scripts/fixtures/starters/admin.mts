@@ -1,8 +1,8 @@
 import type { Page, Locator, Request } from "playwright"
-import type { RouteAssertions, BrowserAssertions } from "./contracts.mts"
+import type { RouteAssertions, BrowserAssertions } from "../../lib/contracts.mts"
 import assert from "node:assert/strict"
 import { join } from "node:path"
-import { chooseTheme, verifyThemes } from "./theme-verification.mts"
+import { chooseTheme, verifyThemes } from "../../lib/theme-verification.mts"
 
 async function noHorizontalOverflow(page: Page) {
   assert(

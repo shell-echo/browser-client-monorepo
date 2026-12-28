@@ -3,6 +3,7 @@ import type { CommandHandle, BrowserConfig } from "./lib/contracts.mts"
 import type { MaintenanceReport } from "./lib/contracts.mts"
 import { toError } from "./lib/contracts.mts"
 import assert from "node:assert/strict"
+import { createServer } from "node:http"
 import { mkdir, readFile, readdir, writeFile } from "node:fs/promises"
 import { join, resolve } from "node:path"
 import { fileURLToPath } from "node:url"
@@ -15,6 +16,7 @@ import { chooseTheme, verifyThemes } from "./lib/theme-verification.mts"
 import { loadApplicationBrowserConfig, prepareHmrUpdate } from "./lib/browser-config.mts"
 import { assertTestPortAvailable, serverLogReady } from "./lib/test-ports.mts"
 import { verifyAccessibility, accessibilityCoverage } from "./lib/accessibility.mts"
+import { instrumentContentConnectProbe } from "./lib/extension-connect-probe.mts"
 
 const root = fileURLToPath(new URL("../", import.meta.url))
 const selected = selectApplications(await readApplications(root), process.argv[2])[0]
@@ -62,11 +64,12 @@ function passed(message: string) {
   console.log(`✓ ${message}`)
 }
 
-async function launch(directory: string, profile: string) {
+async function launch(directory: string, profile: string, options: { enableBfcache?: boolean } = {}) {
   const context = await phase(`Launch Chromium: ${profile}`, () =>
     chromium.launchPersistentContext(join(runDir, profile), {
       channel: "chromium",
       headless: true,
+      ...(options.enableBfcache ? { ignoreDefaultArgs: ["--disable-back-forward-cache"] } : {}),
       args: [`--disable-extensions-except=${directory}`, `--load-extension=${directory}`],
     }),
   )
@@ -149,6 +152,7 @@ try {
     ? resolveFixtureUrl(sourceConfig.extension.communicationOrigin, bridgePort)
     : undefined
   if (configuredFixture) await assertTestPortAvailable(Number(configuredFixture.url.port))
+  let connectProbeInstrumented = false
   await phase("Source copy", async () => {
     for (const name of await readdir(root)) {
       if (!ignored(name)) await copySource(join(root, name), join(workspace, name), { root })
@@ -163,6 +167,22 @@ try {
           ? rewriteLocalOriginPort(fixtureSource, configuredFixture.originalPort, bridgePort)
           : fixtureSource,
       )
+    }
+    if (sourceConfig.extension?.verifyConnections) {
+      // Install a disposable isolated-world connect probe only inside this temporary
+      // verification workspace via AST so real Chromium tests verify exact mount identity
+      // and Port creation counts without breaking expression positions in custom content scripts.
+      const contentPath = join(app, "src/content.ts")
+      if (await exists(contentPath)) {
+        const contentSource = await readFile(contentPath, "utf8")
+        const instrumented = instrumentContentConnectProbe(contentSource)
+        if (instrumented.instrumented) {
+          await writeFile(contentPath, instrumented.code)
+          connectProbeInstrumented = true
+        } else if (sourceConfig.extension.editorFixture) {
+          throw new Error(`Could not instrument disposable content.ts connect probe at ${contentPath}`)
+        }
+      }
     }
     if (configuredFixture && bridgePort !== undefined && Number(configuredFixture.originalPort) !== bridgePort) {
       const policyPath = join(app, "src/bridge-policy.ts")
@@ -356,53 +376,6 @@ try {
   passed(
     "Production extension loaded independently after stopping the dev server; background, popup, options and storage passed without external HTTP requests or runtime errors",
   )
-  if (config.extension.verifyConnections) {
-    const { url: fixtureUrl } = resolveFixtureUrl(config.extension.communicationOrigin, bridgePort)
-    const fixturePort = Number(fixtureUrl.port)
-    await assertTestPortAvailable(fixturePort)
-    const fixture = start(
-      process.execPath,
-      ["scripts/fixtures/extension-bridge.mts", String(fixturePort)],
-      "bridge-fixture.log",
-      {},
-      0,
-    )
-    try {
-      await until(async () => {
-        assert.equal(fixture.child.exitCode, null)
-        return (await fetch(fixtureUrl, { signal: AbortSignal.timeout(2000) })).ok
-      }, "Communication fixture ready")
-      await phase("Production unified SDK communication and worker recovery", () =>
-        config.extension.verifyConnections!({ context: context!, ...production, until, fixtureOrigin: fixtureUrl.origin }),
-      )
-      const allowedFixturePaths = [
-        "/",
-        "/editor",
-        "/agent",
-        "/fixture.js",
-        "/agent-fixture.js",
-        "/sdk/client.mts",
-        "/sdk/protocol.mts",
-        "/sdk/browser-agent.mts",
-        "/sdk/capabilities.mts",
-        "/sdk/editor.mts",
-        "/favicon.ico",
-      ]
-      assert(
-        network.every((value) => {
-          const url = new URL(value)
-          return url.origin === fixtureUrl.origin && allowedFixturePaths.includes(url.pathname)
-        }),
-        "Communication acceptance requested a non-fixture network resource",
-      )
-      assert.deepEqual(report.errors, [], "Communication runtime errors detected")
-      passed(
-        "Web consent, document routing, targeted state, revocation, navigation, worker restart and flood limits passed with the actual SDK",
-      )
-    } finally {
-      await fixture.stop()
-    }
-  }
   if (config.extension.verifyPreview) {
     server = start(
       "pnpm",
@@ -422,11 +395,204 @@ try {
       ),
     )
     const page = await context.newPage()
-    await page.goto(`http://127.0.0.1:${port}/`)
-    await verifyIdentity(page)
-    await phase("Browser preview settings", () => config.extension.verifyPreview!({ page, until, runDir }))
-    assert.deepEqual(report.errors, [], "Browser preview runtime errors detected")
-    passed("Ordinary browser popup / options preview, separate settings persistence and responsive layouts passed")
+    try {
+      await page.goto(`http://127.0.0.1:${port}/`)
+      await verifyIdentity(page)
+      await phase("Browser preview settings", () => config.extension.verifyPreview!({ page, until, runDir }))
+      assert.deepEqual(report.errors, [], "Browser preview runtime errors detected")
+      passed("Ordinary browser popup / options preview, separate settings persistence and responsive layouts passed")
+    } finally {
+      await page.close()
+      await server.stop()
+      server = undefined
+    }
+  }
+  if (config.extension.verifyConnections) {
+    await context.close()
+    context = undefined
+    // Launch a dedicated production communication profile with BFCache enabled so dev, HMR,
+    // production settings/themes/a11y, and ordinary preview retain Playwright's default args.
+    context = await launch(join(app, "dist"), "profile-communication", { enableBfcache: true })
+    runner.check()
+    const commNetwork: Array<{ method: string; url: string }> = []
+    context.on("request", (request) => {
+      if (/^https?:/.test(request.url())) commNetwork.push({ method: request.method(), url: request.url() })
+    })
+    const communication = await phase("Communication profile extension pages", async () => {
+      assert(context)
+      return await extensionPages(context)
+    })
+    const { url: fixtureUrl } = resolveFixtureUrl(config.extension.communicationOrigin, bridgePort)
+    const fixturePort = Number(fixtureUrl.port)
+    await assertTestPortAvailable(fixturePort)
+    const fixture = start(
+      process.execPath,
+      ["scripts/fixtures/extension-bridge.mts", String(fixturePort)],
+      "bridge-fixture.log",
+      {},
+      0,
+    )
+    const forbiddenDynamicPorts = new Set([3000, fixturePort])
+    const policyFilePath = join(app, "src/bridge-policy.ts")
+    if (await exists(policyFilePath)) {
+      const policyText = await readFile(policyFilePath, "utf8")
+      for (const match of policyText.matchAll(/https?:\/\/(?:127\.0\.0\.1|localhost):(\d+)/g)) {
+        forbiddenDynamicPorts.add(Number(match[1]))
+      }
+    }
+    const createDynamicServer = () =>
+      createServer((request, response) => {
+        let parsedUrl: URL
+        try {
+          parsedUrl = new URL(request.url ?? "/", "http://127.0.0.1")
+        } catch {
+          response.writeHead(400)
+          response.end("Bad request")
+          return
+        }
+        const path = parsedUrl.pathname
+        response.setHeader("Cache-Control", "public, max-age=60")
+        response.setHeader("Content-Security-Policy", "default-src 'self'; script-src 'self'; object-src 'none'")
+        if (path === "/bfcache") {
+          response.setHeader("Content-Type", "text/html; charset=utf-8")
+          response.end(
+            '<!doctype html><html lang="en"><head><meta charset="utf-8"><title>Dynamic BFCache fixture</title></head><body><main><h1>Dynamic BFCache fixture</h1><button id="bfcache-btn" type="button">Ping dynamic page</button></main><script type="module" src="/bfcache.js"></script></body></html>',
+          )
+          return
+        }
+        if (path === "/bfcache-away") {
+          response.setHeader("Content-Type", "text/html; charset=utf-8")
+          response.end(
+            '<!doctype html><html lang="en"><head><meta charset="utf-8"><title>Dynamic BFCache away</title></head><body><main><h1>Dynamic BFCache away</h1></main></body></html>',
+          )
+          return
+        }
+        if (path === "/bfcache.js") {
+          response.setHeader("Content-Type", "text/javascript; charset=utf-8")
+          response.end(
+            [
+              "window.__bfcacheTransitions = [];",
+              'window.addEventListener("pagehide", (event) => { window.__bfcacheTransitions.push({ type: "pagehide", persisted: Boolean(event.persisted), isTrusted: Boolean(event.isTrusted) }); });',
+              'window.addEventListener("pageshow", (event) => { window.__bfcacheTransitions.push({ type: "pageshow", persisted: Boolean(event.persisted), isTrusted: Boolean(event.isTrusted) }); });',
+            ].join("\n"),
+          )
+          return
+        }
+        if (path === "/favicon.ico") {
+          response.writeHead(204)
+          response.end()
+          return
+        }
+        response.writeHead(404)
+        response.end("Not found")
+      })
+    const bindDynamicServer = async (): Promise<{ server: ReturnType<typeof createServer>; origin: string }> => {
+      for (let attempt = 0; attempt < 10; attempt++) {
+        const candidate = createDynamicServer()
+        const portBound = await new Promise<number>((resolvePort, rejectPort) => {
+          candidate.once("error", rejectPort)
+          candidate.listen(0, "127.0.0.1", () => {
+            const address = candidate.address()
+            if (!address || typeof address === "string") {
+              rejectPort(new Error("Dynamic fixture server did not bind a TCP port"))
+              return
+            }
+            resolvePort(address.port)
+          })
+        })
+        if (!forbiddenDynamicPorts.has(portBound)) {
+          return { server: candidate, origin: `http://127.0.0.1:${portBound}` }
+        }
+        await new Promise<void>((resolveClose, rejectClose) =>
+          candidate.close((err) => (err ? rejectClose(err) : resolveClose())),
+        )
+      }
+      throw new Error("Unable to bind a dynamic BFCache fixture port distinct from static origins and port 3000")
+    }
+    let dynamicServer: ReturnType<typeof createServer> | undefined
+    let hasCommPrimaryError = false
+    let commPrimaryError: unknown
+    const commCleanupErrors: unknown[] = []
+    try {
+      await until(async () => {
+        assert.equal(fixture.child.exitCode, null)
+        return (await fetch(fixtureUrl, { signal: AbortSignal.timeout(2000) })).ok
+      }, "Communication fixture ready")
+      const boundDynamic = await bindDynamicServer()
+      dynamicServer = boundDynamic.server
+      const dynamicFixtureOrigin = boundDynamic.origin
+      await phase("Production unified SDK communication and worker recovery", () =>
+        config.extension.verifyConnections!({
+          context: context!,
+          ...communication,
+          until,
+          fixtureOrigin: fixtureUrl.origin,
+          dynamicFixtureOrigin,
+          expectConnectProbe: connectProbeInstrumented,
+          passed,
+        }),
+      )
+      const allowedFixturePaths = [
+        "/",
+        "/editor",
+        "/agent",
+        "/fixture.js",
+        "/agent-fixture.js",
+        "/sdk/client.mts",
+        "/sdk/protocol.mts",
+        "/sdk/browser-agent.mts",
+        "/sdk/capabilities.mts",
+        "/sdk/editor.mts",
+        "/favicon.ico",
+      ]
+      const allowedDynamicPaths = ["/bfcache", "/bfcache-away", "/bfcache.js", "/favicon.ico"]
+      assert(
+        commNetwork.every((entry) => {
+          if (entry.method !== "GET") return false
+          const url = new URL(entry.url)
+          if (url.origin === fixtureUrl.origin) {
+            if (!allowedFixturePaths.includes(url.pathname)) return false
+            return url.search === "" || (url.pathname === "/" && url.search === "?new-document=1")
+          }
+          if (url.origin === dynamicFixtureOrigin) {
+            return allowedDynamicPaths.includes(url.pathname) && url.search === ""
+          }
+          return false
+        }),
+        `Communication acceptance requested an unexpected network resource: ${JSON.stringify(commNetwork)}`,
+      )
+      assert.deepEqual(report.errors, [], "Communication runtime errors detected")
+      passed(
+        "Web consent, document routing, targeted state, revocation, navigation, worker restart and flood limits passed with the actual SDK",
+      )
+    } catch (caught) {
+      hasCommPrimaryError = true
+      commPrimaryError = caught
+    } finally {
+      if (dynamicServer) {
+        const closing = dynamicServer
+        try {
+          await new Promise<void>((resolveClose, rejectClose) =>
+            closing.close((err) => (err ? rejectClose(err) : resolveClose())),
+          )
+        } catch (caught) {
+          commCleanupErrors.push(caught)
+        }
+      }
+      try {
+        await fixture.stop()
+      } catch (caught) {
+        commCleanupErrors.push(caught)
+      }
+    }
+    if (hasCommPrimaryError && commCleanupErrors.length > 0) {
+      throw new AggregateError([commPrimaryError, ...commCleanupErrors], "Communication acceptance and cleanup both failed")
+    }
+    if (hasCommPrimaryError) throw commPrimaryError
+    if (commCleanupErrors.length === 1) throw commCleanupErrors[0]
+    if (commCleanupErrors.length > 1) {
+      throw new AggregateError(commCleanupErrors, "Multiple communication cleanup errors occurred")
+    }
   }
   assert.equal(await fingerprint(root), originalFingerprint, "Test changed the original workspace source")
   passed("Browser test only modified a temporary copy; original workspace source is unchanged")
