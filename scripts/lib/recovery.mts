@@ -1,6 +1,6 @@
 import assert from "node:assert/strict"
-import { readFile, lstat, rm, mkdir } from "node:fs/promises"
-import { randomUUID } from "node:crypto"
+import { readFile, lstat, rm, mkdir, rename } from "node:fs/promises"
+import { createHash, randomUUID } from "node:crypto"
 import { hostname } from "node:os"
 import { join, resolve } from "node:path"
 import { recoverPromotion, exists, writeAtomicJson, ensureRealDirectory, type PromotionJournal } from "./workspace.mts"
@@ -36,11 +36,153 @@ function pnpmInvocation(args: string[]): { command: string; args: string[] } {
   }
   return { command: "pnpm", args }
 }
+interface StaleClaimInfo {
+  pid: number
+  hostname: string
+  token: string | null
+  claimedAt: string | null
+}
+
+async function readStaleClaim(claimFile: string): Promise<StaleClaimInfo | null> {
+  const claimStat = await lstat(claimFile).catch((err) => {
+    if ((err as NodeJS.ErrnoException).code === "ENOENT") return null
+    throw err
+  })
+  if (!claimStat || !claimStat.isFile() || claimStat.isSymbolicLink()) return null
+  let parsed: unknown
+  try {
+    parsed = JSON.parse(await readFile(claimFile, "utf8"))
+  } catch {
+    return null
+  }
+  if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) return null
+  const record = parsed as Record<string, unknown>
+  if (
+    typeof record.hostname !== "string" ||
+    record.hostname !== hostname() ||
+    typeof record.pid !== "number" ||
+    !Number.isSafeInteger(record.pid) ||
+    record.pid <= 1
+  )
+    return null
+  if (processOrGroupExists(record.pid, false)) return null
+  return {
+    pid: record.pid,
+    hostname: record.hostname,
+    token: typeof record.token === "string" && record.token.length > 0 ? record.token : null,
+    claimedAt: typeof record.claimedAt === "string" && record.claimedAt.length > 0 ? record.claimedAt : null,
+  }
+}
+
+function staleClaimSignature(generation: string, info: StaleClaimInfo): string {
+  return JSON.stringify([generation, info.pid, info.hostname, info.token, info.claimedAt])
+}
+
+async function acquireRecoveryClaim(
+  lock: string,
+  owner: Record<string, unknown>,
+  hooks: { claimBoundary?: (name: "after-claim-mkdir" | "after-stale-inspect") => void | Promise<void> } = {},
+) {
+  const generation = owner.recoveryGeneration === undefined ? "initial" : owner.recoveryGeneration
+  assert(typeof generation === "string" && /^[a-z0-9-]{1,80}$/.test(generation), "Invalid recovery owner generation")
+  const claim = join(lock, `recovery-${generation}`)
+  const myToken = randomUUID()
+
+  const tryCreate = async () => {
+    await mkdir(claim, { mode: 0o700 })
+    await hooks.claimBoundary?.("after-claim-mkdir")
+    await writeAtomicJson(join(claim, "claim.json"), {
+      pid: process.pid,
+      hostname: hostname(),
+      token: myToken,
+      claimedAt: new Date().toISOString(),
+    })
+  }
+
+  try {
+    await tryCreate()
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code !== "EEXIST") {
+      throw new Error(`Recovery owner generation is already claimed or cannot be acquired; inspect ${claim} before retrying`, {
+        cause: error,
+      })
+    }
+    const stat = await lstat(claim).catch(() => null)
+    if (!stat || stat.isSymbolicLink() || !stat.isDirectory()) {
+      throw new Error(`Recovery owner generation is already claimed or cannot be acquired; inspect ${claim} before retrying`, {
+        cause: error,
+      })
+    }
+    // Fail closed if claim.json is missing, unreadable, belongs to another host, or is held by a live process.
+    // Never reclaim empty claim directories by age heuristic because a live claimant may pause after mkdir(claim).
+    const claimFile = join(claim, "claim.json")
+    const stale = await readStaleClaim(claimFile)
+    if (!stale) {
+      throw new Error(`Recovery owner generation is already claimed or cannot be acquired; inspect ${claim} before retrying`, {
+        cause: error,
+      })
+    }
+    const expectedSig = staleClaimSignature(generation, stale)
+    const staleHash = createHash("sha256").update(expectedSig).digest("hex").slice(0, 24)
+    await hooks.claimBoundary?.("after-stale-inspect")
+
+    // Elect at most one reclaimer for this exact stale claim instance via an atomic per-instance guard directory.
+    const reclaimGuard = join(lock, `.reclaim-${generation}-${staleHash}`)
+    try {
+      await mkdir(reclaimGuard, { mode: 0o700 })
+    } catch (guardError) {
+      throw new Error(`Recovery owner generation is already claimed or cannot be acquired; inspect ${claim} before retrying`, {
+        cause: guardError,
+      })
+    }
+
+    // Re-verify that claim.json still represents the exact stale holder we won the guard for and owner has not moved on.
+    const currentStale = await readStaleClaim(claimFile)
+    if (!currentStale || staleClaimSignature(generation, currentStale) !== expectedSig) {
+      throw new Error(`Recovery owner generation is already claimed or cannot be acquired; inspect ${claim} before retrying`, {
+        cause: error,
+      })
+    }
+    assert.deepEqual(
+      JSON.parse(await readFile(join(lock, "owner.json"), "utf8")),
+      owner,
+      "Recovery owner changed before its claim was acquired",
+    )
+    const retired = join(lock, `.stale-recovery-${generation}-${process.pid}-${randomUUID()}`)
+    try {
+      await rename(claim, retired)
+    } catch (renameError) {
+      throw new Error(`Recovery owner generation is already claimed or cannot be acquired; inspect ${claim} before retrying`, {
+        cause: renameError,
+      })
+    }
+    await rm(retired, { recursive: true, force: true }).catch(() => undefined)
+    try {
+      await tryCreate()
+    } catch (retryError) {
+      throw new Error(`Recovery owner generation is already claimed or cannot be acquired; inspect ${claim} before retrying`, {
+        cause: retryError,
+      })
+    }
+  }
+
+  const finalClaim = JSON.parse(await readFile(join(claim, "claim.json"), "utf8")) as { token?: unknown }
+  assert.equal(finalClaim.token, myToken, "Recovery claim was superseded before acquisition completed")
+  assert.deepEqual(
+    JSON.parse(await readFile(join(lock, "owner.json"), "utf8")),
+    owner,
+    "Recovery owner changed before its claim was acquired",
+  )
+}
+
 export async function recoverMaintenance(
   root: string,
   id: string,
   apply: boolean,
-  hooks: { boundary?: (name: string) => void | Promise<void> } = {},
+  hooks: {
+    boundary?: (name: string) => void | Promise<void>
+    claimBoundary?: (name: "after-claim-mkdir" | "after-stale-inspect") => void | Promise<void>
+  } = {},
 ) {
   assert(/^[a-z0-9-]{1,100}$/.test(id), "Invalid recovery identifier")
   const state = join(root, ".reinit"),
@@ -60,26 +202,7 @@ export async function recoverMaintenance(
     }
     assert(!processOrGroupExists(owner.pid, false), "The cleanup owner is still running")
     await hooks.boundary?.("before-claim")
-    const generation = owner.recoveryGeneration === undefined ? "initial" : owner.recoveryGeneration
-    assert(typeof generation === "string" && /^[a-z0-9-]{1,80}$/.test(generation), "Invalid recovery owner generation")
-    const claim = join(lock, `recovery-${generation}`)
-    try {
-      await mkdir(claim, { mode: 0o700 })
-      await writeAtomicJson(join(claim, "claim.json"), {
-        pid: process.pid,
-        hostname: hostname(),
-        claimedAt: new Date().toISOString(),
-      })
-    } catch (error) {
-      throw new Error(`Recovery owner generation is already claimed or cannot be acquired; inspect ${claim} before retrying`, {
-        cause: error,
-      })
-    }
-    assert.deepEqual(
-      JSON.parse(await readFile(join(lock, "owner.json"), "utf8")),
-      owner,
-      "Recovery owner changed before its claim was acquired",
-    )
+    await acquireRecoveryClaim(lock, owner, hooks)
     await writeAtomicJson(join(lock, "owner.json"), {
       ...owner,
       pid: process.pid,
@@ -129,26 +252,7 @@ export async function recoverMaintenance(
     }
   }
   await hooks.boundary?.("before-claim")
-  const generation = owner.recoveryGeneration === undefined ? "initial" : owner.recoveryGeneration
-  assert(typeof generation === "string" && /^[a-z0-9-]{1,80}$/.test(generation), "Invalid recovery owner generation")
-  const claim = join(lock, `recovery-${generation}`)
-  try {
-    await mkdir(claim, { mode: 0o700 })
-    await writeAtomicJson(join(claim, "claim.json"), {
-      pid: process.pid,
-      hostname: hostname(),
-      claimedAt: new Date().toISOString(),
-    })
-  } catch (error) {
-    throw new Error(`Recovery owner generation is already claimed or cannot be acquired; inspect ${claim} before retrying`, {
-      cause: error,
-    })
-  }
-  assert.deepEqual(
-    JSON.parse(await readFile(join(lock, "owner.json"), "utf8")),
-    owner,
-    "Recovery owner changed before its claim was acquired",
-  )
+  await acquireRecoveryClaim(lock, owner, hooks)
   const scopesDir = join(state, "scopes")
   await ensureRealDirectory(scopesDir)
   const scope = createCommandScope(process.env, scopesDir)

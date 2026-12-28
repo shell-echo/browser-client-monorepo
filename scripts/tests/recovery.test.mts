@@ -464,3 +464,132 @@ test("stale cleanup lock can be previewed and released through standard recovery
   await recoverMaintenance(root, id, true)
   await assert.rejects(readFile(join(lock, "owner.json")), /ENOENT/)
 })
+
+test("recovery reclaims a stale claim left by a crashed claimant on the same host while rejecting foreign/live claims (E-03)", async (t) => {
+  const root = await realpath(await mkdtemp(join(tmpdir(), "browser-client-stale-claim-")))
+  t.after(() => rm(root, { recursive: true, force: true }))
+  const id = "cleanup-stale-claim"
+  const lock = join(root, ".reinit/lock")
+  const claim = join(lock, "recovery-initial")
+  await mkdir(claim, { recursive: true })
+
+  const child = spawn(process.execPath, ["-e", ""], { stdio: "ignore" })
+  assert(child.pid)
+  const deadPid = child.pid
+  await new Promise<void>((resolve, reject) => {
+    child.once("error", reject)
+    child.once("close", () => resolve())
+  })
+
+  await writeFile(join(lock, "owner.json"), JSON.stringify({ id, pid: deadPid, operation: "cleanup", version: 1 }))
+
+  // 1. Claim from a different host is rejected fail-closed.
+  await writeFile(
+    join(claim, "claim.json"),
+    JSON.stringify({ pid: deadPid, hostname: "other-host.invalid", claimedAt: new Date().toISOString() }),
+  )
+  await assert.rejects(recoverMaintenance(root, id, true), /already claimed/)
+
+  // 2. Claim from a live PID on this host is rejected fail-closed.
+  const { hostname } = await import("node:os")
+  await writeFile(
+    join(claim, "claim.json"),
+    JSON.stringify({ pid: process.pid, hostname: hostname(), claimedAt: new Date().toISOString() }),
+  )
+  await assert.rejects(recoverMaintenance(root, id, true), /already claimed/)
+
+  // 3. Claim from a provably dead PID on this host is safely reclaimed and recovery completes.
+  await writeFile(
+    join(claim, "claim.json"),
+    JSON.stringify({ pid: deadPid, hostname: hostname(), claimedAt: new Date().toISOString() }),
+  )
+  await recoverMaintenance(root, id, true)
+  await assert.rejects(readFile(join(lock, "owner.json")), /ENOENT/)
+})
+
+test("two concurrent reclaimers racing on the same stale claim elect strictly one winner (M-01)", async (t) => {
+  const root = await realpath(await mkdtemp(join(tmpdir(), "browser-client-stale-race-")))
+  t.after(() => rm(root, { recursive: true, force: true }))
+  const id = "cleanup-stale-race"
+  const lock = join(root, ".reinit/lock")
+  const claim = join(lock, "recovery-initial")
+  await mkdir(claim, { recursive: true })
+
+  const child = spawn(process.execPath, ["-e", ""], { stdio: "ignore" })
+  assert(child.pid)
+  const deadPid = child.pid
+  await new Promise<void>((resolve, reject) => {
+    child.once("error", reject)
+    child.once("close", () => resolve())
+  })
+
+  const { hostname } = await import("node:os")
+  await writeFile(join(lock, "owner.json"), JSON.stringify({ id, pid: deadPid, operation: "cleanup", version: 1 }))
+  await writeFile(
+    join(claim, "claim.json"),
+    JSON.stringify({ pid: deadPid, hostname: hostname(), token: "dead-token-1", claimedAt: new Date().toISOString() }),
+  )
+
+  let arrived = 0
+  let releaseBoth!: () => void
+  const barrier = new Promise<void>((resolve) => {
+    releaseBoth = resolve
+  })
+  const waitBarrier = async (name: string) => {
+    if (name !== "after-stale-inspect") return
+    arrived++
+    if (arrived === 2) releaseBoth()
+    await barrier
+  }
+
+  const results = await Promise.allSettled([
+    recoverMaintenance(root, id, true, { claimBoundary: waitBarrier }),
+    recoverMaintenance(root, id, true, { claimBoundary: waitBarrier }),
+  ])
+  assert.equal(arrived, 2)
+  assert.equal(results.filter((r) => r.status === "fulfilled").length, 1)
+  assert.equal(results.filter((r) => r.status === "rejected").length, 1)
+  await assert.rejects(readFile(join(lock, "owner.json")), /ENOENT/)
+})
+
+test("live claimant paused after mkdir(claim) before writing claim.json is never evicted (M-01)", async (t) => {
+  const root = await realpath(await mkdtemp(join(tmpdir(), "browser-client-empty-claim-")))
+  t.after(() => rm(root, { recursive: true, force: true }))
+  const id = "cleanup-live-pause"
+  const lock = join(root, ".reinit/lock")
+  await mkdir(lock, { recursive: true })
+
+  const child = spawn(process.execPath, ["-e", ""], { stdio: "ignore" })
+  assert(child.pid)
+  const deadPid = child.pid
+  await new Promise<void>((resolve, reject) => {
+    child.once("error", reject)
+    child.once("close", () => resolve())
+  })
+  await writeFile(join(lock, "owner.json"), JSON.stringify({ id, pid: deadPid, operation: "cleanup", version: 1 }))
+
+  let enteredMkdir!: () => void
+  const mkdirReached = new Promise<void>((resolve) => {
+    enteredMkdir = resolve
+  })
+  let resumeFirst!: () => void
+  const firstCanContinue = new Promise<void>((resolve) => {
+    resumeFirst = resolve
+  })
+
+  const first = recoverMaintenance(root, id, true, {
+    claimBoundary: async (name) => {
+      if (name === "after-claim-mkdir") {
+        enteredMkdir()
+        await firstCanContinue
+      }
+    },
+  })
+
+  await mkdirReached
+  // Second contender sees empty recovery-initial dir and MUST fail closed.
+  await assert.rejects(recoverMaintenance(root, id, true), /already claimed/)
+  resumeFirst()
+  await first
+  await assert.rejects(readFile(join(lock, "owner.json")), /ENOENT/)
+})
