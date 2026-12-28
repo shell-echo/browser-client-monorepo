@@ -1,11 +1,18 @@
 export {
   browserActionLimits,
+  browserAgentAuthorizationModels,
   browserAgentCapabilities,
   browserAgentDescriptor,
+  BrowserAgentError,
+  browserAgentErrorCodes,
+  browserAgentErrorLimits,
   browserNativeLimits,
   browserOriginMatchPattern,
   browserSnapshotLimits,
   browserTabsLimits,
+  extractBrowserAgentError,
+  formatSafeErrorSummary,
+  isBrowserAgentErrorCode,
   isBrowserClickCoordinate,
   isBrowserDynamicOrigin,
   isBrowserElementRef,
@@ -18,10 +25,14 @@ export {
   isBrowserTabId,
   isBrowserWaitCondition,
   isBrowserWaitTimeoutMs,
+  readBrowserAgentError,
+  sanitizeBrowserAgentErrorMessage,
 } from "./capabilities.mts"
 export type {
+  BrowserAgentAuthorizationModels,
   BrowserAgentCapability,
   BrowserAgentDescriptor,
+  BrowserAgentErrorCode,
   BrowserAgentTransport,
   BrowserControlPauseResult,
   BrowserControlRevokeAllResult,
@@ -41,6 +52,7 @@ export type {
   InteractiveElementBounds,
   InteractiveElementSnapshot,
   PageInteractiveSnapshot,
+  SafeBrowserAgentErrorSummary,
 } from "./capabilities.mts"
 export * from "./editor.mts"
 export {

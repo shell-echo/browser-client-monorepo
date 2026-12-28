@@ -80,9 +80,15 @@ test("public Agent descriptor stays independent from the template UI", () => {
     ],
     transports: ["chrome-port", "native-messaging"],
     authorization: "document-scoped",
+    authorizationModels: {
+      web: "document-scoped",
+      native: "host-capability-scoped",
+      ui: "extension-management",
+    },
   })
   assert.equal(Object.isFrozen(browserAgentDescriptor.capabilities), true)
   assert.equal(Object.isFrozen(browserAgentDescriptor.transports), true)
+  assert.equal(Object.isFrozen(browserAgentDescriptor.authorizationModels), true)
 })
 
 test("public capability package keeps a stable workspace export boundary", async () => {

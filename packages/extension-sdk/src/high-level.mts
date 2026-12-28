@@ -1,4 +1,3 @@
-import { BrowserAgentToolError } from "@browser-client/browser-agent"
 import type {
   EditorContent,
   EditorReference,
@@ -8,7 +7,7 @@ import type {
 } from "@browser-client/browser-agent"
 import { BridgeError, createClient } from "./client.mts"
 import type { BridgeClient, ClientOptions } from "./client.mts"
-import { editorMethod, editorWriteMethod } from "./protocol.mts"
+import { editorMethod, editorWriteMethod, readBridgeError } from "./protocol.mts"
 import type { Capability, Json, Method, Methods } from "./protocol.mts"
 
 export type BridgeErrorCategory =
@@ -55,7 +54,15 @@ const MUTATING_CONTROL_METHODS = new Set<Method>([
   "control.pause",
   "control.revokeAll",
 ])
-const AMBIGUOUS_OUTCOME_CODES = new Set(["EDITOR_RESULT_UNKNOWN", "TIMEOUT", "CANCELLED", "DISCONNECTED", "CLOSED", "PROTOCOL"])
+const AMBIGUOUS_OUTCOME_CODES = new Set([
+  "EDITOR_RESULT_UNKNOWN",
+  "UNKNOWN",
+  "TIMEOUT",
+  "CANCELLED",
+  "DISCONNECTED",
+  "CLOSED",
+  "PROTOCOL",
+])
 const MAX_TIMEOUT_MS = 2_147_483_647
 
 function normalizeTimeoutMs(timeoutMs: number | undefined): number | undefined {
@@ -66,27 +73,18 @@ function normalizeTimeoutMs(timeoutMs: number | undefined): number | undefined {
 }
 
 export function classifyBridgeError(error: unknown, context: BridgeErrorContext = {}): ClassifiedBridgeError {
-  if (error instanceof BrowserAgentToolError) {
-    return {
-      category: "input",
-      code: error.code,
-      message: error.message,
-      retryable: false,
-      requiresReread: false,
-      requiresApproval: false,
-    }
-  }
-  if (!(error instanceof BridgeError)) {
+  const structured = readBridgeError(error)
+  if (!structured) {
     return {
       category: "unknown",
       code: "UNKNOWN",
-      message: error instanceof Error ? error.message : String(error),
+      message: "Unknown error",
       retryable: false,
       requiresReread: false,
       requiresApproval: false,
     }
   }
-  const { code, message } = error
+  const { code, message } = structured
   const isEditorWrite =
     context.operation === "write" ||
     (context.method !== undefined && editorMethod(context.method) && editorWriteMethod(context.method))
@@ -163,6 +161,7 @@ export function classifyBridgeError(error: unknown, context: BridgeErrorContext 
         requiresApproval: false,
       }
     case "INVALID_INPUT":
+    case "UNKNOWN_TOOL":
     case "PROTOCOL":
     case "PAYLOAD_TOO_LARGE":
     case "CONFIGURATION":
@@ -453,7 +452,7 @@ export function createBrowserAgentClient(source: ClientOptions | BridgeClient) {
         if (settled) stopSubscription()
         else if (expectedRequestId) checkStatus()
       } catch (error) {
-        finish(undefined, error instanceof Error ? error : new BridgeError("CLOSED", "Subscription is unavailable"))
+        finish(undefined, readBridgeError(error) ? (error as Error) : new BridgeError("CLOSED", "Subscription is unavailable"))
       }
     })
 

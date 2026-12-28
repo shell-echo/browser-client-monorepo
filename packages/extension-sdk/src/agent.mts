@@ -1,5 +1,4 @@
 import {
-  boundedJson,
   BridgeError,
   decodeAction,
   decodeActionResult,
@@ -10,8 +9,10 @@ import {
   decodePage,
   decodeWaitCondition,
   decodeWaitResult,
+  extractBridgeError,
   identifier,
   record,
+  snapshotBoundedJson,
   VERSION,
 } from "./protocol.mts"
 import { isBrowserMaxElements } from "@browser-client/browser-agent"
@@ -53,23 +54,42 @@ export function attachPageAgent(port: Port, value: PageAgentHandlers | (() => Pa
   }
   const sendError = (id: string, reason: unknown) => {
     try {
-      const error = reason instanceof BridgeError ? reason : new BridgeError("ACTION_FAILED", "Page action failed")
-      port.postMessage({
+      const safe = extractBridgeError(reason, "ACTION_FAILED", "Page action failed")
+      const snap = snapshotBoundedJson({
         v: VERSION,
         kind: "agent.error",
         id,
-        code: error.code,
-        message: error.message.slice(0, 256),
+        code: safe.code,
+        message: safe.message,
       })
+      if (!snap.ok) {
+        disconnect()
+        return
+      }
+      port.postMessage(snap.value)
     } catch {
       disconnect()
     }
   }
-  const receive = (value: unknown) => {
-    if (!record(value) || !boundedJson(value) || value.v !== VERSION || !identifier(value.id)) {
+  const sendResult = (id: string, value: unknown) => {
+    const snap = snapshotBoundedJson({ v: VERSION, kind: "agent.result", id, value })
+    if (!snap.ok) {
+      sendError(id, new BridgeError("PAYLOAD_TOO_LARGE", "Page response exceeds bridge limits"))
+      return
+    }
+    try {
+      port.postMessage(snap.value)
+    } catch {
+      disconnect()
+    }
+  }
+  const receive = (raw: unknown) => {
+    const snap = snapshotBoundedJson(raw)
+    if (!snap.ok || !record(snap.value) || snap.value.v !== VERSION || !identifier(snap.value.id)) {
       disconnect()
       return
     }
+    const value = snap.value
     const id = value.id as string
     if (value.kind === "agent.cancel") {
       if (!Object.keys(value).every((key) => ["v", "kind", "id"].includes(key))) {
@@ -85,27 +105,34 @@ export function attachPageAgent(port: Port, value: PageAgentHandlers | (() => Pa
         return
       }
       try {
-        port.postMessage({
-          v: VERSION,
-          kind: "agent.result",
-          id,
-          value: decodeEditorIdentity(handlers.editorIdentity?.() ?? null),
-        })
+        sendResult(id, decodeEditorIdentity(handlers.editorIdentity?.() ?? null))
       } catch (reason) {
         sendError(id, reason)
       }
       return
     }
     if (value.kind === "agent.editor.commit") {
-      if (!Object.keys(value).every((key) => ["v", "kind", "id", "operation"].includes(key))) {
+      if (
+        !Object.keys(value).every((key) => ["v", "kind", "id", "operation"].includes(key)) ||
+        !Object.hasOwn(value, "operation")
+      ) {
         disconnect()
         return
       }
+      let operation: EditorCommitOperation
       try {
-        if (!handlers.editorCommit) throw new BridgeError("UNSUPPORTED", "Editor commit is unavailable")
-        const operation = decodeEditorCommit(value.operation)
+        operation = decodeEditorCommit(value.operation)
+      } catch {
+        disconnect()
+        return
+      }
+      if (!handlers.editorCommit) {
+        sendError(id, new BridgeError("UNSUPPORTED", "Editor commit is unavailable"))
+        return
+      }
+      try {
         const result = decodeEditorResult(operation.method, handlers.editorCommit(operation))
-        port.postMessage({ v: VERSION, kind: "agent.result", id, value: result })
+        sendResult(id, result)
       } catch (reason) {
         sendError(id, reason)
       }
@@ -117,23 +144,23 @@ export function attachPageAgent(port: Port, value: PageAgentHandlers | (() => Pa
         return
       }
       try {
-        port.postMessage({ v: VERSION, kind: "agent.result", id: value.id, value: decodePage(handlers.read()) })
+        sendResult(id, decodePage(handlers.read()))
       } catch {
         disconnect()
       }
       return
     }
     if (value.kind === "agent.observe") {
-      if (!handlers.observe) {
-        sendError(id, new BridgeError("UNSUPPORTED", "Page observation is unavailable"))
-        return
-      }
       if (
         !Object.keys(value).every((key) => ["v", "kind", "id", "includeSnapshot", "maxElements"].includes(key)) ||
         (value.includeSnapshot !== undefined && typeof value.includeSnapshot !== "boolean") ||
         (value.maxElements !== undefined && !isBrowserMaxElements(value.maxElements))
       ) {
         disconnect()
+        return
+      }
+      if (!handlers.observe) {
+        sendError(id, new BridgeError("UNSUPPORTED", "Page observation is unavailable"))
         return
       }
       const observeOptions: PageObserveOptions | undefined =
@@ -152,7 +179,7 @@ export function attachPageAgent(port: Port, value: PageAgentHandlers | (() => Pa
         })
         .then((observation) => {
           if (controller.signal.aborted) return
-          port.postMessage({ v: VERSION, kind: "agent.result", id, value: decodeAgentObservation(observation) })
+          sendResult(id, decodeAgentObservation(observation))
         })
         .catch((reason) => {
           if (!controller.signal.aborted) sendError(id, reason)
@@ -161,9 +188,11 @@ export function attachPageAgent(port: Port, value: PageAgentHandlers | (() => Pa
       return
     }
     if (value.kind === "agent.wait") {
-      if (!Object.keys(value).every((key) => ["v", "kind", "id", "condition"].includes(key)) || !handlers.wait) {
-        if (!handlers.wait) sendError(id, new BridgeError("UNSUPPORTED", "Page wait is unavailable"))
-        else disconnect()
+      if (
+        !Object.keys(value).every((key) => ["v", "kind", "id", "condition"].includes(key)) ||
+        !Object.hasOwn(value, "condition")
+      ) {
+        disconnect()
         return
       }
       let condition: BrowserWaitCondition
@@ -171,6 +200,10 @@ export function attachPageAgent(port: Port, value: PageAgentHandlers | (() => Pa
         condition = decodeWaitCondition(value.condition)
       } catch {
         disconnect()
+        return
+      }
+      if (!handlers.wait) {
+        sendError(id, new BridgeError("UNSUPPORTED", "Page wait is unavailable"))
         return
       }
       const controller = new AbortController()
@@ -182,7 +215,7 @@ export function attachPageAgent(port: Port, value: PageAgentHandlers | (() => Pa
         })
         .then((result) => {
           if (controller.signal.aborted) return
-          port.postMessage({ v: VERSION, kind: "agent.result", id, value: decodeWaitResult(result) })
+          sendResult(id, decodeWaitResult(result))
         })
         .catch((reason) => {
           if (!controller.signal.aborted) sendError(id, reason)
@@ -191,9 +224,8 @@ export function attachPageAgent(port: Port, value: PageAgentHandlers | (() => Pa
       return
     }
     if (value.kind === "agent.action") {
-      if (!Object.keys(value).every((key) => ["v", "kind", "id", "action"].includes(key)) || !handlers.action) {
-        if (!handlers.action) sendError(id, new BridgeError("UNSUPPORTED", "Page actions are unavailable"))
-        else disconnect()
+      if (!Object.keys(value).every((key) => ["v", "kind", "id", "action"].includes(key)) || !Object.hasOwn(value, "action")) {
+        disconnect()
         return
       }
       let action: PageAction
@@ -201,6 +233,10 @@ export function attachPageAgent(port: Port, value: PageAgentHandlers | (() => Pa
         action = decodeAction(value.action)
       } catch {
         disconnect()
+        return
+      }
+      if (!handlers.action) {
+        sendError(id, new BridgeError("UNSUPPORTED", "Page actions are unavailable"))
         return
       }
       const controller = new AbortController()
@@ -212,7 +248,7 @@ export function attachPageAgent(port: Port, value: PageAgentHandlers | (() => Pa
         })
         .then((result) => {
           if (controller.signal.aborted) return
-          port.postMessage({ v: VERSION, kind: "agent.result", id, value: decodeActionResult(result) })
+          sendResult(id, decodeActionResult(result))
         })
         .catch((reason) => {
           if (!controller.signal.aborted) sendError(id, reason)

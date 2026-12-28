@@ -1,6 +1,6 @@
 import assert from "node:assert/strict"
 import { test } from "node:test"
-import { readSidebarState, writeSidebarState } from "../../packages/ui/src/lib/sidebar-state.ts"
+import { readSidebarState, sidebarCookieName, writeSidebarState } from "../../packages/ui/src/lib/sidebar-state.ts"
 
 function cookieDocument(t: import("node:test").TestContext, descriptor: PropertyDescriptor) {
   const previous = Object.getOwnPropertyDescriptor(globalThis, "document")
@@ -84,4 +84,44 @@ test("two application namespaces keep cookie preferences separate and only migra
   assert.equal(readSidebarState(), false)
   assert.equal(values.get("sidebar_state_migrated"), "false")
   assert.equal(values.get("sidebar_state_second"), "true")
+})
+
+test("sidebarCookieName emits a once-only dev warning on localhost when data-app-namespace is missing (U-02)", (t) => {
+  const previousLocation = Object.getOwnPropertyDescriptor(globalThis, "location")
+  const originalWarn = console.warn
+  const warnings: string[] = []
+  console.warn = (...args: unknown[]) => {
+    warnings.push(args.map(String).join(" "))
+  }
+  t.after(() => {
+    console.warn = originalWarn
+    if (previousLocation) Object.defineProperty(globalThis, "location", previousLocation)
+    else Reflect.deleteProperty(globalThis, "location")
+  })
+
+  // Silent on non-localhost.
+  Object.defineProperty(globalThis, "location", { configurable: true, value: { hostname: "admin.example.com" } })
+  cookieDocument(t, { get: () => "" })
+  Object.defineProperty(globalThis.document, "documentElement", { configurable: true, value: { dataset: {} } })
+  assert.equal(sidebarCookieName(), "sidebar_state")
+  assert.equal(warnings.length, 0)
+
+  // Silent on localhost when namespace is present.
+  Object.defineProperty(globalThis, "location", { configurable: true, value: { hostname: "127.0.0.1" } })
+  Object.defineProperty(globalThis.document, "documentElement", {
+    configurable: true,
+    value: { dataset: { appNamespace: "admin" } },
+  })
+  assert.equal(sidebarCookieName(), "sidebar_state_admin")
+  assert.equal(warnings.length, 0)
+
+  // Warns once on localhost when namespace is missing or whitespace-only.
+  Object.defineProperty(globalThis.document, "documentElement", {
+    configurable: true,
+    value: { dataset: { appNamespace: "  " } },
+  })
+  assert.equal(sidebarCookieName(), "sidebar_state")
+  assert.equal(sidebarCookieName(), "sidebar_state")
+  assert.equal(warnings.length, 1)
+  assert.match(warnings[0]!, /data-app-namespace/)
 })

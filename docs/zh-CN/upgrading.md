@@ -81,7 +81,7 @@ pnpm test
 pnpm sdk:pack --out dist/sdk --tag sdk-v0.1.0 --git-sha "$(git rev-parse HEAD)"
 ```
 
-`pnpm sdk:pack` 会先清理两个包的 `dist/`、重新编译 `.mjs` 和 `.d.mts`、校验压缩包文件白名单、生成 `release-manifest.json` 和 `SHA256SUMS.txt`，并在隔离的离线 pnpm 消费者目录中执行真实 `pnpm install --offline --ignore-scripts`、冻结锁文件重装、纯 Node ESM 冒烟测试，以及覆盖全部 12 个公开导出入口的严格 `tsc --noEmit`（`skipLibCheck: false`）。
+`pnpm sdk:pack` 会先清理两个包的 `dist/`、重新编译 `.mjs` 和 `.d.mts`、校验压缩包文件白名单、生成 `release-manifest.json` 和 `SHA256SUMS.txt`，并在隔离的离线 pnpm 消费者目录中执行真实 `pnpm install --offline --ignore-scripts`、冻结锁文件重装、带精确能力/工具/错误码集合断言的纯 Node ESM 冒烟测试，以及覆盖全部 13 个公开导出入口的四种严格 `tsc --noEmit`（`skipLibCheck: false`，涵盖 `NodeNext` + DOM、极简 `NodeNext`、真实 `@types/node` 的 `NodeNext` 与 `Bundler` + DOM）。
 
 ## 模式 B：升级模板派生仓库
 

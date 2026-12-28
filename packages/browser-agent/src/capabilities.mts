@@ -26,19 +26,240 @@ export type BrowserAgentCapability = (typeof browserAgentCapabilities)[number]
 
 export type BrowserAgentTransport = "chrome-port" | "native-messaging"
 
+export interface BrowserAgentAuthorizationModels {
+  readonly web: "document-scoped"
+  readonly native: "host-capability-scoped"
+  readonly ui: "extension-management"
+}
+
+export const browserAgentAuthorizationModels: BrowserAgentAuthorizationModels = Object.freeze({
+  web: "document-scoped",
+  native: "host-capability-scoped",
+  ui: "extension-management",
+})
+
 export interface BrowserAgentDescriptor {
   apiVersion: 1
   capabilities: readonly BrowserAgentCapability[]
   transports: readonly BrowserAgentTransport[]
+  /** Legacy v1 summary for external Web page connections. See `authorizationModels` for per-context semantics. */
   authorization: "document-scoped"
+  /** Per-context authorization models (optional on the v1 interface for backward compatibility; always populated on `browserAgentDescriptor`). */
+  authorizationModels?: BrowserAgentAuthorizationModels
 }
 
-export const browserAgentDescriptor: BrowserAgentDescriptor = Object.freeze({
+export const browserAgentDescriptor: BrowserAgentDescriptor & {
+  readonly authorizationModels: BrowserAgentAuthorizationModels
+} = Object.freeze({
   apiVersion: 1,
   capabilities: browserAgentCapabilities,
   transports: Object.freeze(["chrome-port", "native-messaging"] as const),
   authorization: "document-scoped",
+  authorizationModels: browserAgentAuthorizationModels,
 })
+
+/**
+ * Canonical machine-readable error codes emitted by Browser Agent tool
+ * adapters, protocol validators, page agents, and extension brokers.
+ */
+export const browserAgentErrorCodes = Object.freeze([
+  "ACTION_FAILED",
+  "ADAPTER_NOT_FOUND",
+  "ADAPTER_VERSION_UNSUPPORTED",
+  "BUSY",
+  "CANCELLED",
+  "CLOSED",
+  "CONFIGURATION",
+  "CONFIRMATION_REQUIRED",
+  "DISCONNECTED",
+  "DOCUMENT_CHANGED",
+  "DUPLICATE",
+  "EDITOR_NOT_READY",
+  "EDITOR_RESULT_UNKNOWN",
+  "EDITOR_WRITE_DECLINED",
+  "ELEMENT_STALE",
+  "EXPIRED",
+  "FORBIDDEN",
+  "INTERNAL",
+  "INVALID_INPUT",
+  "NOT_AUTHORIZED",
+  "NOT_EDITABLE",
+  "NO_TEXT_TARGET",
+  "PAGE_CHANGED",
+  "PAGE_UNAVAILABLE",
+  "PAUSED",
+  "PAYLOAD_TOO_LARGE",
+  "PROTOCOL",
+  "RATE_LIMITED",
+  "REVISION_CONFLICT",
+  "SELECTION_CONFLICT",
+  "SENSITIVE_FIELD",
+  "TAB_CHANGED",
+  "TAB_NOT_ACTIVE",
+  "TARGET_NOT_FOUND",
+  "TIMEOUT",
+  "UNAVAILABLE",
+  "UNKNOWN_TOOL",
+  "UNSUPPORTED",
+] as const)
+
+export type BrowserAgentErrorCode = (typeof browserAgentErrorCodes)[number]
+
+const browserAgentErrorCodeSet = new Set<string>(browserAgentErrorCodes)
+
+export const browserAgentErrorLimits = Object.freeze({
+  maxMessageLength: 240,
+})
+
+const structuredErrorSnapshots = new WeakMap<object, { readonly code: string; readonly message: string }>()
+
+/**
+ * Shared base class for structured Browser Agent and Extension SDK errors.
+ * Snapshots immutable `code` and `message` into a module-private WeakMap at
+ * construction time so forged symbols, prototypes, or post-construction getter
+ * overrides cannot spoof codes or leak untrusted messages.
+ */
+export class BrowserAgentError<Code extends string = string> extends Error {
+  readonly code: Code
+
+  constructor(code: Code, message: string) {
+    const safeCode = (typeof code === "string" ? code : "UNKNOWN") as Code
+    const safeMessage = typeof message === "string" ? message : ""
+    super(safeMessage)
+    this.name = "BrowserAgentError"
+    this.code = safeCode
+    structuredErrorSnapshots.set(this, Object.freeze({ code: safeCode, message: safeMessage }))
+  }
+}
+
+/**
+ * Read the immutable construction-time snapshot of a genuine `BrowserAgentError`
+ * (including `BrowserAgentToolError` and `BridgeError`) using direct `WeakMap`
+ * object-identity lookup without walking prototype chains or invoking Proxy traps.
+ */
+export function readBrowserAgentError(error: unknown): { readonly code: string; readonly message: string } | undefined {
+  if (error === null || typeof error !== "object") return undefined
+  return structuredErrorSnapshots.get(error)
+}
+
+export function isBrowserAgentErrorCode(value: unknown): value is BrowserAgentErrorCode {
+  return typeof value === "string" && browserAgentErrorCodeSet.has(value)
+}
+
+function normalizeBoundedText(input: string, cap: number): string {
+  const scanLimit = Math.min(input.length, Math.max(cap * 4, 2_048))
+  let normalized = ""
+  let lastWasSpace = true
+  for (let i = 0; i < scanLimit;) {
+    const unit = input.charCodeAt(i)
+    if (unit >= 0xd800 && unit <= 0xdbff) {
+      const next = i + 1 < input.length ? input.charCodeAt(i + 1) : -1
+      if (next >= 0xdc00 && next <= 0xdfff) {
+        if (i + 1 >= scanLimit) break
+        normalized += input.slice(i, i + 2)
+        lastWasSpace = false
+        i += 2
+      } else {
+        // Drop lone high surrogate.
+        i += 1
+      }
+    } else if (unit >= 0xdc00 && unit <= 0xdfff) {
+      // Drop lone low surrogate.
+      i += 1
+    } else {
+      const ch = input[i]!
+      const isControlOrWhitespace =
+        unit <= 0x20 || (unit >= 0x7f && unit <= 0x9f) || unit === 0x2028 || unit === 0x2029 || unit === 0xfeff || /\s/.test(ch)
+      if (isControlOrWhitespace) {
+        if (!lastWasSpace) {
+          normalized += " "
+          lastWasSpace = true
+        }
+      } else {
+        normalized += ch
+        lastWasSpace = false
+      }
+      i += 1
+    }
+    if (normalized.length > cap + 1) break
+  }
+  const trimmed = normalized.trim()
+  if (!trimmed) return ""
+  if (trimmed.length <= cap) return trimmed
+  if (cap === 1) return "…"
+  let end = cap - 1
+  if (end > 0) {
+    const lastUnit = trimmed.charCodeAt(end - 1)
+    if (lastUnit >= 0xd800 && lastUnit <= 0xdbff) end--
+  }
+  const head = end > 0 ? trimmed.slice(0, end).trimEnd() : ""
+  return head ? `${head}…` : "…"
+}
+
+export function sanitizeBrowserAgentErrorMessage(
+  message: unknown,
+  maxLength: number = browserAgentErrorLimits.maxMessageLength,
+  fallback: string = "Browser Agent tool failed",
+): string {
+  const cap =
+    typeof maxLength === "number" && Number.isFinite(maxLength)
+      ? Math.min(Math.max(1, Math.trunc(maxLength)), 1_024)
+      : browserAgentErrorLimits.maxMessageLength
+  const normalizedMessage = typeof message === "string" ? normalizeBoundedText(message, cap) : ""
+  if (normalizedMessage) return normalizedMessage
+  if (typeof fallback !== "string" || fallback.length === 0) return ""
+  return normalizeBoundedText(fallback, cap) || normalizeBoundedText("Browser Agent tool failed", cap)
+}
+
+export interface SafeBrowserAgentErrorSummary {
+  code: BrowserAgentErrorCode | "UNKNOWN"
+  message: string
+}
+
+export function extractBrowserAgentError(
+  error: unknown,
+  fallbackCode: BrowserAgentErrorCode = "INTERNAL",
+  fallbackMessage: string = "Extension request failed",
+  maxLength: number = browserAgentErrorLimits.maxMessageLength,
+): { readonly code: BrowserAgentErrorCode; readonly message: string } {
+  const safeFallbackCode: BrowserAgentErrorCode = isBrowserAgentErrorCode(fallbackCode) ? fallbackCode : "INTERNAL"
+  const safeFallbackMessage = sanitizeBrowserAgentErrorMessage(fallbackMessage, maxLength, "Browser Agent tool failed")
+  const snapshot = readBrowserAgentError(error)
+  if (snapshot && isBrowserAgentErrorCode(snapshot.code)) {
+    if (snapshot.code === "INTERNAL") {
+      return { code: "INTERNAL", message: safeFallbackMessage }
+    }
+    return {
+      code: snapshot.code,
+      message: sanitizeBrowserAgentErrorMessage(snapshot.message, maxLength, safeFallbackMessage),
+    }
+  }
+  return {
+    code: safeFallbackCode,
+    message: safeFallbackMessage,
+  }
+}
+
+export function formatSafeErrorSummary(
+  error: unknown,
+  maxLength: number = browserAgentErrorLimits.maxMessageLength,
+): SafeBrowserAgentErrorSummary {
+  const defaultMessage = sanitizeBrowserAgentErrorMessage("Browser Agent tool failed", maxLength)
+  const snapshot = readBrowserAgentError(error)
+  if (snapshot && isBrowserAgentErrorCode(snapshot.code)) {
+    if (snapshot.code === "INTERNAL") {
+      return { code: "INTERNAL", message: defaultMessage }
+    }
+    return {
+      code: snapshot.code,
+      message: sanitizeBrowserAgentErrorMessage(snapshot.message, maxLength, "Browser Agent tool failed"),
+    }
+  }
+  return {
+    code: "UNKNOWN",
+    message: defaultMessage,
+  }
+}
 
 export const browserActionLimits = Object.freeze({ clickCoordinate: 32_768, keyLength: 32, navigationUrlLength: 2_048 })
 

@@ -1,7 +1,9 @@
 import type { BrowserAgentCapability } from "./capabilities.mts"
 import {
   browserActionLimits,
+  BrowserAgentError,
   browserSnapshotLimits,
+  formatSafeErrorSummary,
   isBrowserClickCoordinate,
   isBrowserElementTarget,
   isBrowserKey,
@@ -545,13 +547,10 @@ export const browserAgentToolDefinitions: readonly BrowserAgentToolDefinition[] 
   }),
 ])
 
-export class BrowserAgentToolError extends Error {
-  readonly code: "UNKNOWN_TOOL" | "INVALID_INPUT"
-
+export class BrowserAgentToolError extends BrowserAgentError<"UNKNOWN_TOOL" | "INVALID_INPUT"> {
   constructor(code: "UNKNOWN_TOOL" | "INVALID_INPUT", message: string) {
-    super(message)
+    super(code, message)
     this.name = "BrowserAgentToolError"
-    this.code = code
   }
 }
 
@@ -761,63 +760,284 @@ export const mcpJsonRpcLimits = Object.freeze({
   maxIdLength: 128,
 })
 
-function boundedMcpJson(value: unknown, maxBytes: number = mcpJsonRpcLimits.maxMessageBytes): boolean {
+function snapshotBoundedMcpJson(
+  value: unknown,
+  maxBytes: number = mcpJsonRpcLimits.maxMessageBytes,
+  options?: { omitUndefinedProperties?: boolean },
+): { ok: true; value: unknown } | { ok: false; reason: "too-large" | "invalid" } {
+  const omitUndefined = options?.omitUndefinedProperties === true
   try {
     let nodes = 0
     let budget = 0
+    const seen = new Map<object, { state: "visiting" } | { state: "done"; value: unknown }>()
     const charge = (chars: number): boolean => {
       budget += chars
       return budget <= maxBytes
     }
-    const visit = (item: unknown, depth: number): boolean => {
-      if (++nodes > mcpJsonRpcLimits.maxNodes || depth > mcpJsonRpcLimits.maxDepth) return false
-      if (typeof item === "string") return item.length <= maxBytes && charge(item.length + 2)
-      if (item === null || typeof item === "boolean") return charge(5)
-      if (typeof item === "number") return Number.isFinite(item) && charge(24)
+    const cloneClean = (
+      item: unknown,
+      depth: number,
+    ): { ok: true; value: unknown } | { ok: false; reason: "too-large" | "invalid" } => {
+      if (++nodes > mcpJsonRpcLimits.maxNodes || depth > mcpJsonRpcLimits.maxDepth) return { ok: false, reason: "too-large" }
+      if (typeof item === "string")
+        return item.length <= maxBytes && charge(item.length + 2)
+          ? { ok: true, value: item }
+          : { ok: false, reason: "too-large" }
+      if (item === null || typeof item === "boolean")
+        return charge(5) ? { ok: true, value: item } : { ok: false, reason: "too-large" }
+      if (typeof item === "number")
+        return !Number.isFinite(item)
+          ? { ok: false, reason: "invalid" }
+          : charge(24)
+            ? { ok: true, value: item }
+            : { ok: false, reason: "too-large" }
       if (Array.isArray(item)) {
-        if (!charge(2)) return false
-        return item.every((child) => charge(1) && visit(child, depth + 1))
+        if (item.length > mcpJsonRpcLimits.maxNodes || !charge(2)) return { ok: false, reason: "too-large" }
+        const out: unknown[] = []
+        for (let i = 0; i < item.length; i++) {
+          if (!charge(1)) return { ok: false, reason: "too-large" }
+          const child = cloneClean(item[i], depth + 1)
+          if (!child.ok) return child
+          out.push(child.value)
+        }
+        return { ok: true, value: out }
       }
-      if (!item || typeof item !== "object" || Object.getPrototypeOf(item) !== Object.prototype) return false
-      if (!charge(2)) return false
-      return Object.entries(item).every(
-        ([key, child]) =>
-          !["__proto__", "constructor", "prototype"].includes(key) &&
-          key.length <= maxBytes &&
-          charge(key.length + 4) &&
-          visit(child, depth + 1),
-      )
+      if (!item || typeof item !== "object") return { ok: false, reason: "invalid" }
+      const rec = item as Record<string, unknown>
+      const keys = Object.keys(rec)
+      if (keys.length > mcpJsonRpcLimits.maxNodes || !charge(2)) return { ok: false, reason: "too-large" }
+      const out: Record<string, unknown> = {}
+      for (const key of keys) {
+        if (!charge(key.length + 4)) return { ok: false, reason: "too-large" }
+        const child = cloneClean(rec[key], depth + 1)
+        if (!child.ok) return child
+        out[key] = child.value
+      }
+      return { ok: true, value: out }
     }
-    return visit(value, 0) && new TextEncoder().encode(JSON.stringify(value)).length <= maxBytes
+    const clone = (
+      item: unknown,
+      depth: number,
+    ): { ok: true; value: unknown } | { ok: false; reason: "too-large" | "invalid" } => {
+      if (++nodes > mcpJsonRpcLimits.maxNodes || depth > mcpJsonRpcLimits.maxDepth) return { ok: false, reason: "too-large" }
+      if (typeof item === "string")
+        return item.length <= maxBytes && charge(item.length + 2)
+          ? { ok: true, value: item }
+          : { ok: false, reason: "too-large" }
+      if (item === null || typeof item === "boolean")
+        return charge(5) ? { ok: true, value: item } : { ok: false, reason: "too-large" }
+      if (typeof item === "number")
+        return !Number.isFinite(item)
+          ? { ok: false, reason: "invalid" }
+          : charge(24)
+            ? { ok: true, value: item }
+            : { ok: false, reason: "too-large" }
+      if (typeof item === "object") {
+        const prior = seen.get(item)
+        if (prior) {
+          if (prior.state === "visiting") return { ok: false, reason: "invalid" }
+          nodes--
+          return cloneClean(prior.value, depth)
+        }
+      }
+      if (Array.isArray(item)) {
+        const length = item.length
+        if (!Number.isSafeInteger(length) || length < 0) return { ok: false, reason: "invalid" }
+        if (length > mcpJsonRpcLimits.maxNodes || !charge(2)) return { ok: false, reason: "too-large" }
+        const ownKeys = Reflect.ownKeys(item)
+        if (ownKeys.length !== length + 1) return { ok: false, reason: "invalid" }
+        const ownKeySet = new Set<PropertyKey>(ownKeys)
+        if (ownKeySet.size !== length + 1 || !ownKeySet.has("length")) return { ok: false, reason: "invalid" }
+        // Validate the exact own-key set and every index descriptor BEFORE invoking any getter.
+        const descs: PropertyDescriptor[] = []
+        for (let i = 0; i < length; i++) {
+          const indexKey = String(i)
+          if (!ownKeySet.has(indexKey)) return { ok: false, reason: "invalid" }
+          const desc = Object.getOwnPropertyDescriptor(item, indexKey)
+          if (!desc || !desc.enumerable) return { ok: false, reason: "invalid" }
+          descs.push(desc)
+        }
+        seen.set(item, { state: "visiting" })
+        const out: unknown[] = []
+        for (let i = 0; i < length; i++) {
+          if (!charge(1)) return { ok: false, reason: "too-large" }
+          const desc = descs[i]
+          const rawChild = desc.get ? Reflect.apply(desc.get, item, []) : desc.value
+          const child = clone(rawChild, depth + 1)
+          if (!child.ok) return child
+          out.push(child.value)
+        }
+        seen.set(item, { state: "done", value: out })
+        return { ok: true, value: out }
+      }
+      if (!item || typeof item !== "object" || Object.getPrototypeOf(item) !== Object.prototype)
+        return { ok: false, reason: "invalid" }
+      const ownKeys = Reflect.ownKeys(item)
+      if (ownKeys.length > mcpJsonRpcLimits.maxNodes || !charge(2)) return { ok: false, reason: "too-large" }
+      // Validate every own key and descriptor BEFORE invoking any getter so getters cannot rewrite hidden flags.
+      const entries: Array<[string, PropertyDescriptor]> = []
+      for (const ownKey of ownKeys) {
+        if (typeof ownKey !== "string" || ["__proto__", "constructor", "prototype"].includes(ownKey))
+          return { ok: false, reason: "invalid" }
+        const desc = Object.getOwnPropertyDescriptor(item, ownKey)
+        if (!desc || !desc.enumerable) return { ok: false, reason: "invalid" }
+        entries.push([ownKey, desc])
+      }
+      seen.set(item, { state: "visiting" })
+      const out: Record<string, unknown> = {}
+      for (const [ownKey, desc] of entries) {
+        const rawChild = desc.get ? Reflect.apply(desc.get, item, []) : desc.value
+        if (omitUndefined && rawChild === undefined) continue
+        if (ownKey.length > maxBytes || !charge(ownKey.length + 4)) return { ok: false, reason: "too-large" }
+        const child = clone(rawChild, depth + 1)
+        if (!child.ok) return child
+        out[ownKey] = child.value
+      }
+      seen.set(item, { state: "done", value: out })
+      return { ok: true, value: out }
+    }
+    const result = clone(value, 0)
+    if (!result.ok) return result
+    if (new TextEncoder().encode(JSON.stringify(result.value)).length > maxBytes) return { ok: false, reason: "too-large" }
+    return result
   } catch {
-    return false
+    return { ok: false, reason: "invalid" }
   }
 }
 
-function buildMcpToolContent(toolName: string, result: unknown): Array<Record<string, unknown>> {
+function validMcpBase64Payload(payload: string): boolean {
+  if (payload.length === 0 || payload.length % 4 !== 0) return false
+  return /^(?:[A-Za-z0-9+/]{4})*(?:[A-Za-z0-9+/][AQgw]==|[A-Za-z0-9+/]{2}[AEIMQUYcgkosw048]=)?$/.test(payload)
+}
+
+function projectMcpObservationMetadata(obs: Record<string, unknown>): Record<string, unknown> {
+  const metadata: Record<string, unknown> = {}
+  const rawPage = obs.page
+  if (rawPage && typeof rawPage === "object" && !Array.isArray(rawPage)) {
+    const p = rawPage as Record<string, unknown>
+    const page: Record<string, unknown> = {}
+    if (typeof p.title === "string") page.title = p.title
+    if (typeof p.url === "string") page.url = p.url
+    if (typeof p.selection === "string") page.selection = p.selection
+    if (Object.keys(page).length > 0) metadata.page = page
+  }
+  const rawViewport = obs.viewport
+  if (rawViewport && typeof rawViewport === "object" && !Array.isArray(rawViewport)) {
+    const vp = rawViewport as Record<string, unknown>
+    const viewport: Record<string, unknown> = {}
+    if (typeof vp.width === "number" && Number.isFinite(vp.width)) viewport.width = vp.width
+    if (typeof vp.height === "number" && Number.isFinite(vp.height)) viewport.height = vp.height
+    if (typeof vp.scrollX === "number" && Number.isFinite(vp.scrollX)) viewport.scrollX = vp.scrollX
+    if (typeof vp.scrollY === "number" && Number.isFinite(vp.scrollY)) viewport.scrollY = vp.scrollY
+    if (typeof vp.devicePixelRatio === "number" && Number.isFinite(vp.devicePixelRatio))
+      viewport.devicePixelRatio = vp.devicePixelRatio
+    if (Object.keys(viewport).length > 0) metadata.viewport = viewport
+  }
+  if (typeof obs.sensitiveFields === "boolean") metadata.sensitiveFields = obs.sensitiveFields
   if (
-    toolName === "browser_page_observe" &&
-    result &&
-    typeof result === "object" &&
-    !Array.isArray(result) &&
-    "screenshot" in result
-  ) {
+    obs.screenshotSuppressedReason === "sensitive-fields" ||
+    obs.screenshotSuppressedReason === "unavailable" ||
+    obs.screenshotSuppressedReason === "too-large"
+  )
+    metadata.screenshotSuppressedReason = obs.screenshotSuppressedReason
+  const rawSnap = obs.snapshot
+  if (rawSnap && typeof rawSnap === "object" && !Array.isArray(rawSnap)) {
+    const s = rawSnap as Record<string, unknown>
+    const snap: Record<string, unknown> = {}
+    if (typeof s.snapshotId === "string") snap.snapshotId = s.snapshotId
+    if (typeof s.truncated === "boolean") snap.truncated = s.truncated
+    if (typeof s.suppressedCount === "number" && Number.isSafeInteger(s.suppressedCount) && s.suppressedCount >= 0)
+      snap.suppressedCount = s.suppressedCount
+    if (Array.isArray(s.elements)) {
+      const elements: Array<Record<string, unknown>> = []
+      for (const item of s.elements) {
+        if (!item || typeof item !== "object" || Array.isArray(item)) continue
+        const el = item as Record<string, unknown>
+        const projected: Record<string, unknown> = {}
+        if (typeof el.ref === "string") projected.ref = el.ref
+        if (typeof el.role === "string") projected.role = el.role
+        if (typeof el.name === "string") projected.name = el.name
+        if (el.bounds && typeof el.bounds === "object" && !Array.isArray(el.bounds)) {
+          const b = el.bounds as Record<string, unknown>
+          if (
+            typeof b.x === "number" &&
+            Number.isFinite(b.x) &&
+            typeof b.y === "number" &&
+            Number.isFinite(b.y) &&
+            typeof b.width === "number" &&
+            Number.isFinite(b.width) &&
+            typeof b.height === "number" &&
+            Number.isFinite(b.height)
+          )
+            projected.bounds = { x: b.x, y: b.y, width: b.width, height: b.height }
+        }
+        if (typeof el.disabled === "boolean") projected.disabled = el.disabled
+        if (typeof el.checked === "boolean") projected.checked = el.checked
+        if (typeof el.focused === "boolean") projected.focused = el.focused
+        if (typeof el.requiresConfirmation === "boolean") projected.requiresConfirmation = el.requiresConfirmation
+        if (Object.keys(projected).length > 0) elements.push(projected)
+      }
+      snap.elements = elements
+    }
+    if (Object.keys(snap).length > 0) metadata.snapshot = snap
+  }
+  return metadata
+}
+
+function buildMcpToolContent(
+  toolName: string,
+  result: unknown,
+  options?: { suppressScreenshot?: boolean },
+): Array<Record<string, unknown>> {
+  if (toolName === "browser_page_observe") {
+    if (!result || typeof result !== "object" || Array.isArray(result)) {
+      return [{ type: "text", text: "{}" }]
+    }
     const obs = result as Record<string, unknown>
-    const shot = obs.screenshot
+    const metadata = projectMcpObservationMetadata(obs)
+    const suppressShot =
+      options?.suppressScreenshot === true ||
+      (obs.sensitiveFields !== undefined && obs.sensitiveFields !== false) ||
+      obs.screenshotSuppressedReason !== undefined
+    const shot = suppressShot ? undefined : obs.screenshot
     if (shot && typeof shot === "object" && !Array.isArray(shot)) {
       const shotRec = shot as Record<string, unknown>
-      const dataUrl = typeof shotRec.dataUrl === "string" ? shotRec.dataUrl : ""
+      const rawDataUrl = shotRec.dataUrl
+      const dataUrl = typeof rawDataUrl === "string" ? rawDataUrl : ""
       const match = /^data:(image\/(?:jpeg|png));base64,([A-Za-z0-9+/=]+)$/.exec(dataUrl)
-      if (match) {
+      const shotMeta: Record<string, unknown> = {}
+      if (
+        typeof shotRec.width === "number" &&
+        Number.isSafeInteger(shotRec.width) &&
+        shotRec.width >= 1 &&
+        shotRec.width <= 8_192
+      )
+        shotMeta.width = shotRec.width
+      if (
+        typeof shotRec.height === "number" &&
+        Number.isSafeInteger(shotRec.height) &&
+        shotRec.height >= 1 &&
+        shotRec.height <= 8_192
+      )
+        shotMeta.height = shotRec.height
+      if (
+        typeof shotRec.pixelRatio === "number" &&
+        Number.isFinite(shotRec.pixelRatio) &&
+        shotRec.pixelRatio > 0 &&
+        shotRec.pixelRatio <= 8
+      )
+        shotMeta.pixelRatio = shotRec.pixelRatio
+      if (shotRec.mimeType === "image/jpeg" || shotRec.mimeType === "image/png") shotMeta.mimeType = shotRec.mimeType
+      if (Object.keys(shotMeta).length > 0) metadata.screenshot = shotMeta
+      if (match && validMcpBase64Payload(match[2]) && shotMeta.mimeType === match[1]) {
         const [, mimeType, base64Data] = match
-        const shotMeta = Object.fromEntries(Object.entries(shotRec).filter(([key]) => key !== "dataUrl"))
-        const metadata = { ...obs, screenshot: shotMeta }
         return [
           { type: "text", text: JSON.stringify(metadata) },
           { type: "image", data: base64Data, mimeType },
         ]
       }
     }
+    return [{ type: "text", text: JSON.stringify(metadata) }]
   }
   const serialized = JSON.stringify(result)
   return [{ type: "text", text: typeof serialized === "string" ? serialized : "null" }]
@@ -829,14 +1049,6 @@ function isRpcId(value: unknown): value is string | number | null {
     (typeof value === "string" && value.length <= mcpJsonRpcLimits.maxIdLength) ||
     (typeof value === "number" && Number.isSafeInteger(value))
   )
-}
-
-function errorCodeOf(error: unknown): string {
-  if (error && typeof error === "object" && "code" in error && typeof (error as { code?: unknown }).code === "string") {
-    const code = (error as { code: string }).code
-    if (/^[A-Z0-9_]{1,48}$/.test(code)) return code
-  }
-  return "UNKNOWN"
 }
 
 /**
@@ -856,14 +1068,21 @@ export function createMcpBrowserAgentServer(request: BrowserAgentRequest, option
   const enabledToolNames = new Set(filteredDefinitions(filterOptions).map((item) => item.name))
 
   function finalize(response: McpJsonRpcResponse): McpJsonRpcResponse {
-    if (boundedMcpJson(response, mcpJsonRpcLimits.maxResponseBytes)) return response
-    return { jsonrpc: "2.0", id: response.id, error: { code: -32603, message: "Response exceeds size limit" } }
+    const snap = snapshotBoundedMcpJson(response, mcpJsonRpcLimits.maxResponseBytes)
+    if (snap.ok) return snap.value as McpJsonRpcResponse
+    const safeId = isRpcId(response.id) ? response.id : null
+    return { jsonrpc: "2.0", id: safeId, error: { code: -32603, message: "Response exceeds size limit" } }
   }
 
-  async function handleMessage(message: unknown, callOptions?: BrowserAgentRequestOptions): Promise<McpJsonRpcResponse | null> {
-    if (!boundedMcpJson(message)) {
+  async function handleMessage(
+    rawMessage: unknown,
+    callOptions?: BrowserAgentRequestOptions,
+  ): Promise<McpJsonRpcResponse | null> {
+    const msgSnap = snapshotBoundedMcpJson(rawMessage)
+    if (!msgSnap.ok) {
       return { jsonrpc: "2.0", id: null, error: { code: -32600, message: "Invalid JSON-RPC request" } }
     }
+    const message = msgSnap.value
     if (Array.isArray(message)) {
       return {
         jsonrpc: "2.0",
@@ -935,16 +1154,41 @@ export function createMcpBrowserAgentServer(request: BrowserAgentRequest, option
               },
             })
           }
-          const result = await invokeBrowserAgentTool(request, item.name, record.arguments ?? {}, callOptions)
+          const rawArgs = record.arguments ?? {}
+          const suppressScreenshot =
+            item.name === "browser_page_observe" &&
+            rawArgs !== null &&
+            typeof rawArgs === "object" &&
+            !Array.isArray(rawArgs) &&
+            (rawArgs as Record<string, unknown>).includeScreenshot === false
+          const rawResult = await invokeBrowserAgentTool(request, item.name, rawArgs, callOptions)
+          const resultSnap = snapshotBoundedMcpJson(rawResult, mcpJsonRpcLimits.maxResponseBytes, {
+            omitUndefinedProperties: true,
+          })
+          if (!resultSnap.ok) {
+            const errorBody =
+              resultSnap.reason === "too-large"
+                ? { code: "PAYLOAD_TOO_LARGE", message: "Tool response exceeds size limit" }
+                : { code: "INTERNAL", message: "Browser Agent tool failed" }
+            return finalize({
+              jsonrpc: "2.0",
+              id,
+              result: {
+                content: [{ type: "text", text: JSON.stringify(errorBody) }],
+                isError: true,
+              },
+            })
+          }
           const okResponse: McpJsonRpcResponse = {
             jsonrpc: "2.0",
             id,
             result: {
-              content: buildMcpToolContent(item.name, result),
+              content: buildMcpToolContent(item.name, resultSnap.value, { suppressScreenshot }),
               isError: false,
             },
           }
-          if (boundedMcpJson(okResponse, mcpJsonRpcLimits.maxResponseBytes)) return okResponse
+          const okSnap = snapshotBoundedMcpJson(okResponse, mcpJsonRpcLimits.maxResponseBytes)
+          if (okSnap.ok) return okSnap.value as McpJsonRpcResponse
           return finalize({
             jsonrpc: "2.0",
             id,
@@ -959,13 +1203,12 @@ export function createMcpBrowserAgentServer(request: BrowserAgentRequest, option
             },
           })
         } catch (error) {
-          const code = errorCodeOf(error)
-          const text = error instanceof Error ? error.message.slice(0, 512) : "Browser Agent tool failed"
+          const summary = formatSafeErrorSummary(error)
           return finalize({
             jsonrpc: "2.0",
             id,
             result: {
-              content: [{ type: "text", text: JSON.stringify({ code, message: text }) }],
+              content: [{ type: "text", text: JSON.stringify(summary) }],
               isError: true,
             },
           })

@@ -3,20 +3,39 @@
 ;(() => {
   let theme = "system"
   const root = document.documentElement
-  const namespace = root.dataset?.appNamespace
+  const namespace = root.dataset?.appNamespace?.trim()
   const key = namespace ? `browser-client-theme:${namespace}` : "browser-client-theme"
+  const isValid = (value) => value === "light" || value === "dark" || value === "system"
   try {
     let saved = window.localStorage.getItem(key)
-    if (saved === null && namespace && root.dataset.appLegacy === "true") {
+    if (!isValid(saved) && namespace && root.dataset.appLegacy === "true") {
       const legacy = window.localStorage.getItem("browser-client-theme")
-      if (["light", "dark", "system"].includes(legacy)) {
-        saved = legacy
+      if (isValid(legacy)) {
         try {
           window.localStorage.setItem(key, legacy)
-          window.localStorage.removeItem("browser-client-theme")
+          saved = legacy
+          try {
+            window.localStorage.removeItem("browser-client-theme")
+          } catch {
+            /* Keep the migrated namespaced preference even if legacy cleanup fails. */
+          }
         } catch {
-          /* Retain the existing preference when storage is full. */
+          if (saved !== null) {
+            try {
+              window.localStorage.removeItem(key)
+            } catch {
+              /* Retain the existing preference when storage is read-only or full. */
+            }
+          }
+          saved = legacy
         }
+      }
+    }
+    if (saved !== null && !isValid(saved)) {
+      try {
+        window.localStorage.removeItem(key)
+      } catch {
+        /* Read-only or minimal storage mocks must not prevent theme paint. */
       }
     }
     if (saved === "light" || saved === "dark") theme = saved

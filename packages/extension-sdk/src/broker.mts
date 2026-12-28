@@ -14,6 +14,7 @@ import type {
   BrowserSessionActivity,
   BrowserTabSummary,
   BrowserWaitCondition,
+  EditorAdapterDescriptor,
   EditorReference,
   EditorWriteApproval,
   EditorWriteInput,
@@ -47,15 +48,21 @@ import {
   decodeScreenshot,
   decodeWaitCondition,
   decodeWaitResult,
+  extractBridgeError,
   fail,
   identifier,
+  isBridgeErrorCode,
   PORT_NAME,
+  readBridgeError,
   record,
+  sanitizeBridgeErrorMessage,
+  snapshotBoundedJson,
   VERSION,
   MAX_SCREENSHOT_CHARS,
 } from "./protocol.mts"
 import type {
   AccessRequest,
+  BridgeErrorCode,
   Capability,
   EditorMethod,
   EditorCommitOperation,
@@ -168,8 +175,14 @@ export function createBroker(options: BrokerOptions) {
   const unknownEditors = new Map<string, number>()
   let editorSeq = 0
   const contentBuckets = new WeakMap<Session, { tokens: number; at: number }>()
-  const descriptors = options.editor?.descriptors ?? []
-  if (!descriptors.every(validEditorDescriptor) || new Set(descriptors.map((item) => item.id)).size !== descriptors.length)
+  const rawDescriptors = options.editor?.descriptors ?? []
+  const descriptors: EditorAdapterDescriptor[] = []
+  for (const item of rawDescriptors) {
+    const snap = snapshotBoundedJson(item)
+    if (!snap.ok || !validEditorDescriptor(snap.value)) throw new Error("Invalid editor adapter registry")
+    descriptors.push(snap.value as EditorAdapterDescriptor)
+  }
+  if (new Set(descriptors.map((item) => item.id)).size !== descriptors.length)
     throw new Error("Invalid editor adapter registry")
   let revision = 0
   let grantRevision = 0
@@ -213,7 +226,6 @@ export function createBroker(options: BrokerOptions) {
     }
     const value = await options.loadGrants()
     if (value !== undefined) {
-      if (record(value) && value.paused === true) paused = true
       const decoded = decodePersistedGrantEnvelope(value, isOriginAllowed, descriptors)
       if (decoded.corrupted) {
         // Fail closed if persisted authorization state is unreadable or corrupted.
@@ -274,8 +286,9 @@ export function createBroker(options: BrokerOptions) {
   }
   async function persist(receipts = liveGrants(), pausedState = paused) {
     const value = { version: 1, ...(pausedState ? { paused: true } : {}), grants: receipts }
-    if (!boundedJson(value)) fail("BUSY", "Stored authorization capacity exceeded")
-    await options.saveGrants(value)
+    const snap = snapshotBoundedJson(value)
+    if (!snap.ok) fail("BUSY", "Stored authorization capacity exceeded")
+    await options.saveGrants(snap.value)
     persistenceDirty = false
   }
   async function persistRevocation(nextGrants: Grant[], nextPaused = paused) {
@@ -391,24 +404,28 @@ export function createBroker(options: BrokerOptions) {
   }
   function send(session: Session, value: unknown) {
     if (!sessions.has(session)) return
-    if (!boundedJson(value)) {
+    const snap = snapshotBoundedJson(value)
+    if (!snap.ok) {
       session.dispose()
       return
     }
     try {
-      session.port.postMessage(value)
+      session.port.postMessage(snap.value)
     } catch {
       session.dispose()
     }
   }
-  function error(session: Session, id: string, reason: unknown) {
+  function sendErrorFrame(session: Session, id: string, safe: { readonly code: BridgeErrorCode; readonly message: string }) {
     send(session, {
       v: VERSION,
       kind: "error",
       id,
-      code: reason instanceof BridgeError ? reason.code : "INTERNAL",
-      message: reason instanceof BridgeError ? reason.message : "Extension request failed",
+      code: safe.code,
+      message: safe.message,
     })
+  }
+  function error(session: Session, id: string, reason: unknown) {
+    sendErrorFrame(session, id, extractBridgeError(reason, "INTERNAL", "Extension request failed"))
   }
   function accessSnapshot(session: Session): Json {
     if (session.identity.kind === "ui")
@@ -675,11 +692,74 @@ export function createBroker(options: BrokerOptions) {
       const beforeCapture = observation
       let latestObservation = beforeCapture
       try {
-        const screenshot = await options.capturePage(tabId, { signal: op.signal, assertAuthorized })
+        const rawScreenshot = await options.capturePage(tabId, { signal: op.signal, assertAuthorized })
         assertAuthorized()
         if (agents.get(agentKey(tabId, agent.identity.documentId)) !== agent)
           fail("FORBIDDEN", "The approved page navigated during screenshot capture")
-        if (screenshot.dataUrl.length > MAX_SCREENSHOT_CHARS)
+        if (!record(rawScreenshot) || Object.getPrototypeOf(rawScreenshot) !== Object.prototype)
+          fail("PROTOCOL", "Invalid screenshot response")
+        const allowedScreenshotKeys = new Set(["dataUrl", "mimeType", "width", "height"])
+        const initialOwnKeys = Reflect.ownKeys(rawScreenshot)
+        const screenshotKeys: string[] = []
+        for (const key of initialOwnKeys) {
+          if (typeof key !== "string" || !allowedScreenshotKeys.has(key)) fail("PROTOCOL", "Invalid screenshot response")
+          const desc = Object.getOwnPropertyDescriptor(rawScreenshot, key)
+          if (!desc || !desc.enumerable) fail("PROTOCOL", "Invalid screenshot response")
+          screenshotKeys.push(key)
+        }
+        if (!screenshotKeys.includes("dataUrl") || !screenshotKeys.includes("mimeType"))
+          fail("PROTOCOL", "Invalid screenshot response")
+        const hasWidth = screenshotKeys.includes("width")
+        const hasHeight = screenshotKeys.includes("height")
+        if (hasWidth !== hasHeight) fail("PROTOCOL", "Screenshot dimensions must be provided together")
+        // Snapshot every own enumerable field ONCE via its own descriptor before any async gap,
+        // re-verifying prototype and own-key integrity against mutating getters.
+        const readOwnScreenshotField = (key: string): unknown => {
+          if (Object.getPrototypeOf(rawScreenshot) !== Object.prototype) fail("PROTOCOL", "Invalid screenshot response")
+          const desc = Object.getOwnPropertyDescriptor(rawScreenshot, key)
+          if (!desc || !desc.enumerable) fail("PROTOCOL", "Invalid screenshot response")
+          return desc.get ? Reflect.apply(desc.get, rawScreenshot, []) : desc.value
+        }
+        const dataUrl = readOwnScreenshotField("dataUrl")
+        const mimeType = readOwnScreenshotField("mimeType")
+        const rawWidth = hasWidth ? readOwnScreenshotField("width") : undefined
+        const rawHeight = hasHeight ? readOwnScreenshotField("height") : undefined
+        if (Object.getPrototypeOf(rawScreenshot) !== Object.prototype) fail("PROTOCOL", "Invalid screenshot response")
+        const postKeys = Reflect.ownKeys(rawScreenshot)
+        if (
+          postKeys.length !== screenshotKeys.length ||
+          !postKeys.every(
+            (key) =>
+              typeof key === "string" &&
+              screenshotKeys.includes(key) &&
+              Object.getOwnPropertyDescriptor(rawScreenshot, key)?.enumerable === true,
+          )
+        )
+          fail("PROTOCOL", "Invalid screenshot response")
+        if (
+          typeof dataUrl !== "string" ||
+          typeof mimeType !== "string" ||
+          (mimeType !== "image/jpeg" && mimeType !== "image/png")
+        )
+          fail("PROTOCOL", "Invalid screenshot response")
+        let screenshotWidth: number | undefined
+        let screenshotHeight: number | undefined
+        if (hasWidth) {
+          if (
+            typeof rawWidth !== "number" ||
+            !Number.isSafeInteger(rawWidth) ||
+            rawWidth < 1 ||
+            rawWidth > 8_192 ||
+            typeof rawHeight !== "number" ||
+            !Number.isSafeInteger(rawHeight) ||
+            rawHeight < 1 ||
+            rawHeight > 8_192
+          )
+            fail("PROTOCOL", "Invalid screenshot response")
+          screenshotWidth = rawWidth
+          screenshotHeight = rawHeight
+        }
+        if (dataUrl.length > MAX_SCREENSHOT_CHARS)
           throw new BridgeError("PAYLOAD_TOO_LARGE", "Viewport image exceeds bridge limits")
         const afterCapture = await requestAgent(
           agent,
@@ -695,16 +775,15 @@ export function createBroker(options: BrokerOptions) {
         for (const key of ["width", "height", "scrollX", "scrollY", "devicePixelRatio"] as const)
           if (beforeCapture.viewport[key] !== afterCapture.viewport[key])
             fail("PAGE_CHANGED", "The viewport changed during screenshot capture; observe again")
-        if ((screenshot.width === undefined) !== (screenshot.height === undefined))
-          fail("PROTOCOL", "Screenshot dimensions must be provided together")
         const encodedScreenshot = decodeScreenshot({
-          ...screenshot,
-          width: screenshot.width ?? Math.round(afterCapture.viewport.width * afterCapture.viewport.devicePixelRatio),
-          height: screenshot.height ?? Math.round(afterCapture.viewport.height * afterCapture.viewport.devicePixelRatio),
+          dataUrl,
+          mimeType,
+          width: screenshotWidth ?? Math.round(afterCapture.viewport.width * afterCapture.viewport.devicePixelRatio),
+          height: screenshotHeight ?? Math.round(afterCapture.viewport.height * afterCapture.viewport.devicePixelRatio),
           pixelRatio:
-            screenshot.width === undefined
+            screenshotWidth === undefined
               ? afterCapture.viewport.devicePixelRatio
-              : screenshot.width / afterCapture.viewport.width,
+              : screenshotWidth / afterCapture.viewport.width,
         })
         const candidate = { ...afterCapture, screenshot: encodedScreenshot }
         // Check the combined response envelope size BEFORE decodeObservation so oversized
@@ -714,20 +793,23 @@ export function createBroker(options: BrokerOptions) {
         return decodeObservation(candidate)
       } catch (reason) {
         assertAuthorized()
-        if (reason instanceof BridgeError && reason.code === "PAYLOAD_TOO_LARGE") {
-          const snapshotFallback =
-            params.includeSnapshot === true && latestObservation.snapshot === undefined
-              ? await requestAgent(
-                  agent,
-                  { v: VERSION, kind: "agent.observe", id: crypto.randomUUID(), ...snapshotOpts },
-                  decodeAgentObservation,
-                  op.signal,
-                )
-              : latestObservation
-          assertAuthorized()
-          return { ...snapshotFallback, screenshotSuppressedReason: "too-large" as const }
+        const structured = readBridgeError(reason)
+        if (structured) {
+          if (structured.code === "PAYLOAD_TOO_LARGE") {
+            const snapshotFallback =
+              params.includeSnapshot === true && latestObservation.snapshot === undefined
+                ? await requestAgent(
+                    agent,
+                    { v: VERSION, kind: "agent.observe", id: crypto.randomUUID(), ...snapshotOpts },
+                    decodeAgentObservation,
+                    op.signal,
+                  )
+                : latestObservation
+            assertAuthorized()
+            return { ...snapshotFallback, screenshotSuppressedReason: "too-large" as const }
+          }
+          throw reason
         }
-        if (reason instanceof BridgeError) throw reason
         const unavailableFallback =
           params.includeSnapshot === true && latestObservation.snapshot === undefined
             ? await requestAgent(
@@ -1159,7 +1241,7 @@ export function createBroker(options: BrokerOptions) {
           fail("DOCUMENT_CHANGED", "The editor instance changed")
       }
       const operation = (maxDuration: number) => ({
-        reference,
+        reference: { ...reference },
         salt: agent.editorSalt,
         expiresAt: Math.min(request.deadline, grant.expiresAt, Date.now() + maxDuration),
       })
@@ -1187,24 +1269,32 @@ export function createBroker(options: BrokerOptions) {
           ...(input.expectedSelectionFingerprint !== undefined && { selectionFingerprint: input.expectedSelectionFingerprint }),
         } as const
         await guard()
-        const context = await invokeEditor({ ...operation(1_500), phase: "check", write }, opSignal)
-        if (!validEditorWriteRange(context)) fail("PROTOCOL", "Invalid editor write context")
+        const contextSnap = snapshotBoundedJson(
+          await invokeEditor({ ...operation(1_500), phase: "check", write: { ...write } }, opSignal),
+        )
+        if (!contextSnap.ok || !validEditorWriteRange(contextSnap.value)) fail("PROTOCOL", "Invalid editor write context")
+        const context = Object.freeze({
+          revision: contextSnap.value.revision,
+          selectionFingerprint: contextSnap.value.selectionFingerprint,
+          start: contextSnap.value.start,
+          end: contextSnap.value.end,
+        })
         if (write.revision !== undefined && write.revision !== context.revision)
           fail("REVISION_CONFLICT", "Editor content changed; read the current revision again")
         if (write.selectionFingerprint !== undefined && write.selectionFingerprint !== context.selectionFingerprint)
           fail("SELECTION_CONFLICT", "Editor selection changed; read the current selection again")
-        const checked = {
-          ...write,
+        const checked = Object.freeze({
+          action,
           text: normalizedText,
           revision: context.revision,
           selectionFingerprint: context.selectionFingerprint,
-        }
+        })
         await guard()
         await confirmEditorWrite(
           session,
           agent,
-          checked,
-          reference,
+          { ...checked },
+          { ...reference },
           { start: context.start, end: context.end },
           grant,
           Math.min(request.deadline, grant.expiresAt),
@@ -1214,14 +1304,17 @@ export function createBroker(options: BrokerOptions) {
         await guard()
         if (unknownEditors.has(reference.instanceId))
           fail("EDITOR_RESULT_UNKNOWN", "Previous editor write outcome is unknown; reread before editing")
-        const prepared = await invokeEditor({ ...operation(1_500), phase: "prepare", write: checked }, opSignal)
+        const preparedSnap = snapshotBoundedJson(
+          await invokeEditor({ ...operation(1_500), phase: "prepare", write: { ...checked } }, opSignal),
+        )
         if (
-          !boundedJson(prepared) ||
-          !validEditorCommitSnapshot(prepared) ||
-          prepared.start !== context.start ||
-          prepared.end !== context.end
+          !preparedSnap.ok ||
+          !validEditorCommitSnapshot(preparedSnap.value) ||
+          preparedSnap.value.start !== context.start ||
+          preparedSnap.value.end !== context.end
         )
           fail("PROTOCOL", "Invalid editor commit context")
+        const prepared = preparedSnap.value
         const digest = async (parts: (string | number)[]) => {
           const bytes = await crypto.subtle.digest(
             "SHA-256",
@@ -1259,7 +1352,7 @@ export function createBroker(options: BrokerOptions) {
             await guard()
             if (editorCalls.has(key) || editorCalls.size >= 8) fail("BUSY", "Editor is handling another request")
             // Mint the short-lived commit message after acquiring the per-tab turn so queueing never burns its TTL.
-            const commit = decodeEditorCommit({ ...operation(500), method, write: checked, commit: prepared })
+            const commit = decodeEditorCommit({ ...operation(500), method, write: { ...checked }, commit: prepared })
             const message = { v: VERSION, kind: "agent.editor.commit", id: crypto.randomUUID(), operation: commit } as const
             if (!boundedJson(message)) fail("PAYLOAD_TOO_LARGE", "Editor context exceeds the bridge limit")
             const lease = Symbol()
@@ -1272,8 +1365,9 @@ export function createBroker(options: BrokerOptions) {
             }
           })
         } catch (error) {
+          const structured = readBridgeError(error)
           if (
-            error instanceof BridgeError &&
+            structured &&
             [
               "REVISION_CONFLICT",
               "SELECTION_CONFLICT",
@@ -1284,7 +1378,7 @@ export function createBroker(options: BrokerOptions) {
               "CONFIRMATION_REQUIRED",
               "UNSUPPORTED",
               "PAUSED",
-            ].includes(error.code)
+            ].includes(structured.code)
           )
             throw error
           if (!commitDispatched) throw error
@@ -1997,27 +2091,50 @@ export function createBroker(options: BrokerOptions) {
       }
       if (removedApproval) changed("access")
     }
-    function receive(value: unknown) {
+    function receive(raw: unknown) {
       if (identity.kind === "agent") {
         try {
-          if (!record(value) || !boundedJson(value) || value.v !== VERSION || !identifier(value.id))
-            fail("PROTOCOL", "Invalid agent response")
-          if (value.kind !== "agent.result" && value.kind !== "agent.error") fail("PROTOCOL", "Invalid agent response")
-          const pending = agentCalls.get(value.id)
-          if (!pending || pending.session !== session) {
-            if (!budget(session)) dispose()
-            return
-          }
-          if (value.kind === "agent.error") {
-            if (typeof value.code !== "string" || typeof value.message !== "string") fail("PROTOCOL", "Invalid agent error")
-            pending.reject(new BridgeError(value.code, value.message))
-          } else if (value.kind === "agent.result") {
-            pending.resolve(value.value)
+          const snap = snapshotBoundedJson(raw)
+          if (!snap.ok || !record(snap.value) || snap.value.v !== VERSION) fail("PROTOCOL", "Invalid agent response")
+          const value = snap.value
+          const id = value.id
+          const kind = value.kind
+          if (!identifier(id)) fail("PROTOCOL", "Invalid agent response")
+          if (kind === "agent.error") {
+            if (!Object.keys(value).every((key) => ["v", "kind", "id", "code", "message"].includes(key)))
+              fail("PROTOCOL", "Invalid agent error")
+            const rawCode = value.code
+            const rawMessage = value.message
+            if (typeof rawCode !== "string" || typeof rawMessage !== "string") fail("PROTOCOL", "Invalid agent error")
+            const pending = agentCalls.get(id)
+            if (!pending || pending.session !== session) {
+              if (!budget(session)) dispose()
+              return
+            }
+            pending.reject(
+              isBridgeErrorCode(rawCode)
+                ? new BridgeError(rawCode, sanitizeBridgeErrorMessage(rawMessage, undefined, "Page action failed"))
+                : new BridgeError("ACTION_FAILED", "Page action failed"),
+            )
+          } else if (kind === "agent.result") {
+            if (
+              !Object.keys(value).every((key) => ["v", "kind", "id", "value"].includes(key)) ||
+              !Object.hasOwn(value, "value")
+            )
+              fail("PROTOCOL", "Invalid agent response")
+            const payload = value.value
+            const pending = agentCalls.get(id)
+            if (!pending || pending.session !== session) {
+              if (!budget(session)) dispose()
+              return
+            }
+            pending.resolve(payload)
           } else fail("PROTOCOL", "Invalid agent response")
         } catch (reason) {
+          const safeError = readBridgeError(reason) ? (reason as Error) : new BridgeError("PROTOCOL", "Invalid agent response")
           for (const [id, pending] of agentCalls)
             if (pending.session === session) {
-              pending.reject(reason instanceof Error ? reason : new BridgeError("PROTOCOL", "Invalid agent response"))
+              pending.reject(safeError)
               agentCalls.delete(id)
             }
           dispose()
@@ -2030,7 +2147,7 @@ export function createBroker(options: BrokerOptions) {
       }
       let message: Incoming
       try {
-        message = decodeIncoming(value)
+        message = decodeIncoming(raw)
       } catch {
         dispose()
         return
@@ -2081,6 +2198,8 @@ export function createBroker(options: BrokerOptions) {
       void handle(session, message, controller.signal)
         .then((result) => {
           if (controller.signal.aborted) fail("CANCELLED", "Request deadline elapsed or caller cancelled")
+          const envelopeSnap = snapshotBoundedJson({ v: VERSION, kind: "result", id: message.id, value: result })
+          if (!envelopeSnap.ok) fail("PAYLOAD_TOO_LARGE", "Extension response exceeds bridge limits")
           if (trackActivity) {
             lastActivity = {
               method: message.method,
@@ -2089,20 +2208,20 @@ export function createBroker(options: BrokerOptions) {
               at: Date.now(),
             }
           }
-          send(session, { v: VERSION, kind: "result", id: message.id, value: result })
+          send(session, envelopeSnap.value)
         })
         .catch((reason: unknown) => {
+          const safe = extractBridgeError(reason, "INTERNAL", "Extension request failed")
           if (trackActivity) {
-            const rawCode = reason instanceof BridgeError ? reason.code : "INTERNAL"
             lastActivity = {
               method: message.method,
               context: identity.kind as "ui" | "web" | "native",
               outcome: "error",
-              code: /^[A-Z0-9_]{1,48}$/.test(rawCode) ? rawCode : "UNKNOWN",
+              code: safe.code,
               at: Date.now(),
             }
           }
-          error(session, message.id, reason)
+          sendErrorFrame(session, message.id, safe)
         })
         .finally(() => {
           clearTimeout(timer)

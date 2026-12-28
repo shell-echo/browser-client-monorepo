@@ -81,7 +81,7 @@ Maintainers or air-gapped teams can produce the exact same verified bundle local
 pnpm sdk:pack --out dist/sdk --tag sdk-v0.1.0 --git-sha "$(git rev-parse HEAD)"
 ```
 
-`pnpm sdk:pack` cleans each package's `dist/`, compiles fresh `.mjs` + `.d.mts` outputs, verifies tarball file allowlists, generates `release-manifest.json` and `SHA256SUMS.txt`, and verifies installation in an isolated offline pnpm consumer (including frozen-lockfile reinstall, Node ESM smoke test, and strict `tsc --noEmit` with `skipLibCheck: false` across all 12 public subpaths).
+`pnpm sdk:pack` cleans each package's `dist/`, compiles fresh `.mjs` + `.d.mts` outputs, verifies tarball file allowlists, generates `release-manifest.json` and `SHA256SUMS.txt`, and verifies installation in an isolated offline pnpm consumer (including frozen-lockfile reinstall, Node ESM smoke test with exact capability/tool/error-code set assertions, and strict `tsc --noEmit` with `skipLibCheck: false` across all 13 public subpaths under `NodeNext` + DOM, minimal `NodeNext`, real `@types/node` `NodeNext`, and `Bundler` + DOM).
 
 ## Mode B: Upgrading a template derivative
 

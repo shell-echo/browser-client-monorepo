@@ -1,5 +1,5 @@
 import type { EditorAdapterDescriptor, EditorReference } from "@browser-client/browser-agent"
-import { boundedJson, capabilities, editorMethod, fail, identifier, record } from "./protocol.mts"
+import { capabilities, editorMethod, fail, identifier, record, snapshotBoundedJson } from "./protocol.mts"
 import type { AccessRequest, Capability, Port, Topic } from "./protocol.mts"
 
 export interface Sender {
@@ -176,12 +176,14 @@ export function sameReference(left: EditorReference, right: EditorReference): bo
 }
 
 export function decodePersistedGrantEnvelope(
-  value: unknown,
+  raw: unknown,
   isOriginAllowed: (origin: string) => boolean,
   descriptors: readonly EditorAdapterDescriptor[],
 ): { corrupted: boolean; paused: boolean; grants: Grant[] } {
+  const snap = snapshotBoundedJson(raw)
+  if (!snap.ok) return { corrupted: true, paused: true, grants: [] }
+  const value = snap.value
   if (
-    !boundedJson(value) ||
     !record(value) ||
     value.version !== 1 ||
     !Array.isArray(value.grants) ||
@@ -207,7 +209,7 @@ export function decodePersistedGrantEnvelope(
       Array.isArray(g.capabilities) &&
       g.capabilities.length > 0 &&
       new Set(g.capabilities).size === g.capabilities.length &&
-      g.capabilities.every((c) => capabilities.includes(c as Capability)) &&
+      g.capabilities.every((c) => typeof c === "string" && capabilities.includes(c as Capability)) &&
       typeof g.expiresAt === "number" &&
       g.expiresAt > now &&
       g.expiresAt <= now + 3_600_000 &&

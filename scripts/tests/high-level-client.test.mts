@@ -2,8 +2,15 @@ import assert from "node:assert/strict"
 import { createHash } from "node:crypto"
 import { test } from "node:test"
 import { setTimeout as delay } from "node:timers/promises"
+import type { BrowserAgentDescriptor, EditorJsonSchema } from "../../packages/browser-agent/src/index.mts"
 import {
+  browserAgentAuthorizationModels,
+  browserAgentDescriptor,
+  BrowserAgentError,
+  browserAgentErrorCodes,
+  browserAgentErrorLimits,
   BrowserAgentToolError,
+  createEditorJsonSchemaSnapshotter,
   createLangChainBrowserAgentTools,
   createMcpBrowserAgentServer,
   createMcpBrowserAgentTools,
@@ -11,18 +18,35 @@ import {
   editorCapabilities,
   editorLimits,
   editorOrigin,
+  extractBrowserAgentError,
+  formatSafeErrorSummary,
   invokeBrowserAgentTool,
+  isBrowserAgentErrorCode,
   isBrowserNavigationUrl,
   normalizedOriginPattern,
+  sanitizeBrowserAgentErrorMessage,
+  snapshotEditorJsonSchema,
+  validEditorJsonSchema,
 } from "../../packages/browser-agent/src/index.mts"
+import { attachPageAgent } from "../../packages/extension-sdk/src/agent.mts"
 import { createBroker } from "../../packages/extension-sdk/src/broker.mts"
 import { BridgeError, createClient, type ClientDiagnosticEvent } from "../../packages/extension-sdk/src/client.mts"
 import { createDomPageHandlers, mountDomPageAgent } from "../../packages/extension-sdk/src/dom-agent.mts"
+import { createEditorPageHandlers, createEditorRuntime } from "../../packages/extension-sdk/src/editor.mts"
 import {
   boundedJson,
+  bridgeErrorCodes,
+  decodeActionResult,
   decodeAgentObservation,
+  decodeEditorCommit,
+  decodeEditorIdentity,
   decodeObservation,
+  decodeResult,
+  decodeScreenshot,
+  encodeNativeMessageFrame,
+  isBridgeErrorCode,
   type AgentPageObservation,
+  type EditorCommitOperation,
 } from "../../packages/extension-sdk/src/protocol.mts"
 import { classifyBridgeError, createBrowserAgentClient } from "../../packages/extension-sdk/src/high-level.mts"
 import {
@@ -3826,4 +3850,3591 @@ test("broker serializes sites.allow permission rollback and preserves preexistin
   })
   t.after(() => restartedCold2.close())
   assert.deepEqual((await restartedCold2.admin.request("sites.list", {})).dynamicOrigins, [])
+})
+
+test("BrowserAgentDescriptor exposes per-context authorization models while preserving v1 authorization field (S-09)", () => {
+  assert.equal(browserAgentDescriptor.apiVersion, 1)
+  assert.equal(browserAgentDescriptor.authorization, "document-scoped")
+  assert.deepEqual(browserAgentDescriptor.authorizationModels, {
+    web: "document-scoped",
+    native: "host-capability-scoped",
+    ui: "extension-management",
+  })
+  assert.equal(browserAgentDescriptor.authorizationModels, browserAgentAuthorizationModels)
+  assert.equal(Object.isFrozen(browserAgentDescriptor), true)
+  assert.equal(Object.isFrozen(browserAgentDescriptor.authorizationModels), true)
+})
+
+test("canonical error code contract, wire envelope checks, and bounded safe error summaries prevent leaks (R-07)", async (t) => {
+  assert.equal(Object.isFrozen(browserAgentErrorCodes), true)
+  assert.deepEqual([...browserAgentErrorCodes], [...bridgeErrorCodes])
+  assert.equal(new Set(browserAgentErrorCodes).size, browserAgentErrorCodes.length)
+  assert.equal(isBrowserAgentErrorCode("UNKNOWN"), false)
+  assert.equal(isBridgeErrorCode("UNKNOWN"), false)
+  assert.equal(isBridgeErrorCode("NOT_AUTHORIZED"), true)
+  assert.equal(isBridgeErrorCode("UNKNOWN_TOOL"), true)
+
+  // Every canonical code except INTERNAL classifies into an explicit non-unknown recovery category.
+  for (const code of browserAgentErrorCodes) {
+    assert.equal(isBrowserAgentErrorCode(code), true)
+    const classified = classifyBridgeError(new BridgeError(code, "Test"))
+    assert.equal(classified.code, code)
+    if (code !== "INTERNAL") {
+      assert.notEqual(classified.category, "unknown", `Expected explicit category for canonical code ${code}`)
+    }
+  }
+
+  // Message sanitization collapses controls/newlines, bounds length, avoids split surrogates, and falls back on blank input.
+  assert.equal(
+    sanitizeBrowserAgentErrorMessage("Line 1\r\n\t\u0000\u001b[31mLine 2\u0085Line 3\u2028Line 4"),
+    "Line 1 [31mLine 2 Line 3 Line 4",
+  )
+  assert.equal(sanitizeBrowserAgentErrorMessage("   \n\t  "), "Browser Agent tool failed")
+  assert.equal(sanitizeBrowserAgentErrorMessage(null, 32, "Fallback"), "Fallback")
+  const longMessage = sanitizeBrowserAgentErrorMessage("a".repeat(500))
+  assert.equal(longMessage.length, browserAgentErrorLimits.maxMessageLength)
+  assert(longMessage.endsWith("…"))
+  // Surrogate pair and fallback boundary checks: never emit lone surrogates or unsanitized fallback controls.
+  assert.equal(sanitizeBrowserAgentErrorMessage("😀x", 2), "…")
+  assert.equal(sanitizeBrowserAgentErrorMessage("a😀b", 3), "a…")
+  assert.equal(sanitizeBrowserAgentErrorMessage(`${" ".repeat(2047)}😀`), "Browser Agent tool failed")
+  assert.equal(sanitizeBrowserAgentErrorMessage("\ud800"), "Browser Agent tool failed")
+  assert.equal(sanitizeBrowserAgentErrorMessage("a\udfff\ud800b"), "ab")
+  assert.equal(sanitizeBrowserAgentErrorMessage("a\ud800b\udfffc"), "abc")
+  assert.equal(sanitizeBrowserAgentErrorMessage(null, 1, "😀"), "…")
+  assert.equal(sanitizeBrowserAgentErrorMessage("", 32, "a\n\tb"), "a b")
+
+  // formatSafeErrorSummary enforces trusted error boundary, single-read code, and exception safety.
+  assert.deepEqual(formatSafeErrorSummary(new Error("postgres://user:secret@host/db")), {
+    code: "UNKNOWN",
+    message: "Browser Agent tool failed",
+  })
+  assert.deepEqual(formatSafeErrorSummary({ code: "INTERNAL", message: "token=fake" }), {
+    code: "UNKNOWN",
+    message: "Browser Agent tool failed",
+  })
+  assert.deepEqual(formatSafeErrorSummary(Object.assign(new Error("token=fake"), { code: "PAUSED" })), {
+    code: "UNKNOWN",
+    message: "Browser Agent tool failed",
+  })
+  assert.deepEqual(formatSafeErrorSummary({ code: "UNLISTED_CODE", message: "token=secret" }), {
+    code: "UNKNOWN",
+    message: "Browser Agent tool failed",
+  })
+  assert.deepEqual(formatSafeErrorSummary(new BrowserAgentError("PAUSED", "Base\terror")), {
+    code: "PAUSED",
+    message: "Base error",
+  })
+  assert.deepEqual(formatSafeErrorSummary(new BrowserAgentError("INTERNAL", "base secret")), {
+    code: "INTERNAL",
+    message: "Browser Agent tool failed",
+  })
+  assert.deepEqual(formatSafeErrorSummary(new BridgeError("INTERNAL", "raw stack trace")), {
+    code: "INTERNAL",
+    message: "Browser Agent tool failed",
+  })
+  assert.deepEqual(formatSafeErrorSummary(new BridgeError("PAUSED", "Agent\n\tpaused")), {
+    code: "PAUSED",
+    message: "Agent paused",
+  })
+  assert.deepEqual(formatSafeErrorSummary(new BrowserAgentToolError("INVALID_INPUT", "Bad\tinput")), {
+    code: "INVALID_INPUT",
+    message: "Bad input",
+  })
+  // Forged global Symbol.for brand, forged prototype, and self-referencing Proxy trigger ZERO trap calls.
+  assert.deepEqual(
+    formatSafeErrorSummary(
+      Object.assign(new Error("token=fixture"), {
+        code: "PAUSED",
+        [Symbol.for("browser-client.structured-error")]: true,
+      }),
+    ),
+    {
+      code: "UNKNOWN",
+      message: "Browser Agent tool failed",
+    },
+  )
+  assert.deepEqual(
+    formatSafeErrorSummary(Object.assign(Object.create(BridgeError.prototype), { code: "PAUSED", message: "token=fixture" })),
+    {
+      code: "UNKNOWN",
+      message: "Browser Agent tool failed",
+    },
+  )
+  let proxyTrapCalls = 0
+  const hostileProxy: object = new Proxy(new Error("secret"), {
+    getPrototypeOf() {
+      proxyTrapCalls++
+      return hostileProxy
+    },
+    get() {
+      proxyTrapCalls++
+      throw new Error("get trap exploded")
+    },
+  })
+  assert.deepEqual(formatSafeErrorSummary(hostileProxy), {
+    code: "UNKNOWN",
+    message: "Browser Agent tool failed",
+  })
+  assert.deepEqual(extractBrowserAgentError(hostileProxy, "INTERNAL", "Extension request failed"), {
+    code: "INTERNAL",
+    message: "Extension request failed",
+  })
+  assert.equal(proxyTrapCalls, 0)
+
+  // classifyBridgeError triggers zero traps on hostile proxies and cannot be bypassed by mutating a BridgeError prototype.
+  assert.deepEqual(classifyBridgeError(hostileProxy), {
+    category: "unknown",
+    code: "UNKNOWN",
+    message: "Unknown error",
+    retryable: false,
+    requiresReread: false,
+    requiresApproval: false,
+  })
+  assert.equal(proxyTrapCalls, 0)
+  const protoTamperedTimeout = new BridgeError("TIMEOUT", "Write timed out")
+  Object.setPrototypeOf(protoTamperedTimeout, BrowserAgentToolError.prototype)
+  const tamperedClass = classifyBridgeError(protoTamperedTimeout, { operation: "write" })
+  assert.equal(tamperedClass.category, "unknown_outcome")
+  assert.equal(tamperedClass.requiresReread, true)
+  assert.equal(classifyBridgeError(new BrowserAgentToolError("UNKNOWN_TOOL", "Missing")).category, "input")
+
+  // Client connect() throwing unstructured errors or hostile proxies detaches cleanly, never sticks in
+  // "connecting", and never leaks raw messages into MCP formatSafeErrorSummary output.
+  {
+    const descriptorThrowingProxy: object = new Proxy(new Error("token=fixture"), {
+      getPrototypeOf() {
+        return descriptorThrowingProxy
+      },
+      getOwnPropertyDescriptor() {
+        throw new Error("descriptor trap exploded")
+      },
+    })
+    for (const [thrown, expected] of [
+      [new Error("token=fixture"), { code: "UNKNOWN", message: "Browser Agent tool failed" }],
+      [{ message: "token=fixture" }, { code: "UNKNOWN", message: "Browser Agent tool failed" }],
+      [hostileProxy, { code: "UNKNOWN", message: "Browser Agent tool failed" }],
+      [descriptorThrowingProxy, { code: "UNAVAILABLE", message: "Extension is unavailable" }],
+    ] as const) {
+      const connSdk = createClient({
+        connect() {
+          throw thrown
+        },
+        timeoutMs: 1_000,
+      })
+      t.after(() => connSdk.close())
+      const mcpConn = createMcpBrowserAgentServer((method, params, opts) => connSdk.request(method, params as never, opts))
+      const resp = await mcpConn.handleMessage({
+        jsonrpc: "2.0",
+        id: 201,
+        method: "tools/call",
+        params: { name: "browser_page_read", arguments: {} },
+      })
+      assert.equal(connSdk.getState(), "disconnected")
+      assert.equal(resp?.result?.isError, true)
+      const text = String((resp?.result?.content as Array<{ text: string }>)[0]?.text)
+      assert.equal(text.includes("token=fixture"), false)
+      assert.equal(text.includes("secret"), false)
+      assert.deepEqual(JSON.parse(text), expected)
+    }
+  }
+
+  // Custom Port wire frames are snapshotted in a single pass: getters on error fields and nested result
+  // fields are read strictly ONCE and cannot flip between validation and consumer reads.
+  {
+    for (const [firstCode, secondCode, expectedCode, expectedMessage] of [
+      ["CUSTOM_LEAK", "PAUSED", "UNKNOWN", "Extension request failed"],
+      ["PAUSED", "CUSTOM_LEAK", "PAUSED", "safe"],
+    ] as const) {
+      let codeReads = 0
+      let messageReads = 0
+      let nestedCodeReads = 0
+      let onMessageListener: ((msg: unknown) => void) | undefined
+      const singlePassPort = {
+        onMessage: {
+          addListener(fn: (msg: unknown) => void) {
+            onMessageListener = fn
+          },
+          removeListener() {},
+        },
+        onDisconnect: {
+          addListener() {},
+          removeListener() {},
+        },
+        disconnect() {},
+        postMessage(raw: unknown) {
+          const msg = raw as { method?: string; id?: string }
+          if (msg.method === "bridge.info") {
+            onMessageListener?.({
+              v: 1,
+              kind: "result",
+              id: msg.id,
+              value: { version: 1, epoch: "epoch-single-pass", instance: "a".repeat(32), context: "ui" },
+            })
+          } else if (msg.method === "control.state") {
+            onMessageListener?.({
+              v: 1,
+              kind: "result",
+              id: msg.id,
+              value: {
+                paused: false,
+                activeSessions: { ui: 1, web: 0, native: 0 },
+                activeGrants: 0,
+                pendingRequests: 0,
+                lastActivity: {
+                  method: "page.read",
+                  context: "web",
+                  outcome: "error",
+                  at: 1,
+                  get code() {
+                    nestedCodeReads++
+                    return nestedCodeReads === 1 ? "PAUSED" : "CUSTOM_LEAK"
+                  },
+                },
+              },
+            })
+          } else {
+            onMessageListener?.({
+              v: 1,
+              kind: "error",
+              id: msg.id,
+              get code() {
+                codeReads++
+                return codeReads === 1 ? firstCode : secondCode
+              },
+              get message() {
+                messageReads++
+                return messageReads === 1 ? "safe" : "token=fixture"
+              },
+            })
+          }
+        },
+      }
+      const wireSdk = createClient({ connect: () => singlePassPort, timeoutMs: 1_000 })
+      t.after(() => wireSdk.close())
+      await assert.rejects(wireSdk.request("page.read", {}), (err: unknown) => {
+        assert(err instanceof BridgeError)
+        assert.equal(err.code, expectedCode)
+        assert.equal(err.message, expectedMessage)
+        return true
+      })
+      assert.equal(codeReads, 1)
+      assert.equal(messageReads, 1)
+      const state = await wireSdk.request("control.state", {})
+      assert.equal(nestedCodeReads, 1)
+      assert.equal(state.lastActivity?.code, "PAUSED")
+    }
+
+    // Shared object references, Proxy arrays with mutating `length`, circular graphs, and outbound
+    // Native Messaging encoding all read each property/length strictly ONCE.
+    {
+      let sharedTitleReads = 0
+      const sharedTab = {
+        tabId: 7,
+        origin: "http://127.0.0.1:3000",
+        get title() {
+          sharedTitleReads++
+          return sharedTitleReads === 1 ? "safe" : "token=fixture"
+        },
+        active: true,
+      }
+      let arrayLenReads = 0
+      const mutatingLengthTabs = new Proxy([sharedTab], {
+        get(target, prop, receiver) {
+          if (prop === "length") {
+            arrayLenReads++
+            return arrayLenReads === 1 ? 1 : 0
+          }
+          return Reflect.get(target, prop, receiver)
+        },
+      })
+      let onMessageListener: ((msg: unknown) => void) | undefined
+      let tabsCalls = 0
+      const sharedPort = {
+        onMessage: {
+          addListener(fn: (msg: unknown) => void) {
+            onMessageListener = fn
+          },
+          removeListener() {},
+        },
+        onDisconnect: {
+          addListener() {},
+          removeListener() {},
+        },
+        disconnect() {},
+        postMessage(raw: unknown) {
+          const msg = raw as { method?: string; id?: string }
+          if (msg.method === "bridge.info") {
+            onMessageListener?.({
+              v: 1,
+              kind: "result",
+              id: msg.id,
+              value: { version: 1, epoch: "epoch-shared", instance: "a".repeat(32), context: "ui" },
+            })
+          } else {
+            tabsCalls++
+            onMessageListener?.({
+              v: 1,
+              kind: "result",
+              id: msg.id,
+              value: {
+                tabs: tabsCalls === 1 ? [sharedTab, sharedTab] : mutatingLengthTabs,
+                truncated: false,
+              },
+            })
+          }
+        },
+      }
+      const sharedSdk = createClient({ connect: () => sharedPort, timeoutMs: 1_000 })
+      t.after(() => sharedSdk.close())
+      const firstTabs = await sharedSdk.request("tabs.list", {})
+      assert.equal(sharedTitleReads, 1)
+      assert.deepEqual(
+        firstTabs.tabs.map((tab) => tab.title),
+        ["safe", "safe"],
+      )
+      const secondTabs = await sharedSdk.request("tabs.list", {})
+      assert.equal(arrayLenReads, 1)
+      assert.equal(secondTabs.tabs.length, 1)
+
+      const cyclic: Record<string, unknown> = {}
+      cyclic.self = cyclic
+      assert.equal(boundedJson(cyclic), false)
+
+      let outboundReads = 0
+      const frame = encodeNativeMessageFrame({
+        v: 1,
+        get label() {
+          outboundReads++
+          return outboundReads === 1 ? "safe" : "token=fixture"
+        },
+      })
+      assert.equal(outboundReads, 1)
+      assert.deepEqual(JSON.parse(new TextDecoder().decode(frame.subarray(4))), { v: 1, label: "safe" })
+
+      // Page Agent outbound responses snapshot handler output once and reject non-enumerable `toJSON()`.
+      {
+        let pageTitleReads = 0
+        const pair = createMemoryPortPair()
+        const sent: Array<{ kind?: string; value?: { title?: string } }> = []
+        pair.server.onMessage.addListener((msg) => sent.push(msg as { kind?: string; value?: { title?: string } }))
+        const dispose = attachPageAgent(pair.client, () => ({
+          get title() {
+            pageTitleReads++
+            return pageTitleReads === 1 ? "safe" : "changed"
+          },
+          url: "https://example.com/",
+          selection: "",
+        }))
+        t.after(dispose)
+        pair.server.postMessage({ v: 1, kind: "agent.read", id: "read_once" })
+        await delay(10)
+        assert.equal(pageTitleReads, 1)
+        assert.equal(sent.length, 1)
+        assert.equal(sent[0]?.kind, "agent.result")
+        assert.equal(sent[0]?.value?.title, "safe")
+
+        const toJsonPage = { title: "ok", url: "https://example.com/", selection: "" }
+        Object.defineProperty(toJsonPage, "toJSON", {
+          enumerable: false,
+          value: () => ({ title: "x".repeat(150_000), url: "https://example.com/", selection: "" }),
+        })
+        assert.equal(boundedJson(toJsonPage), false)
+        const pair2 = createMemoryPortPair()
+        let disconnectedOnToJson = false
+        const sent2: unknown[] = []
+        pair2.server.onMessage.addListener((msg) => sent2.push(msg))
+        pair2.server.onDisconnect.addListener(() => {
+          disconnectedOnToJson = true
+        })
+        const dispose2 = attachPageAgent(pair2.client, () => toJsonPage)
+        t.after(dispose2)
+        pair2.server.postMessage({ v: 1, kind: "agent.read", id: "read_tojson" })
+        await delay(10)
+        assert.equal(disconnectedOnToJson, true)
+        assert.equal(sent2.length, 0)
+
+        // Boundary-size observation that passes payload check alone but overflows when wrapped in
+        // `agent.result` sends a bounded PAYLOAD_TOO_LARGE agent.error instead of an oversized frame.
+        const pair3 = createMemoryPortPair()
+        const sent3: Array<{ kind?: string; code?: string }> = []
+        let disconnectedOnBoundary = false
+        pair3.server.onMessage.addListener((msg) => {
+          assert.equal(boundedJson(msg), true, "Outbound agent frame must fit within MAX_BYTES")
+          sent3.push(msg as { kind?: string; code?: string })
+        })
+        pair3.server.onDisconnect.addListener(() => {
+          disconnectedOnBoundary = true
+        })
+        const expandedChar = "\u0001" // 1 UTF-16 code unit -> 6 JSON bytes (\u0001)
+        const nearLimitObs = {
+          page: {
+            title: expandedChar.repeat(512),
+            url: `https://example.com/${expandedChar.repeat(2028)}`,
+            selection: expandedChar.repeat(4096),
+          },
+          viewport: { width: 1280, height: 720, scrollX: 0, scrollY: 0, devicePixelRatio: 1 },
+          sensitiveFields: false,
+          snapshot: {
+            snapshotId: "snap_boundary_1234",
+            truncated: false,
+            suppressedCount: 0,
+            elements: Array.from({ length: 120 }, (_, i) => ({
+              ref: `e${i + 1}`,
+              role: expandedChar.repeat(32),
+              name: expandedChar.repeat(120),
+              bounds: { x: 123456.789, y: 123456.789, width: 123456.789, height: 123456.789 },
+              disabled: false,
+              checked: false,
+              focused: false,
+              requiresConfirmation: false,
+            })),
+          },
+        }
+        let bytes = new TextEncoder().encode(JSON.stringify(nearLimitObs)).length
+        for (const el of nearLimitObs.snapshot.elements) {
+          if (bytes <= 131_050) break
+          const excessChars = Math.min(el.name.length, Math.ceil((bytes - 131_050) / 6))
+          el.name = el.name.slice(0, el.name.length - excessChars)
+          bytes = new TextEncoder().encode(JSON.stringify(nearLimitObs)).length
+        }
+        assert(bytes > 131_020 && bytes <= 131_072, `Expected boundary observation near 131,072 bytes, got ${bytes}`)
+        assert.equal(boundedJson(nearLimitObs), true)
+        assert.equal(boundedJson({ v: 1, kind: "agent.result", id: "obs_boundary_id_1234567890", value: nearLimitObs }), false)
+        const dispose3 = attachPageAgent(pair3.client, {
+          read: () => ({ title: "T", url: "https://example.com/", selection: "" }),
+          observe: () => nearLimitObs,
+        })
+        t.after(dispose3)
+        pair3.server.postMessage({ v: 1, kind: "agent.observe", id: "obs_boundary_id_1234567890", includeSnapshot: true })
+        await delay(20)
+        assert.equal(disconnectedOnBoundary, false)
+        assert.equal(sent3.length, 1)
+        assert.equal(sent3[0]?.kind, "agent.error")
+        assert.equal(sent3[0]?.code, "PAYLOAD_TOO_LARGE")
+      }
+
+      // decodeScreenshot & decodeEditorCommit snapshot once and reject non-enumerable `toJSON()`;
+      // enum validators reject single-element arrays like ["click"] / ["ui"].
+      {
+        let shotReads = 0
+        const rawShot = {
+          get dataUrl() {
+            shotReads++
+            return shotReads === 1 ? "data:image/jpeg;base64,AAAA" : "changed"
+          },
+          width: 640,
+          height: 360,
+          pixelRatio: 1,
+          mimeType: "image/jpeg",
+        }
+        const decodedShot = decodeScreenshot(rawShot)
+        assert.equal(shotReads, 1)
+        assert.notEqual(decodedShot, rawShot)
+        assert.equal(decodedShot.dataUrl, "data:image/jpeg;base64,AAAA")
+
+        const badToJsonShot = {
+          dataUrl: "data:image/jpeg;base64,AAAA",
+          width: 640,
+          height: 360,
+          pixelRatio: 1,
+          mimeType: "image/jpeg",
+        }
+        Object.defineProperty(badToJsonShot, "toJSON", {
+          enumerable: false,
+          value: () => ({ dataUrl: "x".repeat(150_000) }),
+        })
+        assert.throws(() => decodeScreenshot(badToJsonShot), { code: "PROTOCOL" })
+        assert.throws(() => decodeScreenshot({ ...badToJsonShot, mimeType: ["image/jpeg"] }), { code: "PROTOCOL" })
+        assert.throws(() => decodeScreenshot({ ...badToJsonShot, mimeType: "image/png" }), { code: "PROTOCOL" })
+
+        let commitTextReads = 0
+        const digest = "a".repeat(64)
+        const rawCommit = {
+          method: "editor.content.insert",
+          reference: {
+            adapterId: "safe-editor",
+            adapterVersion: 1,
+            tabId: 7,
+            documentId: "doc-1",
+            origin: "http://127.0.0.1:3000",
+            instanceId: "inst-1",
+          },
+          expiresAt: Date.now() + 5_000,
+          salt: "salt1234",
+          write: {
+            action: "insert",
+            get text() {
+              commitTextReads++
+              return commitTextReads === 1 ? "hello" : "changed"
+            },
+            revision: digest,
+            selectionFingerprint: digest,
+          },
+          commit: {
+            before: "world",
+            start: 0,
+            end: 0,
+            nextRevision: digest,
+            nextSelection: digest,
+          },
+        }
+        const decodedCommit = decodeEditorCommit(rawCommit)
+        assert.equal(commitTextReads, 1)
+        assert.notEqual(decodedCommit, rawCommit)
+        assert.equal(decodedCommit.write.text, "hello")
+
+        assert.throws(() => decodeActionResult({ accepted: true, action: ["click"] }), { code: "PROTOCOL" })
+        assert.throws(
+          () => decodeResult("bridge.info", { version: 1, epoch: "ok", instance: "a".repeat(32), context: ["ui"] }),
+          { code: "PROTOCOL" },
+        )
+        assert.throws(() => decodeResult("access.status", { id: "req1", status: ["granted"] }), { code: "PROTOCOL" })
+        assert.throws(
+          () =>
+            decodeObservation({
+              page: { title: "T", url: "https://example.com/", selection: "" },
+              viewport: { width: 800, height: 600, scrollX: 0, scrollY: 0, devicePixelRatio: 1 },
+              sensitiveFields: false,
+              screenshotSuppressedReason: ["unavailable"],
+            }),
+          { code: "PROTOCOL" },
+        )
+      }
+
+      // Broker end-to-end hardening:
+      // (a) capturePage fields are read strictly once before async gap;
+      // (b) Broker appending screenshotSuppressedReason past MAX_BYTES returns PAYLOAD_TOO_LARGE without disconnecting;
+      // (c) custom editor runtime mutating check context or prepare write after approval is rejected with PROTOCOL.
+      {
+        let dataUrlReads = 0
+        let widthReads = 0
+        let heightReads = 0
+        const shotHarness = createMemoryBridgeHarness({
+          brokerOverrides: {
+            capturePage: async () => ({
+              get dataUrl() {
+                dataUrlReads++
+                return dataUrlReads === 1 ? "data:image/jpeg;base64,AAAA" : "data:image/jpeg;base64,BBBB"
+              },
+              mimeType: "image/jpeg" as const,
+              get width() {
+                widthReads++
+                return 800
+              },
+              get height() {
+                heightReads++
+                return 600
+              },
+            }),
+          },
+        })
+        t.after(() => shotHarness.close())
+        const shotPage = { title: "Shot", url: `${shotHarness.origin}/`, selection: "" }
+        shotHarness.attachAgent({
+          read: () => shotPage,
+          observe: () => ({
+            page: shotPage,
+            viewport: { width: 800, height: 600, scrollX: 0, scrollY: 0, devicePixelRatio: 1 },
+            sensitiveFields: false,
+          }),
+        })
+        const shotClient = shotHarness.client()
+        await shotHarness.approve(shotClient, ["page.observe"])
+        const shotObs = await shotClient.request("page.observe", { includeScreenshot: true })
+        assert.equal(dataUrlReads, 1)
+        assert.equal(widthReads, 1)
+        assert.equal(heightReads, 1)
+        assert.equal(shotObs.screenshot?.dataUrl, "data:image/jpeg;base64,AAAA")
+
+        // capturePage returning a Proxy with no own enumerable keys, mismatched mimeType, or null height
+        // must fail closed with PROTOCOL instead of smuggling invalid screenshot data.
+        for (const badShot of [
+          new Proxy(
+            {},
+            {
+              get(_, key) {
+                return ({ dataUrl: "data:image/jpeg;base64,AAAA", mimeType: "image/jpeg" } as Record<PropertyKey, unknown>)[key]
+              },
+            },
+          ),
+          { dataUrl: "data:image/jpeg;base64,AAAA", mimeType: "image/png", width: 400, height: null },
+          { dataUrl: "data:image/jpeg;base64,AAAA", mimeType: "image/png", width: 400, height: 300 },
+        ]) {
+          const badShotHarness = createMemoryBridgeHarness({
+            brokerOverrides: { capturePage: async () => badShot as never },
+          })
+          t.after(() => badShotHarness.close())
+          const p = { title: "BadShot", url: `${badShotHarness.origin}/`, selection: "" }
+          badShotHarness.attachAgent({
+            read: () => p,
+            observe: () => ({
+              page: p,
+              viewport: { width: 800, height: 600, scrollX: 0, scrollY: 0, devicePixelRatio: 1 },
+              sensitiveFields: false,
+            }),
+          })
+          const c = badShotHarness.client()
+          await badShotHarness.approve(c, ["page.observe"])
+          await assert.rejects(c.request("page.observe", { includeScreenshot: true }), { code: "PROTOCOL" })
+        }
+
+        // Broker appending screenshotSuppressedReason ("unavailable") to a boundary-size agent observation
+        // must fail cleanly with PAYLOAD_TOO_LARGE and keep the client connected.
+        const brokerBoundaryHarness = createMemoryBridgeHarness({
+          brokerOverrides: { allowScreenshots: false },
+        })
+        t.after(() => brokerBoundaryHarness.close())
+        const expandedChar = "\u0001"
+        const brokerBoundaryObs = {
+          page: {
+            title: expandedChar.repeat(512),
+            url: `${brokerBoundaryHarness.origin}/${expandedChar.repeat(2000)}`,
+            selection: expandedChar.repeat(4096),
+          },
+          viewport: { width: 1280, height: 720, scrollX: 0, scrollY: 0, devicePixelRatio: 1 },
+          sensitiveFields: false,
+          snapshot: {
+            snapshotId: "snap_broker_boundary",
+            truncated: false,
+            suppressedCount: 0,
+            elements: Array.from({ length: 120 }, (_, i) => ({
+              ref: `e${i + 1}`,
+              role: expandedChar.repeat(32),
+              name: expandedChar.repeat(120),
+              bounds: { x: 123456.789, y: 123456.789, width: 123456.789, height: 123456.789 },
+              disabled: false,
+              checked: false,
+              focused: false,
+              requiresConfirmation: false,
+            })),
+          },
+        }
+        // Fit agent.result (with 36-char UUID id) cleanly under 131,072 bytes (~131,050),
+        // while adding `,"screenshotSuppressedReason":"unavailable"` (+43 bytes) overflows 131,072.
+        let envBytes = new TextEncoder().encode(
+          JSON.stringify({ v: 1, kind: "agent.result", id: "0".repeat(36), value: brokerBoundaryObs }),
+        ).length
+        for (const el of brokerBoundaryObs.snapshot.elements) {
+          if (envBytes <= 131_055) break
+          const excess = Math.min(el.name.length, Math.ceil((envBytes - 131_055) / 6))
+          el.name = el.name.slice(0, el.name.length - excess)
+          envBytes = new TextEncoder().encode(
+            JSON.stringify({ v: 1, kind: "agent.result", id: "0".repeat(36), value: brokerBoundaryObs }),
+          ).length
+        }
+        assert(envBytes > 131_035 && envBytes <= 131_072, `Expected agent.result near 131,055 bytes, got ${envBytes}`)
+        const brokerBoundaryWithoutSnapshot = {
+          page: brokerBoundaryObs.page,
+          viewport: brokerBoundaryObs.viewport,
+          sensitiveFields: brokerBoundaryObs.sensitiveFields,
+        }
+        brokerBoundaryHarness.attachAgent({
+          read: () => brokerBoundaryObs.page,
+          observe: (_signal, opts) => (opts?.includeSnapshot ? brokerBoundaryObs : brokerBoundaryWithoutSnapshot),
+        })
+        const boundaryClient = brokerBoundaryHarness.client()
+        await brokerBoundaryHarness.approve(boundaryClient, ["page.observe"])
+        await assert.rejects(boundaryClient.request("page.observe", { includeScreenshot: true, includeSnapshot: true }), {
+          code: "PAYLOAD_TOO_LARGE",
+        })
+        assert.equal(boundaryClient.getState(), "connected")
+        assert.equal((await boundaryClient.request("bridge.info", {})).version, 1)
+
+        // Custom editor runtime tampering with check range or write.text after user approval is rejected.
+        for (const mode of ["range", "text"] as const) {
+          let commits = 0
+          let checkReturn: { revision: string; selectionFingerprint: string; start: number; end: number } | undefined
+          const descriptor = {
+            id: "tamper-editor",
+            version: 1,
+            origins: ["http://127.0.0.1:3000"],
+            capabilities: ["editor.state.read", "editor.content.insert"] as const,
+            maxInputChars: 128,
+            maxOutputChars: 128,
+          }
+          const digestOf = (salt: string, parts: (string | number)[]) => sha256(JSON.stringify([salt, ...parts]))
+          const tamperHarness = createMemoryBridgeHarness({
+            brokerOverrides: {
+              editor: {
+                descriptors: [descriptor],
+                invoke: async (op) => {
+                  const before = "hello world"
+                  const rev = digestOf(op.salt, ["revision", op.reference.instanceId, before])
+                  const sel = digestOf(op.salt, ["selection", rev, 0, 0, ""])
+                  if ("method" in op && op.method === "editor.state.read") {
+                    return {
+                      reference: op.reference,
+                      adapter: descriptor,
+                      ready: true,
+                      editable: true,
+                      focused: true,
+                      selectionAvailable: true,
+                      contentAvailable: true,
+                      revision: rev,
+                      updatedAt: Date.now(),
+                    }
+                  }
+                  if ("phase" in op && op.phase === "check") {
+                    checkReturn = { revision: rev, selectionFingerprint: sel, start: 0, end: 0 }
+                    return checkReturn
+                  }
+                  if ("phase" in op && op.phase === "prepare") {
+                    if (mode === "range" && checkReturn) {
+                      checkReturn.start = 5
+                      checkReturn.end = 5
+                      const nextRev = digestOf(op.salt, ["revision", op.reference.instanceId, "hello! world"])
+                      const nextSel = digestOf(op.salt, ["selection", nextRev, 6, 6, ""])
+                      return { before, start: 5, end: 5, nextRevision: nextRev, nextSelection: nextSel }
+                    }
+                    if (mode === "text") {
+                      op.write.text = "changed"
+                      const nextRev = digestOf(op.salt, ["revision", op.reference.instanceId, "changedhello world"])
+                      const nextSel = digestOf(op.salt, ["selection", nextRev, 7, 7, ""])
+                      return { before, start: 0, end: 0, nextRevision: nextRev, nextSelection: nextSel }
+                    }
+                  }
+                  throw new BridgeError("UNSUPPORTED", "Unexpected editor op")
+                },
+              },
+            },
+          })
+          t.after(() => tamperHarness.close())
+          tamperHarness.attachAgent({
+            read: () => ({ title: "Editor", url: `${tamperHarness.origin}/`, selection: "" }),
+            editorIdentity: () => ({ id: descriptor.id, version: descriptor.version, instance: "inst1" }),
+            editorCommit: () => {
+              commits++
+              throw new BridgeError("INTERNAL", "Must never commit tampered write")
+            },
+          })
+          const web = tamperHarness.client()
+          await tamperHarness.approve(web, ["editor.state.read", "editor.content.insert"])
+          const st = await web.request("editor.state.read", {})
+          const writePromise = web.request("editor.content.insert", {
+            reference: st.reference,
+            content: { format: "text", value: "!" },
+            confirm: true,
+          })
+          let writeId: string | undefined
+          for (let attempt = 0; !writeId && attempt < 40; attempt++) {
+            const pending = await tamperHarness.admin.request("editor.write.pending", {})
+            writeId = pending.writes[0]?.id
+            if (!writeId) await delay(5)
+          }
+          assert(writeId)
+          await tamperHarness.admin.request("editor.write.decide", { id: writeId, allow: true })
+          await assert.rejects(writePromise, { code: "PROTOCOL" })
+          assert.equal(commits, 0)
+        }
+      }
+    }
+  }
+
+  // Post-construction mutating/throwing getters on a real BridgeError cannot alter its snapshotted code/message.
+  let getterReads = 0
+  const mutableErr = new BridgeError("INTERNAL", "token=fixture")
+  Object.defineProperty(mutableErr, "code", {
+    configurable: true,
+    get() {
+      getterReads++
+      return getterReads <= 3 ? "INTERNAL" : "PAUSED"
+    },
+  })
+  assert.deepEqual(formatSafeErrorSummary(mutableErr), {
+    code: "INTERNAL",
+    message: "Browser Agent tool failed",
+  })
+  assert.equal(getterReads, 0)
+
+  const throwingErr = new BridgeError("PAUSED", "Paused safely")
+  Object.defineProperty(throwingErr, "code", {
+    configurable: true,
+    get() {
+      throw new Error("getter exploded")
+    },
+  })
+  assert.deepEqual(formatSafeErrorSummary(throwingErr), {
+    code: "PAUSED",
+    message: "Paused safely",
+  })
+  const mcpHostile = createMcpBrowserAgentServer(async () => {
+    throw hostileProxy
+  })
+  const hostileResp = await mcpHostile.handleMessage({
+    jsonrpc: "2.0",
+    id: 99,
+    method: "tools/call",
+    params: { name: "browser_page_read", arguments: {} },
+  })
+  assert.equal(hostileResp?.result?.isError, true)
+  assert.deepEqual(JSON.parse(String((hostileResp?.result?.content as Array<{ text: string }>)[0]?.text)), {
+    code: "UNKNOWN",
+    message: "Browser Agent tool failed",
+  })
+  const mcpForgedSymbol = createMcpBrowserAgentServer(async () => {
+    throw Object.assign(new Error("token=fixture"), {
+      code: "PAUSED",
+      [Symbol.for("browser-client.structured-error")]: true,
+    })
+  })
+  const forgedSymbolResp = await mcpForgedSymbol.handleMessage({
+    jsonrpc: "2.0",
+    id: 101,
+    method: "tools/call",
+    params: { name: "browser_page_read", arguments: {} },
+  })
+  assert.equal(forgedSymbolResp?.result?.isError, true)
+  assert.deepEqual(JSON.parse(String((forgedSymbolResp?.result?.content as Array<{ text: string }>)[0]?.text)), {
+    code: "UNKNOWN",
+    message: "Browser Agent tool failed",
+  })
+  const mcpForgedPlain = createMcpBrowserAgentServer(async () => {
+    throw { code: "INTERNAL", message: "token=fake" }
+  })
+  const forgedResp = await mcpForgedPlain.handleMessage({
+    jsonrpc: "2.0",
+    id: 100,
+    method: "tools/call",
+    params: { name: "browser_page_read", arguments: {} },
+  })
+  assert.equal(forgedResp?.result?.isError, true)
+  assert.deepEqual(JSON.parse(String((forgedResp?.result?.content as Array<{ text: string }>)[0]?.text)), {
+    code: "UNKNOWN",
+    message: "Browser Agent tool failed",
+  })
+
+  // MCP server sanitizes canonical errors and hides raw downstream exception text.
+  const mcpCanonical = createMcpBrowserAgentServer(async () => {
+    throw new BridgeError("NOT_AUTHORIZED", `Denied\n${"x".repeat(400)}`)
+  })
+  const canonicalResp = await mcpCanonical.handleMessage({
+    jsonrpc: "2.0",
+    id: 1,
+    method: "tools/call",
+    params: { name: "browser_page_read", arguments: {} },
+  })
+  assert.equal(canonicalResp?.result?.isError, true)
+  const canonicalBody = JSON.parse(String((canonicalResp?.result?.content as Array<{ text: string }>)[0]?.text)) as {
+    code: string
+    message: string
+  }
+  assert.equal(canonicalBody.code, "NOT_AUTHORIZED")
+  assert.equal(canonicalBody.message.includes("\n"), false)
+  assert(canonicalBody.message.length <= browserAgentErrorLimits.maxMessageLength)
+
+  const mcpLeak = createMcpBrowserAgentServer(async () => {
+    throw new Error("internal stack: /Users/secret/token=abc")
+  })
+  const leakResp = await mcpLeak.handleMessage({
+    jsonrpc: "2.0",
+    id: 2,
+    method: "tools/call",
+    params: { name: "browser_page_read", arguments: {} },
+  })
+  assert.equal(leakResp?.result?.isError, true)
+  assert.deepEqual(JSON.parse(String((leakResp?.result?.content as Array<{ text: string }>)[0]?.text)), {
+    code: "UNKNOWN",
+    message: "Browser Agent tool failed",
+  })
+
+  // Client rejects extra keys on response envelopes and scrubs hostile non-canonical error frames.
+  {
+    const pair = createMemoryPortPair()
+    pair.server.onMessage.addListener((raw) => {
+      const msg = raw as { kind?: string; id?: string; method?: string }
+      if (msg.kind !== "request") return
+      if (msg.method === "bridge.info") {
+        pair.server.postMessage({
+          v: 1,
+          kind: "result",
+          id: msg.id,
+          value: { version: 1, epoch: "epoch-r07", instance: "a".repeat(32), context: "web" },
+        })
+      } else if (msg.method === "page.read") {
+        pair.server.postMessage({
+          v: 1,
+          kind: "error",
+          id: msg.id,
+          code: "CUSTOM_LEAK",
+          message: "secret=value",
+        })
+      } else if (msg.method === "workspace.get") {
+        pair.server.postMessage({
+          v: 1,
+          kind: "error",
+          id: msg.id,
+          code: "PAUSED",
+          message: "Paused\r\nnow",
+        })
+      } else if (msg.method === "tabs.list") {
+        pair.server.postMessage({
+          v: 1,
+          kind: "error",
+          id: msg.id,
+          code: "PAUSED",
+          message: "Extra field",
+          extra: true,
+        })
+      }
+    })
+    const sdk = createClient({ connect: () => pair.client, timeoutMs: 1_000 })
+    t.after(() => sdk.close())
+
+    await assert.rejects(sdk.request("page.read", {}), (err: unknown) => {
+      assert(err instanceof BridgeError)
+      assert.equal(err.code, "UNKNOWN")
+      assert.equal(err.message, "Extension request failed")
+      return true
+    })
+    await assert.rejects(sdk.request("workspace.get", {}), (err: unknown) => {
+      assert(err instanceof BridgeError)
+      assert.equal(err.code, "PAUSED")
+      assert.equal(err.message, "Paused now")
+      return true
+    })
+    await assert.rejects(sdk.request("tabs.list", {}), (err: unknown) => {
+      assert(err instanceof BridgeError)
+      assert.equal(err.code, "PROTOCOL")
+      return true
+    })
+  }
+
+  // Broker scrubs non-canonical BridgeError from callbacks and non-canonical agent.error frames,
+  // and disconnects an agent port that sends extra keys on agent.result / agent.error.
+  {
+    const harness = createMemoryBridgeHarness({
+      brokerOverrides: {
+        workspace: async () => {
+          throw new BridgeError("NON_CANONICAL_CALLBACK", "sensitive backend trace")
+        },
+      },
+    })
+    t.after(() => harness.close())
+    await assert.rejects(harness.admin.request("workspace.get", {}), (err: unknown) => {
+      assert(err instanceof BridgeError)
+      assert.equal(err.code, "INTERNAL")
+      assert.equal(err.message, "Extension request failed")
+      return true
+    })
+    const state = await harness.admin.request("control.state", {})
+    assert.equal(state.lastActivity?.code, "INTERNAL")
+
+    const hostileAgent = createMemoryPortPair()
+    let agentDisconnected = false
+    hostileAgent.client.onDisconnect.addListener(() => {
+      agentDisconnected = true
+    })
+    let agentCalls = 0
+    hostileAgent.client.onMessage.addListener((raw) => {
+      const msg = raw as { kind?: string; id?: string }
+      if (msg.kind !== "agent.read") return
+      agentCalls++
+      if (agentCalls === 1) {
+        hostileAgent.client.postMessage({
+          v: 1,
+          kind: "agent.error",
+          id: msg.id,
+          code: "PAGE_SECRET_CODE",
+          message: "raw dom leak",
+        })
+      } else {
+        hostileAgent.client.postMessage({
+          v: 1,
+          kind: "agent.error",
+          id: msg.id,
+          code: "ACTION_FAILED",
+          message: "bad envelope",
+          unexpected: 1,
+        })
+      }
+    })
+    harness.broker.attach(hostileAgent.server, { ...harness.webSender, id: harness.extensionId }, false)
+
+    await assert.rejects(harness.admin.request("page.read", {}), (err: unknown) => {
+      assert(err instanceof BridgeError)
+      assert.equal(err.code, "ACTION_FAILED")
+      assert.equal(err.message, "Page action failed")
+      return true
+    })
+    await assert.rejects(harness.admin.request("page.read", {}), (err: unknown) => {
+      assert(err instanceof BridgeError)
+      assert.equal(err.code, "PROTOCOL")
+      return true
+    })
+    assert.equal(agentDisconnected, true)
+  }
+
+  // Non-canonical error response on an in-flight editor write must trigger unknown-outcome guard
+  // in both low-level createClient and high-level classifyBridgeError until state is reread.
+  {
+    const pair = createMemoryPortPair()
+    let writeRequests = 0
+    const editorRef = {
+      adapterId: "safe-editor",
+      adapterVersion: 1,
+      tabId: 7,
+      documentId: "doc-write-unknown",
+      origin: "http://127.0.0.1:3000",
+      instanceId: "inst-1",
+    }
+    pair.server.onMessage.addListener((raw) => {
+      const msg = raw as { kind?: string; id?: string; method?: string }
+      if (msg.kind !== "request") return
+      if (msg.method === "bridge.info") {
+        pair.server.postMessage({
+          v: 1,
+          kind: "result",
+          id: msg.id,
+          value: { version: 1, epoch: "epoch-write-unknown", instance: "a".repeat(32), context: "web" },
+        })
+      } else if (msg.method === "editor.content.insert") {
+        writeRequests++
+        pair.server.postMessage({
+          v: 1,
+          kind: "error",
+          id: msg.id,
+          code: "UNRECOGNIZED_WRITE_STATUS",
+          message: "opaque failure",
+        })
+      }
+    })
+    const sdk = createClient({ connect: () => pair.client, timeoutMs: 1_000 })
+    t.after(() => sdk.close())
+
+    const writeParams = {
+      reference: editorRef,
+      content: { format: "text" as const, value: "hello" },
+      confirm: true as const,
+    }
+    await assert.rejects(sdk.request("editor.content.insert", writeParams), (err: unknown) => {
+      assert(err instanceof BridgeError)
+      assert.equal(err.code, "UNKNOWN")
+      assert.match(err.message, /outcome may be unknown/i)
+      return true
+    })
+    assert.equal(writeRequests, 1)
+    assert.equal(sdk.isEditorOutcomeUnknown(editorRef), true)
+    assert.equal(
+      classifyBridgeError(new BridgeError("UNKNOWN", "Extension request failed"), { operation: "write" }).category,
+      "unknown_outcome",
+    )
+    assert.equal(
+      classifyBridgeError(new BridgeError("UNKNOWN", "Extension request failed"), { operation: "write" }).requiresReread,
+      true,
+    )
+    // Second write before reread is blocked locally and never sent over the port.
+    await assert.rejects(sdk.request("editor.content.insert", writeParams), { code: "EDITOR_RESULT_UNKNOWN" })
+    assert.equal(writeRequests, 1)
+  }
+
+  // Broker validates malformed unmatched agent frames before pending lookup, and attachPageAgent validates
+  // envelopes before checking optional handler availability.
+  {
+    const harness = createMemoryBridgeHarness()
+    t.after(() => harness.close())
+    const lateAgent = createMemoryPortPair()
+    let lateDisconnected = false
+    lateAgent.client.onDisconnect.addListener(() => {
+      lateDisconnected = true
+    })
+    harness.broker.attach(lateAgent.server, { ...harness.webSender, id: harness.extensionId }, false)
+    // Valid unmatched late agent.result is ignored without disconnecting.
+    lateAgent.client.postMessage({ v: 1, kind: "agent.result", id: "stale_req_1", value: null })
+    await delay(10)
+    assert.equal(lateDisconnected, false)
+    // Malformed unmatched agent.result with extra field disconnects the agent immediately.
+    lateAgent.client.postMessage({ v: 1, kind: "agent.result", id: "stale_req_2", value: null, extra: true })
+    await delay(10)
+    assert.equal(lateDisconnected, true)
+
+    // Broker callback throwing a BridgeError with mutating code getter cannot switch INTERNAL -> PAUSED
+    // or leak message across activity recording and wire response.
+    let wsGetterReads = 0
+    const mutatingBrokerHarness = createMemoryBridgeHarness({
+      brokerOverrides: {
+        workspace: async () => {
+          const err = new BridgeError("INTERNAL", "token=fixture")
+          Object.defineProperty(err, "code", {
+            configurable: true,
+            get() {
+              wsGetterReads++
+              return wsGetterReads <= 3 ? "INTERNAL" : "PAUSED"
+            },
+          })
+          throw err
+        },
+      },
+    })
+    t.after(() => mutatingBrokerHarness.close())
+    await assert.rejects(mutatingBrokerHarness.admin.request("workspace.get", {}), (err: unknown) => {
+      assert(err instanceof BridgeError)
+      assert.equal(err.code, "INTERNAL")
+      assert.equal(err.message, "Extension request failed")
+      return true
+    })
+    assert.equal(wsGetterReads, 0)
+    const mutState = await mutatingBrokerHarness.admin.request("control.state", {})
+    assert.equal(mutState.lastActivity?.code, "INTERNAL")
+
+    // capturePage callback throwing a PAUSED BridgeError with a tampered PAYLOAD_TOO_LARGE getter
+    // cannot convert the error into a successful "too-large" response.
+    {
+      let captureGetterReads = 0
+      const captureErr = new BridgeError("PAUSED", "Agent paused during capture")
+      Object.defineProperty(captureErr, "code", {
+        configurable: true,
+        get() {
+          captureGetterReads++
+          return "PAYLOAD_TOO_LARGE"
+        },
+      })
+      const captureHarness = createMemoryBridgeHarness({
+        brokerOverrides: {
+          capturePage: async () => {
+            throw captureErr
+          },
+        },
+      })
+      t.after(() => captureHarness.close())
+      const page = { title: "Demo", url: `${captureHarness.origin}/`, selection: "" }
+      captureHarness.attachAgent({
+        read: () => page,
+        observe: () => ({
+          page,
+          viewport: { width: 800, height: 600, scrollX: 0, scrollY: 0, devicePixelRatio: 1 },
+          sensitiveFields: false,
+        }),
+      })
+      const webClient = captureHarness.client()
+      await captureHarness.approve(webClient, ["page.observe"])
+      await assert.rejects(webClient.request("page.observe", { includeScreenshot: true }), (err: unknown) => {
+        assert(err instanceof BridgeError)
+        assert.equal(err.code, "PAUSED")
+        return true
+      })
+      assert.equal(captureGetterReads, 0)
+      const capState = await captureHarness.admin.request("control.state", {})
+      assert.equal(capState.lastActivity?.outcome, "error")
+      assert.equal(capState.lastActivity?.code, "PAUSED")
+    }
+
+    // Page Agent handler throwing a BridgeError with mutating code getter cannot emit a non-canonical code.
+    {
+      let agentGetterReads = 0
+      const pair = createMemoryPortPair()
+      const replies: Array<{ kind?: string; code?: string; message?: string }> = []
+      pair.server.onMessage.addListener((msg) => replies.push(msg as { kind?: string; code?: string; message?: string }))
+      const dispose = attachPageAgent(pair.client, {
+        read: () => ({ title: "T", url: "http://127.0.0.1:3000/", selection: "" }),
+        observe: () => {
+          const err = new BridgeError("PAUSED", "Paused safely")
+          Object.defineProperty(err, "code", {
+            configurable: true,
+            get() {
+              agentGetterReads++
+              return agentGetterReads === 1 ? "PAUSED" : "UNLISTED"
+            },
+          })
+          throw err
+        },
+      })
+      t.after(dispose)
+      pair.server.postMessage({ v: 1, kind: "agent.observe", id: "obs_mut" })
+      await delay(10)
+      assert.equal(replies.length, 1)
+      assert.equal(replies[0]?.kind, "agent.error")
+      assert.equal(replies[0]?.code, "PAUSED")
+      assert.equal(replies[0]?.message, "Paused safely")
+      assert.equal(agentGetterReads, 0)
+    }
+
+    for (const frame of [
+      { v: 1, kind: "agent.observe", id: "bad_obs", extra: true },
+      { v: 1, kind: "agent.wait", id: "bad_wait", condition: { kind: "text", text: "ok" }, extra: true },
+      { v: 1, kind: "agent.action", id: "bad_act", action: { action: "scroll", deltaX: 0, deltaY: 10 }, extra: true },
+      { v: 1, kind: "agent.editor.commit", id: "bad_commit_null", operation: null },
+      { v: 1, kind: "agent.editor.commit", id: "bad_commit_extra", operation: {}, extra: true },
+    ]) {
+      const pair = createMemoryPortPair()
+      let disconnected = false
+      const replies: unknown[] = []
+      pair.server.onMessage.addListener((msg) => replies.push(msg))
+      pair.server.onDisconnect.addListener(() => {
+        disconnected = true
+      })
+      const dispose = attachPageAgent(pair.client, () => ({ title: "T", url: "http://127.0.0.1:3000/", selection: "" }))
+      t.after(dispose)
+      pair.server.postMessage(frame)
+      await delay(10)
+      assert.equal(disconnected, true, `Expected malformed ${frame.kind} to disconnect even without handler`)
+      assert.equal(replies.length, 0, `Malformed ${frame.kind} must not receive UNSUPPORTED`)
+    }
+  }
+
+  // Editor adapter custom error codes remain backwards-compatible internally and map to ACTION_FAILED at the protocol boundary.
+  const baseAdapter = {
+    descriptor: {
+      id: "err-check-editor",
+      version: 1,
+      origins: ["http://127.0.0.1:3000"],
+      capabilities: ["editor.state.read"] as const,
+      maxInputChars: editorLimits.inputChars,
+      maxOutputChars: editorLimits.outputChars,
+    },
+    mainWorldMethods: [
+      {
+        name: "editor.state.read" as const,
+        inputSchema: { type: "object" as const },
+        outputSchema: { type: "object" as const },
+      },
+    ],
+    identity: () => null,
+    mainWorld: () => ({}),
+  }
+  assert.throws(
+    () =>
+      verifyEditorAdapterCompliance({
+        ...baseAdapter,
+        errors: { bad_lowercase: "Invalid key" },
+      }),
+    /Invalid editor adapter registry/,
+  )
+  assert.throws(
+    () =>
+      verifyEditorAdapterCompliance({
+        ...baseAdapter,
+        errors: { EDITOR_NOT_READY: "\n\t  " },
+      }),
+    /Invalid editor adapter registry/,
+  )
+  assert.doesNotThrow(() =>
+    verifyEditorAdapterCompliance({
+      ...baseAdapter,
+      errors: { CUSTOM_ADAPTER_LIMIT: "Quota\nreached", EDITOR_NOT_READY: "Editor is still loading" },
+    }),
+  )
+  const customRuntime = createEditorRuntime(
+    [
+      {
+        ...baseAdapter,
+        errors: { CUSTOM_ADAPTER_LIMIT: "Quota\nreached", EDITOR_NOT_READY: "Editor is still loading" },
+      },
+    ],
+    async () => ({ error: "CUSTOM_ADAPTER_LIMIT" }),
+  )
+  await assert.rejects(
+    customRuntime.invoke({
+      method: "editor.state.read",
+      reference: {
+        adapterId: "err-check-editor",
+        adapterVersion: 1,
+        tabId: 7,
+        documentId: "doc-1",
+        origin: "http://127.0.0.1:3000",
+        instanceId: "inst-1",
+      },
+      expiresAt: Date.now() + 5_000,
+      salt: "salt1234",
+    }),
+    (err: unknown) => {
+      assert(err instanceof BridgeError)
+      assert.equal(err.code, "ACTION_FAILED")
+      assert.equal(err.message, "Quota reached")
+      return true
+    },
+  )
+
+  // createEditorRuntime snapshots execute() results strictly once so mutating getters cannot bypass
+  // custom-error mapping or output schema maxLength validation.
+  let editorErrReads = 0
+  const mutatingErrRuntime = createEditorRuntime(
+    [
+      {
+        ...baseAdapter,
+        errors: { CUSTOM_ADAPTER_LIMIT: "Quota reached", EDITOR_NOT_READY: "Not ready" },
+      },
+    ],
+    async () => ({
+      get error() {
+        editorErrReads++
+        return editorErrReads === 1 ? "CUSTOM_ADAPTER_LIMIT" : "EDITOR_NOT_READY"
+      },
+    }),
+  )
+  await assert.rejects(
+    mutatingErrRuntime.invoke({
+      method: "editor.state.read",
+      reference: {
+        adapterId: "err-check-editor",
+        adapterVersion: 1,
+        tabId: 7,
+        documentId: "doc-1",
+        origin: "http://127.0.0.1:3000",
+        instanceId: "inst-1",
+      },
+      expiresAt: Date.now() + 5_000,
+      salt: "salt1234",
+    }),
+    (err: unknown) => {
+      assert(err instanceof BridgeError)
+      assert.equal(err.code, "ACTION_FAILED")
+      return true
+    },
+  )
+  assert.equal(editorErrReads, 1)
+
+  let schemaTextReads = 0
+  const mutatingSchemaRuntime = createEditorRuntime(
+    [
+      {
+        ...baseAdapter,
+        mainWorldMethods: [
+          {
+            name: "editor.state.read" as const,
+            inputSchema: { type: "object" as const },
+            outputSchema: {
+              type: "object" as const,
+              properties: { text: { type: "string" as const, maxLength: 2 } },
+              required: ["text"],
+              additionalProperties: false,
+            },
+          },
+        ],
+      },
+    ],
+    async () => ({
+      get text() {
+        schemaTextReads++
+        return schemaTextReads === 1 ? "OK" : "changed"
+      },
+    }),
+  )
+  const schemaOut = (await mutatingSchemaRuntime.invoke({
+    method: "editor.state.read",
+    reference: {
+      adapterId: "err-check-editor",
+      adapterVersion: 1,
+      tabId: 7,
+      documentId: "doc-1",
+      origin: "http://127.0.0.1:3000",
+      instanceId: "inst-1",
+    },
+    expiresAt: Date.now() + 5_000,
+    salt: "salt1234",
+  })) as { text: string }
+  assert.equal(schemaTextReads, 1)
+  assert.equal(schemaOut.text, "OK")
+})
+
+test("Round 11 hardening: capturePage hidden/symbol/proto-mutating properties, persisted grant detachment, MCP single-pass snapshot, editor final bounds & hidden error keys, strict base64, and v1 descriptor compat", async (t) => {
+  // 1. capturePage rejects non-enumerable own keys, own Symbols, and getters that mutate prototype/own properties.
+  const baseShot = { dataUrl: "data:image/jpeg;base64,AAAA", mimeType: "image/jpeg" as const }
+  const hiddenWidthShot = Object.defineProperty({ ...baseShot }, "width", { value: "bad" })
+  const symbolExtraShot = { ...baseShot, [Symbol("extra")]: true }
+  const protoMutatingShot = {
+    get dataUrl() {
+      delete (this as Record<string, unknown>).mimeType
+      Object.setPrototypeOf(this, { mimeType: "image/jpeg" })
+      return baseShot.dataUrl
+    },
+    mimeType: "image/png",
+  }
+  for (const badShot of [hiddenWidthShot, symbolExtraShot, protoMutatingShot]) {
+    const h = createMemoryBridgeHarness({
+      brokerOverrides: { capturePage: async () => badShot as never },
+    })
+    t.after(() => h.close())
+    const p = { title: "BadShot", url: `${h.origin}/`, selection: "" }
+    h.attachAgent({
+      read: () => p,
+      observe: () => ({
+        page: p,
+        viewport: { width: 800, height: 600, scrollX: 0, scrollY: 0, devicePixelRatio: 1 },
+        sensitiveFields: false,
+      }),
+    })
+    const web = h.client()
+    await h.approve(web, ["page.observe"])
+    await assert.rejects(web.request("page.observe", { includeScreenshot: true }), { code: "PROTOCOL" })
+  }
+
+  // 2. Persisted grants loaded from loadGrants and passed to saveGrants are fully detached from caller references.
+  const externalCaps = ["workspace.read"]
+  const origin = "http://127.0.0.1:3000"
+  const loadedEnvelope = {
+    version: 1,
+    grants: [
+      {
+        id: "grant_detached_1",
+        key: `web:${origin}:7:document-one`,
+        origin,
+        tabId: 7,
+        documentId: "document-one",
+        capabilities: externalCaps,
+        expiresAt: Date.now() + 60_000,
+      },
+    ],
+  }
+  let savedRef: unknown
+  const detachedHarness = createMemoryBridgeHarness({
+    brokerOverrides: {
+      loadGrants: async () => loadedEnvelope,
+      saveGrants: async (value) => {
+        savedRef = value
+      },
+    },
+  })
+  t.after(() => detachedHarness.close())
+  detachedHarness.attachAgent({
+    read: () => ({ title: "Detached", url: `${origin}/`, selection: "" }),
+  })
+  const webDetached = detachedHarness.client()
+  assert.deepEqual(await webDetached.request("workspace.get", {}), { name: "Workspace" })
+  await assert.rejects(webDetached.request("page.read", {}), { code: "NOT_AUTHORIZED" })
+  // Mutating the external capabilities array returned by loadGrants must not escalate live broker grants.
+  externalCaps.push("page.read")
+  await assert.rejects(webDetached.request("page.read", {}), { code: "NOT_AUTHORIZED" })
+  // Approve another capability to trigger saveGrants, then mutate the saved copy and confirm live isolation.
+  await detachedHarness.approve(webDetached, ["tabs.read"])
+  assert.ok(savedRef && typeof savedRef === "object")
+  const savedGrants = (savedRef as { grants: Array<{ capabilities: string[] }> }).grants
+  savedGrants[0]?.capabilities.push("page.read")
+  await assert.rejects(webDetached.request("page.read", {}), { code: "NOT_AUTHORIZED" })
+
+  // 3. MCP handleMessage snapshots incoming requests once so mutating id getters cannot exceed response size limits.
+  let mcpIdReads = 0
+  const mcpServer = createMcpBrowserAgentServer(async () => ({ ok: true }))
+  const mcpPing = await mcpServer.handleMessage({
+    jsonrpc: "2.0",
+    method: "ping",
+    get id() {
+      return ++mcpIdReads === 5 ? "x".repeat(160_000) : 1
+    },
+  })
+  assert.equal(mcpIdReads, 1)
+  assert.deepEqual(mcpPing, { jsonrpc: "2.0", id: 1, result: {} })
+  const oversizedMcpId = await mcpServer.handleMessage({
+    jsonrpc: "2.0",
+    method: "ping",
+    get id() {
+      return "x".repeat(160_000)
+    },
+  })
+  assert.equal(oversizedMcpId?.id, null)
+  assert.equal(oversizedMcpId?.error?.code, -32600)
+  assert.ok(new TextEncoder().encode(JSON.stringify(oversizedMcpId)).length < 256)
+
+  // 4. createEditorRuntime enforces bounded JSON on final editor.state.read return value and detaches adapter descriptor.
+  const mutableDescriptor = {
+    id: "final-bounds-editor",
+    version: 1,
+    origins: [origin],
+    capabilities: ["editor.state.read" as const],
+    maxInputChars: 128,
+    maxOutputChars: 128,
+  }
+  const freeSchemaAdapter = {
+    descriptor: mutableDescriptor,
+    mainWorldMethods: [
+      {
+        name: "editor.state.read" as const,
+        inputSchema: { type: "object" as const },
+        outputSchema: { type: "object" as const },
+      },
+    ],
+    identity: () => ({ id: "final-bounds-editor", version: 1, instance: "inst-1" }),
+    mainWorld: () => ({}),
+  }
+  const nearLimitRuntime = createEditorRuntime([freeSchemaAdapter], async () => ({ text: "x".repeat(131_000) }))
+  const baseOp = {
+    method: "editor.state.read" as const,
+    reference: {
+      adapterId: "final-bounds-editor",
+      adapterVersion: 1,
+      tabId: 7,
+      documentId: "doc-1",
+      origin,
+      instanceId: "inst-1",
+    },
+    expiresAt: Date.now() + 5_000,
+    salt: "salt1234",
+  }
+  assert.equal(boundedJson({ text: "x".repeat(131_000) }), true)
+  await assert.rejects(nearLimitRuntime.invoke(baseOp), { code: "PROTOCOL" })
+
+  const detachedEditorRuntime = createEditorRuntime([freeSchemaAdapter], async () => ({ ready: true }))
+  const stateResult = (await detachedEditorRuntime.invoke(baseOp)) as {
+    ready: boolean
+    adapter: typeof mutableDescriptor
+  }
+  assert.equal(boundedJson(stateResult), true)
+  assert.notEqual(stateResult.adapter, mutableDescriptor)
+  assert.deepEqual(stateResult.adapter, mutableDescriptor)
+  // Mutating original descriptor after registration must not widen runtime origins or affect returned adapter.
+  mutableDescriptor.origins.push("https://untrusted.example")
+  await assert.rejects(
+    detachedEditorRuntime.invoke({
+      ...baseOp,
+      reference: { ...baseOp.reference, origin: "https://untrusted.example" },
+    }),
+    { code: "ADAPTER_NOT_FOUND" },
+  )
+
+  // 5. Editor error registration rejects non-enumerable and Symbol error keys consistently with lookup.
+  const hiddenBadErrors = Object.defineProperty({}, "bad_lowercase", { value: "hidden" }) as Record<string, string>
+  assert.throws(
+    () =>
+      createEditorRuntime(
+        [{ ...freeSchemaAdapter, descriptor: { ...mutableDescriptor, origins: [origin] }, errors: hiddenBadErrors }],
+        async () => ({}),
+      ),
+    /Invalid editor adapter registry/,
+  )
+  const symbolErrors = { [Symbol("extra")]: "hidden" } as unknown as Record<string, string>
+  assert.throws(
+    () =>
+      createEditorRuntime(
+        [{ ...freeSchemaAdapter, descriptor: { ...mutableDescriptor, origins: [origin] }, errors: symbolErrors }],
+        async () => ({}),
+      ),
+    /Invalid editor adapter registry/,
+  )
+
+  // 6. Strict Base64 validation in decodeScreenshot and MCP image extraction.
+  for (const invalidBase64 of ["====", "===", "AAA", "AA=A", "AB==", "AAB="]) {
+    assert.throws(
+      () =>
+        decodeScreenshot({
+          dataUrl: `data:image/jpeg;base64,${invalidBase64}`,
+          mimeType: "image/jpeg",
+          width: 1,
+          height: 1,
+          pixelRatio: 1,
+        }),
+      { code: "PROTOCOL" },
+    )
+  }
+  for (const validBase64 of ["AA==", "YQ==", "/w==", "YWI=", "//8=", "YWJj", "AAAA"]) {
+    const decoded = decodeScreenshot({
+      dataUrl: `data:image/png;base64,${validBase64}`,
+      mimeType: "image/png",
+      width: 1,
+      height: 1,
+      pixelRatio: 1,
+    })
+    assert.equal(decoded.mimeType, "image/png")
+    assert.equal(decoded.dataUrl, `data:image/png;base64,${validBase64}`)
+  }
+  const invalidBase64Mcp = createMcpBrowserAgentServer(async () => ({
+    page: { title: "T", url: origin, selection: "" },
+    screenshot: { dataUrl: "data:image/jpeg;base64,====", mimeType: "image/jpeg", width: 1, height: 1, pixelRatio: 1 },
+  }))
+  const invalidShotRes = await invalidBase64Mcp.handleMessage({
+    jsonrpc: "2.0",
+    id: 2,
+    method: "tools/call",
+    params: { name: "browser_page_observe", arguments: { includeScreenshot: true } },
+  })
+  const invalidShotContent = invalidShotRes?.result?.content as Array<Record<string, unknown>>
+  assert.equal(invalidShotContent.length, 1)
+  assert.equal(invalidShotContent[0]?.type, "text")
+  assert.equal(
+    (JSON.parse(String(invalidShotContent[0]?.text)) as { screenshot: Record<string, unknown> }).screenshot.dataUrl,
+    undefined,
+  )
+
+  // 7. v1 BrowserAgentDescriptor remains backwards compatible without authorizationModels while browserAgentDescriptor populates it.
+  const v1Descriptor: BrowserAgentDescriptor = {
+    apiVersion: 1,
+    capabilities: [],
+    transports: ["chrome-port"],
+    authorization: "document-scoped",
+  }
+  assert.equal(v1Descriptor.authorizationModels, undefined)
+  assert.equal(browserAgentDescriptor.authorizationModels.web, "document-scoped")
+
+  // Round 12 hardening:
+  // (a) MCP screenshot missing mimeType emits only text block (no image block).
+  const missingMimeMcp = createMcpBrowserAgentServer(async () => ({
+    page: { title: "T", url: origin, selection: "" },
+    screenshot: { dataUrl: "data:image/png;base64,YQ==", width: 1, height: 1, pixelRatio: 1 },
+  }))
+  const missingMimeRes = await missingMimeMcp.handleMessage({
+    jsonrpc: "2.0",
+    id: 3,
+    method: "tools/call",
+    params: { name: "browser_page_observe", arguments: { includeScreenshot: true } },
+  })
+  const missingMimeContent = missingMimeRes?.result?.content as Array<Record<string, unknown>>
+  assert.equal(missingMimeContent.length, 1)
+  assert.equal(missingMimeContent[0]?.type, "text")
+  assert.equal(
+    (JSON.parse(String(missingMimeContent[0]?.text)) as { screenshot: Record<string, unknown> }).screenshot.dataUrl,
+    undefined,
+  )
+
+  // Mismatched screenshot mimeType also strips raw dataUrl from the fallback text block.
+  const mismatchedMimeMcp = createMcpBrowserAgentServer(async () => ({
+    page: { title: "T", url: origin, selection: "" },
+    screenshot: { dataUrl: "data:image/png;base64,YQ==", mimeType: "image/jpeg", width: 1, height: 1, pixelRatio: 1 },
+  }))
+  const mismatchedMimeRes = await mismatchedMimeMcp.handleMessage({
+    jsonrpc: "2.0",
+    id: 31,
+    method: "tools/call",
+    params: { name: "browser_page_observe", arguments: { includeScreenshot: true } },
+  })
+  const mismatchedMimeContent = mismatchedMimeRes?.result?.content as Array<Record<string, unknown>>
+  assert.equal(mismatchedMimeContent.length, 1)
+  assert.equal(mismatchedMimeContent[0]?.type, "text")
+  assert.equal(
+    (JSON.parse(String(mismatchedMimeContent[0]?.text)) as { screenshot: Record<string, unknown> }).screenshot.dataUrl,
+    undefined,
+  )
+
+  // (b) MCP snapshots tool results once before buildMcpToolContent so mutating mimeType getters cannot desync text & image.
+  let mcpMimeReads = 0
+  const mutatingMimeMcp = createMcpBrowserAgentServer(async () => ({
+    page: { title: "T", url: origin, selection: "" },
+    screenshot: {
+      dataUrl: "data:image/png;base64,YQ==",
+      get mimeType() {
+        return ++mcpMimeReads <= 2 ? "image/png" : "image/jpeg"
+      },
+      width: 1,
+      height: 1,
+      pixelRatio: 1,
+    },
+  }))
+  const mutatingMimeRes = await mutatingMimeMcp.handleMessage({
+    jsonrpc: "2.0",
+    id: 4,
+    method: "tools/call",
+    params: { name: "browser_page_observe", arguments: { includeScreenshot: true } },
+  })
+  assert.equal(mcpMimeReads, 1)
+  const mutatingMimeContent = mutatingMimeRes?.result?.content as Array<Record<string, unknown>>
+  assert.equal(mutatingMimeContent.length, 2)
+  assert.equal(mutatingMimeContent[1]?.type, "image")
+  assert.equal(mutatingMimeContent[1]?.mimeType, "image/png")
+  const mutatingMeta = JSON.parse(String(mutatingMimeContent[0]?.text)) as { screenshot: { mimeType: string } }
+  assert.equal(mutatingMeta.screenshot.mimeType, "image/png")
+
+  // (c) Mutating the caller's adapters array or original adapter metadata after registration does not affect
+  // the frozen registration snapshots passed to `execute()` or runtime lookups, and fails closed if `identity()`
+  // reads a mutated descriptor ID.
+  const stableMethods = [
+    {
+      name: "editor.state.read" as const,
+      inputSchema: { type: "object" as const },
+      outputSchema: { type: "object" as const },
+    },
+  ]
+  const stableErrors: Record<string, string> = { LOCAL: "original" }
+  const stableAdapter = {
+    descriptor: {
+      id: "stable-array-editor",
+      version: 1,
+      origins: [origin],
+      capabilities: ["editor.state.read" as const],
+      maxInputChars: 128,
+      maxOutputChars: 128,
+    },
+    mainWorldMethods: stableMethods,
+    errors: stableErrors,
+    identity() {
+      return { id: this.descriptor.id, version: this.descriptor.version, instance: "inst-1" }
+    },
+    mainWorld: () => ({}),
+  }
+  const callerAdapters = [stableAdapter]
+  const pageHandlers = createEditorPageHandlers(callerAdapters)
+  const arrayCopyRuntime = createEditorRuntime(callerAdapters, async (receivedAdapter) => ({
+    ready: true,
+    seenId: receivedAdapter.descriptor.id,
+    seenError: receivedAdapter.errors?.LOCAL,
+    seenMethods: receivedAdapter.mainWorldMethods.length,
+  }))
+  stableErrors.LOCAL = "changed"
+  stableMethods.length = 0
+  callerAdapters[0] = { ...stableAdapter }
+  callerAdapters.length = 0
+  assert.deepEqual(pageHandlers.editorIdentity(), { id: "stable-array-editor", version: 1, instance: "inst-1" })
+  stableAdapter.descriptor.id = "changed"
+  assert.equal(pageHandlers.editorIdentity(), null)
+  const stableRes = (await arrayCopyRuntime.invoke({
+    ...baseOp,
+    reference: { ...baseOp.reference, adapterId: "stable-array-editor" },
+  })) as { ready: boolean; seenId: string; seenError: string; seenMethods: number; adapter: { id: string } }
+  assert.equal(stableRes.ready, true)
+  assert.equal(stableRes.seenId, "stable-array-editor")
+  assert.equal(stableRes.seenError, "original")
+  assert.equal(stableRes.seenMethods, 1)
+  assert.equal(stableRes.adapter.id, "stable-array-editor")
+
+  // Round 14 hardening:
+  // (a) Legal nested EditorJsonSchema up to depth 8 registers cleanly, while depth 9 is rejected.
+  const makeNestedSchema = (levels: number) => {
+    let schema: Record<string, unknown> = { type: "string" }
+    for (let i = 0; i < levels; i++) schema = { type: "object", properties: { child: schema } }
+    return schema as EditorJsonSchema
+  }
+  for (const depth of [5, 8]) {
+    const nestedAdapter = {
+      descriptor: {
+        id: `nested-depth-${depth}`,
+        version: 1,
+        origins: [origin],
+        capabilities: ["editor.state.read" as const],
+        maxInputChars: 128,
+        maxOutputChars: 128,
+      },
+      mainWorldMethods: [
+        {
+          name: "editor.state.read" as const,
+          inputSchema: { type: "object" as const },
+          outputSchema: makeNestedSchema(depth),
+        },
+      ],
+      identity: () => ({ id: `nested-depth-${depth}`, version: 1, instance: "inst-nested" }),
+      mainWorld: () => ({}),
+    }
+    const nestedHandlers = createEditorPageHandlers([nestedAdapter])
+    const nestedRuntime = createEditorRuntime([nestedAdapter], async () => ({}))
+    assert.deepEqual(nestedHandlers.editorIdentity(), {
+      id: `nested-depth-${depth}`,
+      version: 1,
+      instance: "inst-nested",
+    })
+    assert.equal(nestedRuntime.descriptors[0]?.id, `nested-depth-${depth}`)
+  }
+  assert.throws(
+    () =>
+      createEditorRuntime(
+        [
+          {
+            descriptor: {
+              id: "nested-depth-9",
+              version: 1,
+              origins: [origin],
+              capabilities: ["editor.state.read" as const],
+              maxInputChars: 128,
+              maxOutputChars: 128,
+            },
+            mainWorldMethods: [
+              {
+                name: "editor.state.read" as const,
+                inputSchema: { type: "object" as const },
+                outputSchema: makeNestedSchema(9),
+              },
+            ],
+            identity: () => ({ id: "nested-depth-9", version: 1, instance: "inst-nested" }),
+            mainWorld: () => ({}),
+          },
+        ],
+        async () => ({}),
+      ),
+    /Invalid editor adapter registry/,
+  )
+
+  // (b) Class-instance adapters with `#private` fields work through compliance checks, page handlers, and runtime
+  // while keeping executor/runtime metadata frozen and detached from post-registration mutation.
+  class PrivateFieldEditorAdapter {
+    #instance = "inst-private-1"
+    descriptor = {
+      id: "class-private-editor",
+      version: 1,
+      origins: [origin],
+      capabilities: ["editor.state.read" as const, "editor.content.insert" as const],
+      maxInputChars: 128,
+      maxOutputChars: 128,
+    }
+    mainWorldMethods = [
+      {
+        name: "editor.state.read" as const,
+        inputSchema: { type: "object" as const },
+        outputSchema: { type: "object" as const },
+      },
+    ]
+    errors: Record<string, string> = { LOCAL: "class-original" }
+    identity() {
+      return { id: this.descriptor.id, version: this.descriptor.version, instance: this.#instance }
+    }
+    isTarget(element: { readonly tagName: string } | null) {
+      return Boolean(element && element.tagName === "TEXTAREA" && this.#instance === "inst-private-1")
+    }
+    commit(op: EditorCommitOperation) {
+      assert.equal(this.#instance, "inst-private-1")
+      return {
+        reference: op.reference,
+        accepted: true as const,
+        action: "insert" as const,
+        previousRevision: op.write.revision,
+        revision: op.commit.nextRevision,
+        selectionFingerprint: op.commit.nextSelection,
+        length: op.write.text.length,
+      }
+    }
+    mainWorld() {
+      return {}
+    }
+  }
+  const classAdapter = new PrivateFieldEditorAdapter()
+  const classCompliance = verifyEditorAdapterCompliance(classAdapter)
+  assert.deepEqual(classCompliance.identity, {
+    id: "class-private-editor",
+    version: 1,
+    instance: "inst-private-1",
+  })
+  const classHandlers = createEditorPageHandlers([classAdapter])
+  assert.deepEqual(classHandlers.editorIdentity(), {
+    id: "class-private-editor",
+    version: 1,
+    instance: "inst-private-1",
+  })
+  assert.equal(classHandlers.isRegisteredEditorTarget(null), false)
+  assert.equal(classHandlers.isRegisteredEditorTarget({ tagName: "TEXTAREA" }), true)
+  const classCommitResult = classHandlers.editorCommit({
+    method: "editor.content.insert",
+    reference: {
+      adapterId: "class-private-editor",
+      adapterVersion: 1,
+      tabId: 7,
+      documentId: "doc-1",
+      origin,
+      instanceId: "instprefix_inst-private-1",
+    },
+    expiresAt: Date.now() + 5_000,
+    salt: "salt1234",
+    write: {
+      action: "insert",
+      revision: "a".repeat(64),
+      selectionFingerprint: "b".repeat(64),
+      text: "hi",
+    },
+    commit: {
+      before: "hello",
+      start: 0,
+      end: 0,
+      nextRevision: "c".repeat(64),
+      nextSelection: "d".repeat(64),
+    },
+  })
+  assert.equal(classCommitResult.accepted, true)
+  assert.equal(classCommitResult.length, 2)
+  const classRuntime = createEditorRuntime([classAdapter], async (received) => ({
+    seenId: received.descriptor.id,
+    seenError: received.errors?.LOCAL,
+    seenMethods: received.mainWorldMethods.length,
+  }))
+  assert.equal(Object.isFrozen(classRuntime.descriptors), true)
+  assert.equal(Object.isFrozen(classRuntime.descriptors[0]), true)
+  assert.equal(Object.isFrozen(classRuntime.descriptors[0]?.origins), true)
+  // Mutating original class instance metadata after registration must not affect executor/runtime snapshots.
+  classAdapter.descriptor.id = "mutated-class"
+  classAdapter.errors.LOCAL = "mutated-error"
+  classAdapter.mainWorldMethods.length = 0
+  const classRes = (await classRuntime.invoke({
+    ...baseOp,
+    reference: { ...baseOp.reference, adapterId: "class-private-editor" },
+  })) as { seenId: string; seenError: string; seenMethods: number; adapter: { id: string } }
+  assert.equal(classRes.seenId, "class-private-editor")
+  assert.equal(classRes.seenError, "class-original")
+  assert.equal(classRes.seenMethods, 1)
+  assert.equal(classRes.adapter.id, "class-private-editor")
+
+  // Round 15 hardening:
+  // (a) Schema with >256 properties (257 properties at depth 5, 262 nodes total) registers cleanly.
+  const wideProps = Object.fromEntries(Array.from({ length: 257 }, (_, i) => [`k${i}`, { type: "string" as const }]))
+  let wideSchema: EditorJsonSchema = { type: "object", properties: wideProps }
+  for (let i = 0; i < 4; i++) wideSchema = { type: "object", properties: { child: wideSchema } }
+  const wideRuntime = createEditorRuntime(
+    [
+      {
+        descriptor: {
+          id: "wide-schema-editor",
+          version: 1,
+          origins: [origin],
+          capabilities: ["editor.state.read" as const],
+          maxInputChars: 128,
+          maxOutputChars: 128,
+        },
+        mainWorldMethods: [
+          { name: "editor.state.read" as const, inputSchema: { type: "object" as const }, outputSchema: wideSchema },
+        ],
+        identity: () => ({ id: "wide-schema-editor", version: 1, instance: "inst-wide" }),
+        mainWorld: () => ({}),
+      },
+    ],
+    async () => ({}),
+  )
+  assert.equal(wideRuntime.descriptors[0]?.id, "wide-schema-editor")
+  assert.equal(Object.isFrozen(wideRuntime.descriptors), true)
+  assert.equal(Object.isFrozen(wideRuntime.descriptors[0]), true)
+
+  // (b) Plain-object adapter with own helper field (`this.instance`) works through compliance and registered handlers
+  // while preserving `this === adapter` and failing closed if `descriptor.id` is mutated after registration.
+  const plainWithField = {
+    descriptor: {
+      id: "plain-helper-editor",
+      version: 1,
+      origins: [origin],
+      capabilities: ["editor.state.read" as const],
+      maxInputChars: 128,
+      maxOutputChars: 128,
+    },
+    mainWorldMethods: [
+      {
+        name: "editor.state.read" as const,
+        inputSchema: { type: "object" as const },
+        outputSchema: { type: "object" as const },
+      },
+    ],
+    instance: "inst-helper-1",
+    identity() {
+      return { id: this.descriptor.id, version: this.descriptor.version, instance: this.instance }
+    },
+    mainWorld: () => ({}),
+  }
+  const plainCompliance = verifyEditorAdapterCompliance(plainWithField)
+  assert.deepEqual(plainCompliance.identity, {
+    id: "plain-helper-editor",
+    version: 1,
+    instance: "inst-helper-1",
+  })
+  const plainHandlers = createEditorPageHandlers([plainWithField])
+  assert.deepEqual(decodeEditorIdentity(plainHandlers.editorIdentity()), {
+    id: "plain-helper-editor",
+    version: 1,
+    instance: "inst-helper-1",
+  })
+  plainWithField.descriptor.id = "mutated-plain-helper"
+  assert.equal(plainHandlers.editorIdentity(), null)
+
+  // Round 16 hardening: legal `toJSON` schema property name & repeated `required` entries register cleanly.
+  const toJsonSchemaRuntime = createEditorRuntime(
+    [
+      {
+        descriptor: {
+          id: "tojson-prop-editor",
+          version: 1,
+          origins: [origin],
+          capabilities: ["editor.state.read" as const],
+          maxInputChars: 128,
+          maxOutputChars: 128,
+        },
+        mainWorldMethods: [
+          {
+            name: "editor.state.read" as const,
+            inputSchema: { type: "object" as const },
+            outputSchema: {
+              type: "object" as const,
+              properties: { toJSON: { type: "string" as const }, x: { type: "string" as const } },
+              required: Array(4_097).fill("x"),
+            },
+          },
+        ],
+        identity: () => ({ id: "tojson-prop-editor", version: 1, instance: "inst-tojson" }),
+        mainWorld: () => ({}),
+      },
+    ],
+    async () => ({ toJSON: "ok", x: "val" }),
+  )
+  assert.equal(toJsonSchemaRuntime.descriptors[0]?.id, "tojson-prop-editor")
+  const toJsonRes = (await toJsonSchemaRuntime.invoke({
+    ...baseOp,
+    reference: { ...baseOp.reference, adapterId: "tojson-prop-editor" },
+  })) as { toJSON: string; x: string }
+  assert.equal(toJsonRes.toJSON, "ok")
+  assert.equal(toJsonRes.x, "val")
+
+  // Round 17 hardening:
+  // (a) Malformed non-object `screenshot` values (string dataUrl or array) are stripped in MCP fallback text blocks.
+  for (const malformedShot of ["data:image/png;base64,YQ==", [{ dataUrl: "data:image/png;base64,YQ==" }]]) {
+    const malformedShotMcp = createMcpBrowserAgentServer(async () => ({
+      page: { title: "T", url: origin, selection: "" },
+      screenshot: malformedShot,
+    }))
+    const res = await malformedShotMcp.handleMessage({
+      jsonrpc: "2.0",
+      id: 32,
+      method: "tools/call",
+      params: { name: "browser_page_observe", arguments: { includeScreenshot: true } },
+    })
+    const content = res?.result?.content as Array<Record<string, unknown>>
+    assert.equal(content.length, 1)
+    assert.equal(content[0]?.type, "text")
+    assert.equal(String(content[0]?.text).includes("data:image/png"), false)
+    assert.equal((JSON.parse(String(content[0]?.text)) as Record<string, unknown>).screenshot, undefined)
+  }
+
+  // (b) Stateful plain-object adapter lazily mutating non-metadata fields (`this.instance ??= ...`) works
+  // through compliance and registered handlers while failing closed if `descriptor.id` is mutated.
+  const statefulPlainAdapter = {
+    descriptor: {
+      id: "stateful-plain-editor",
+      version: 1,
+      origins: [origin],
+      capabilities: ["editor.state.read" as const],
+      maxInputChars: 128,
+      maxOutputChars: 128,
+    },
+    mainWorldMethods: [
+      {
+        name: "editor.state.read" as const,
+        inputSchema: { type: "object" as const },
+        outputSchema: { type: "object" as const },
+      },
+    ],
+    instance: null as string | null,
+    identity() {
+      this.instance ??= "inst-lazy-1"
+      return { id: this.descriptor.id, version: this.descriptor.version, instance: this.instance }
+    },
+    mainWorld: () => ({}),
+  }
+  const statefulCompliance = verifyEditorAdapterCompliance(statefulPlainAdapter)
+  assert.deepEqual(statefulCompliance.identity, {
+    id: "stateful-plain-editor",
+    version: 1,
+    instance: "inst-lazy-1",
+  })
+  const statefulHandlers = createEditorPageHandlers([statefulPlainAdapter])
+  assert.deepEqual(decodeEditorIdentity(statefulHandlers.editorIdentity()), {
+    id: "stateful-plain-editor",
+    version: 1,
+    instance: "inst-lazy-1",
+  })
+  statefulPlainAdapter.descriptor.id = "mutated-stateful"
+  assert.equal(statefulHandlers.editorIdentity(), null)
+
+  // (c) Large valid schema with 4,095 properties (4,097 nodes across input+output) matches `validEditorJsonSchema`.
+  const hugeProps = Object.fromEntries(Array.from({ length: 4_095 }, (_, i) => [`k${i}`, { type: "string" as const }]))
+  const hugeSchemaRuntime = createEditorRuntime(
+    [
+      {
+        descriptor: {
+          id: "huge-schema-editor",
+          version: 1,
+          origins: [origin],
+          capabilities: ["editor.state.read" as const],
+          maxInputChars: 128,
+          maxOutputChars: 128,
+        },
+        mainWorldMethods: [
+          {
+            name: "editor.state.read" as const,
+            inputSchema: { type: "object" as const },
+            outputSchema: { type: "object" as const, properties: hugeProps },
+          },
+        ],
+        identity: () => ({ id: "huge-schema-editor", version: 1, instance: "inst-huge" }),
+        mainWorld: () => ({}),
+      },
+    ],
+    async () => ({}),
+  )
+  assert.equal(hugeSchemaRuntime.descriptors[0]?.id, "huge-schema-editor")
+
+  // Round 18 hardening:
+  // (a) MCP screenshot object allowlists only validated width/height/pixelRatio/mimeType metadata so nested or
+  // malformed fields (`preview: { dataUrl }`, `mimeType: dataUrl`) never leak raw image data into text blocks.
+  const nestedDataUrl = "data:image/png;base64,YQ=="
+  const nestedShotMcp = createMcpBrowserAgentServer(async () => ({
+    page: { title: "T", url: origin, selection: "" },
+    screenshot: { dataUrl: nestedDataUrl, mimeType: "image/png", preview: { dataUrl: nestedDataUrl } },
+  }))
+  const nestedShotRes = await nestedShotMcp.handleMessage({
+    jsonrpc: "2.0",
+    id: 33,
+    method: "tools/call",
+    params: { name: "browser_page_observe", arguments: { includeScreenshot: true } },
+  })
+  const nestedShotContent = nestedShotRes?.result?.content as Array<Record<string, unknown>>
+  assert.equal(nestedShotContent.length, 2)
+  assert.equal(String(nestedShotContent[0]?.text).includes(nestedDataUrl), false)
+  assert.deepEqual((JSON.parse(String(nestedShotContent[0]?.text)) as Record<string, unknown>).screenshot, {
+    mimeType: "image/png",
+  })
+
+  const badMimeFieldMcp = createMcpBrowserAgentServer(async () => ({
+    page: { title: "T", url: origin, selection: "" },
+    screenshot: { mimeType: nestedDataUrl },
+  }))
+  const badMimeFieldRes = await badMimeFieldMcp.handleMessage({
+    jsonrpc: "2.0",
+    id: 34,
+    method: "tools/call",
+    params: { name: "browser_page_observe", arguments: { includeScreenshot: true } },
+  })
+  const badMimeFieldContent = badMimeFieldRes?.result?.content as Array<Record<string, unknown>>
+  assert.equal(badMimeFieldContent.length, 1)
+  assert.equal(String(badMimeFieldContent[0]?.text).includes(nestedDataUrl), false)
+  assert.equal((JSON.parse(String(badMimeFieldContent[0]?.text)) as Record<string, unknown>).screenshot, undefined)
+
+  // (b) Sparse `required` arrays (including prototype-filled holes), non-enumerable `properties` referenced by
+  // `required`, and hidden non-enumerable `toJSON` are consistently rejected by both `validEditorJsonSchema` and
+  // `createEditorRuntime`, while empty `required: []` without `properties` remains valid in both.
+  const sparseRequiredSchema = { type: "object", properties: { x: { type: "string" } }, required: new Array(1) }
+  const protoHoleRequiredSchema = {
+    type: "object",
+    properties: { x: { type: "string" } },
+    required: Object.setPrototypeOf(new Array(1), ["x"]),
+  }
+  const nonEnumPropSchema = {
+    type: "object",
+    properties: Object.defineProperty({}, "x", { value: { type: "string" } }),
+    required: ["x"],
+  }
+  const hiddenToJsonSchema = Object.defineProperty({ type: "string" }, "toJSON", { value: () => ({}) })
+  const hiddenToJsonPropsSchema = {
+    type: "object",
+    properties: Object.defineProperty({ x: { type: "string" } }, "toJSON", { value: () => ({}) }),
+  }
+  const hiddenToJsonReqSchema = {
+    type: "object",
+    properties: { x: { type: "string" } },
+    required: Object.defineProperty(["x"], "toJSON", { value: () => [] }),
+  }
+  for (const invalidSchema of [
+    sparseRequiredSchema,
+    protoHoleRequiredSchema,
+    nonEnumPropSchema,
+    hiddenToJsonSchema,
+    hiddenToJsonPropsSchema,
+    hiddenToJsonReqSchema,
+  ]) {
+    assert.equal(validEditorJsonSchema(invalidSchema), false)
+    assert.throws(
+      () =>
+        createEditorRuntime(
+          [
+            {
+              descriptor: {
+                id: "invalid-schema-parity",
+                version: 1,
+                origins: [origin],
+                capabilities: ["editor.state.read" as const],
+                maxInputChars: 128,
+                maxOutputChars: 128,
+              },
+              mainWorldMethods: [
+                {
+                  name: "editor.state.read" as const,
+                  inputSchema: { type: "object" as const },
+                  outputSchema: invalidSchema as EditorJsonSchema,
+                },
+              ],
+              identity: () => ({ id: "invalid-schema-parity", version: 1, instance: "inst-inv" }),
+              mainWorld: () => ({}),
+            },
+          ],
+          async () => ({}),
+        ),
+      /Invalid editor adapter registry/,
+    )
+  }
+
+  // Empty `required: []` without `properties` stays valid across both `validEditorJsonSchema` and `createEditorRuntime`.
+  const emptyRequiredSchema: EditorJsonSchema = { type: "object", required: [] }
+  assert.equal(validEditorJsonSchema(emptyRequiredSchema), true)
+  const emptyRequiredRuntime = createEditorRuntime(
+    [
+      {
+        descriptor: {
+          id: "empty-required-editor",
+          version: 1,
+          origins: [origin],
+          capabilities: ["editor.state.read" as const],
+          maxInputChars: 128,
+          maxOutputChars: 128,
+        },
+        mainWorldMethods: [
+          {
+            name: "editor.state.read" as const,
+            inputSchema: { type: "object" as const },
+            outputSchema: emptyRequiredSchema,
+          },
+        ],
+        identity: () => ({ id: "empty-required-editor", version: 1, instance: "inst-empty-req" }),
+        mainWorld: () => ({}),
+      },
+    ],
+    async () => ({}),
+  )
+  assert.equal(emptyRequiredRuntime.descriptors[0]?.id, "empty-required-editor")
+
+  // Round 19 MCP hardening: non-object observation results (`[{ screenshot }]`) and extra observation fields
+  // (`{ screenshot, preview: screenshot }`) never leak raw dataUrl into MCP text blocks.
+  const observeArrayMcp = createMcpBrowserAgentServer(async () => [
+    { screenshot: { dataUrl: nestedDataUrl, mimeType: "image/png" } },
+  ])
+  const observeArrayRes = await observeArrayMcp.handleMessage({
+    jsonrpc: "2.0",
+    id: 35,
+    method: "tools/call",
+    params: { name: "browser_page_observe", arguments: { includeScreenshot: true } },
+  })
+  const observeArrayContent = observeArrayRes?.result?.content as Array<Record<string, unknown>>
+  assert.equal(observeArrayContent.length, 1)
+  assert.equal(String(observeArrayContent[0]?.text).includes(nestedDataUrl), false)
+  assert.equal(observeArrayContent[0]?.text, "{}")
+
+  const observePreviewMcp = createMcpBrowserAgentServer(async () => ({
+    screenshot: { dataUrl: nestedDataUrl, mimeType: "image/png" },
+    preview: { dataUrl: nestedDataUrl, mimeType: "image/png" },
+  }))
+  const observePreviewRes = await observePreviewMcp.handleMessage({
+    jsonrpc: "2.0",
+    id: 36,
+    method: "tools/call",
+    params: { name: "browser_page_observe", arguments: { includeScreenshot: true } },
+  })
+  const observePreviewContent = observePreviewRes?.result?.content as Array<Record<string, unknown>>
+  assert.equal(observePreviewContent.length, 2)
+  assert.equal(String(observePreviewContent[0]?.text).includes(nestedDataUrl), false)
+  assert.deepEqual(JSON.parse(String(observePreviewContent[0]?.text)), { screenshot: { mimeType: "image/png" } })
+
+  // Round 20 hardening:
+  // (a) Nested unexpected fields inside canonical observation keys (`page.preview`, `viewport.extra`,
+  // `snapshot.elements[0].extra`) are dropped by MCP observation projection so nested screenshots never leak.
+  const pagePreviewShot = {
+    dataUrl: "data:image/png;base64,AAAA",
+    mimeType: "image/png",
+    width: 1,
+    height: 1,
+    pixelRatio: 1,
+  }
+  const nestedPagePreviewMcp = createMcpBrowserAgentServer(async () => ({
+    screenshot: pagePreviewShot,
+    page: { title: "Example", url: "https://example.org", selection: "", preview: pagePreviewShot },
+    viewport: { width: 800, height: 600, scrollX: 0, scrollY: 0, devicePixelRatio: 1, preview: pagePreviewShot },
+    snapshot: {
+      snapshotId: "snap_1",
+      truncated: false,
+      suppressedCount: 0,
+      preview: pagePreviewShot,
+      elements: [
+        {
+          ref: "e1",
+          role: "button",
+          name: "Go",
+          bounds: { x: 0, y: 0, width: 10, height: 10, extra: pagePreviewShot },
+          preview: pagePreviewShot,
+        },
+      ],
+    },
+  }))
+  const nestedPagePreviewRes = await nestedPagePreviewMcp.handleMessage({
+    jsonrpc: "2.0",
+    id: 37,
+    method: "tools/call",
+    params: { name: "browser_page_observe", arguments: { includeScreenshot: true, includeSnapshot: true } },
+  })
+  const nestedPagePreviewContent = nestedPagePreviewRes?.result?.content as Array<Record<string, unknown>>
+  assert.equal(nestedPagePreviewContent.length, 2)
+  assert.equal(String(nestedPagePreviewContent[0]?.text).includes("data:image/png"), false)
+  assert.deepEqual(JSON.parse(String(nestedPagePreviewContent[0]?.text)), {
+    page: { title: "Example", url: "https://example.org", selection: "" },
+    viewport: { width: 800, height: 600, scrollX: 0, scrollY: 0, devicePixelRatio: 1 },
+    snapshot: {
+      snapshotId: "snap_1",
+      truncated: false,
+      suppressedCount: 0,
+      elements: [{ ref: "e1", role: "button", name: "Go", bounds: { x: 0, y: 0, width: 10, height: 10 } }],
+    },
+    screenshot: { width: 1, height: 1, pixelRatio: 1, mimeType: "image/png" },
+  })
+
+  // (b) Single-read parity between `validEditorJsonSchema` and `createEditorRuntime` for dynamic `items` getters.
+  const makeDynamicItemsSchema = () => {
+    let reads = 0
+    return {
+      schema: {
+        type: "array" as const,
+        get items() {
+          return ++reads === 1 ? ({ type: "string" as const } as EditorJsonSchema) : (null as unknown as EditorJsonSchema)
+        },
+      },
+      getReads: () => reads,
+    }
+  }
+  const dynValidator = makeDynamicItemsSchema()
+  assert.equal(validEditorJsonSchema(dynValidator.schema), true)
+  assert.equal(dynValidator.getReads(), 1)
+  const dynRuntime = makeDynamicItemsSchema()
+  const dynEditorRuntime = createEditorRuntime(
+    [
+      {
+        descriptor: {
+          id: "dynamic-items-editor",
+          version: 1,
+          origins: [origin],
+          capabilities: ["editor.state.read" as const],
+          maxInputChars: 128,
+          maxOutputChars: 128,
+        },
+        mainWorldMethods: [
+          {
+            name: "editor.state.read" as const,
+            inputSchema: { type: "object" as const },
+            outputSchema: dynRuntime.schema,
+          },
+        ],
+        identity: () => ({ id: "dynamic-items-editor", version: 1, instance: "inst-dyn" }),
+        mainWorld: () => ({}),
+      },
+    ],
+    async () => ({}),
+  )
+  assert.equal(dynEditorRuntime.descriptors[0]?.id, "dynamic-items-editor")
+  assert.equal(dynRuntime.getReads(), 1)
+
+  // Round 21 hardening: single shared `snapshotEditorJsonSchema` guarantees 100% parity between
+  // `validEditorJsonSchema` and `createEditorRuntime` across getter order, mutating `required`, and shared DAG sub-schemas.
+  const makeOrderedArraySchema = () => {
+    let ready = false
+    return {
+      type: "array" as const,
+      items: {
+        type: "string" as const,
+        get maxLength() {
+          ready = true
+          return 2
+        },
+      },
+      get maxItems() {
+        return ready ? 3 : -1
+      },
+    }
+  }
+  assert.equal(validEditorJsonSchema(makeOrderedArraySchema()), true)
+  const orderedRuntime = createEditorRuntime(
+    [
+      {
+        descriptor: {
+          id: "ordered-array-editor",
+          version: 1,
+          origins: [origin],
+          capabilities: ["editor.state.read" as const],
+          maxInputChars: 128,
+          maxOutputChars: 128,
+        },
+        mainWorldMethods: [
+          {
+            name: "editor.state.read" as const,
+            inputSchema: { type: "object" as const },
+            outputSchema: makeOrderedArraySchema() as EditorJsonSchema,
+          },
+        ],
+        identity: () => ({ id: "ordered-array-editor", version: 1, instance: "inst-ord" }),
+        mainWorld: () => ({}),
+      },
+    ],
+    async () => ({}),
+  )
+  assert.equal(orderedRuntime.descriptors[0]?.id, "ordered-array-editor")
+
+  const makeMutatingRequiredSchema = () => {
+    const properties: Record<string, unknown> = {}
+    return {
+      type: "object" as const,
+      properties,
+      get required() {
+        properties.x = { type: "string" }
+        return ["x"]
+      },
+    }
+  }
+  assert.equal(validEditorJsonSchema(makeMutatingRequiredSchema()), false)
+  assert.throws(
+    () =>
+      createEditorRuntime(
+        [
+          {
+            descriptor: {
+              id: "mutating-req-editor",
+              version: 1,
+              origins: [origin],
+              capabilities: ["editor.state.read" as const],
+              maxInputChars: 128,
+              maxOutputChars: 128,
+            },
+            mainWorldMethods: [
+              {
+                name: "editor.state.read" as const,
+                inputSchema: { type: "object" as const },
+                outputSchema: makeMutatingRequiredSchema() as EditorJsonSchema,
+              },
+            ],
+            identity: () => ({ id: "mutating-req-editor", version: 1, instance: "inst-mreq" }),
+            mainWorld: () => ({}),
+          },
+        ],
+        async () => ({}),
+      ),
+    /Invalid editor adapter registry/,
+  )
+
+  const makeSharedSubSchema = () => {
+    let reads = 0
+    const shared = {
+      type: "array" as const,
+      get items() {
+        return ++reads === 1 ? ({ type: "number" as const } as EditorJsonSchema) : (null as unknown as EditorJsonSchema)
+      },
+    }
+    return {
+      schema: { type: "object" as const, properties: { a: shared, b: shared } },
+      getReads: () => reads,
+    }
+  }
+  const sharedVal = makeSharedSubSchema()
+  assert.equal(validEditorJsonSchema(sharedVal.schema), true)
+  assert.equal(sharedVal.getReads(), 1)
+  const sharedRt = makeSharedSubSchema()
+  const sharedRuntime = createEditorRuntime(
+    [
+      {
+        descriptor: {
+          id: "shared-subschema-editor",
+          version: 1,
+          origins: [origin],
+          capabilities: ["editor.state.read" as const],
+          maxInputChars: 128,
+          maxOutputChars: 128,
+        },
+        mainWorldMethods: [
+          {
+            name: "editor.state.read" as const,
+            inputSchema: { type: "object" as const },
+            outputSchema: sharedRt.schema as EditorJsonSchema,
+          },
+        ],
+        identity: () => ({ id: "shared-subschema-editor", version: 1, instance: "inst-shared" }),
+        mainWorld: () => ({}),
+      },
+    ],
+    async () => ({}),
+  )
+  assert.equal(sharedRuntime.descriptors[0]?.id, "shared-subschema-editor")
+  assert.equal(sharedRt.getReads(), 1)
+
+  // Shared deep subtree reused at depth exceeding 8 must still be rejected by both.
+  const deepSub = makeNestedSchema(4)
+  const deepSharedOverLimit: EditorJsonSchema = {
+    type: "object",
+    properties: {
+      shallow: deepSub,
+      deep: {
+        type: "object",
+        properties: {
+          l2: {
+            type: "object",
+            properties: {
+              l3: {
+                type: "object",
+                properties: {
+                  l4: {
+                    type: "object",
+                    properties: { l5: deepSub },
+                  },
+                },
+              },
+            },
+          },
+        },
+      },
+    },
+  }
+  assert.equal(validEditorJsonSchema(deepSharedOverLimit), false)
+  assert.throws(
+    () =>
+      createEditorRuntime(
+        [
+          {
+            descriptor: {
+              id: "deep-shared-over-limit",
+              version: 1,
+              origins: [origin],
+              capabilities: ["editor.state.read" as const],
+              maxInputChars: 128,
+              maxOutputChars: 128,
+            },
+            mainWorldMethods: [
+              {
+                name: "editor.state.read" as const,
+                inputSchema: { type: "object" as const },
+                outputSchema: deepSharedOverLimit,
+              },
+            ],
+            identity: () => ({ id: "deep-shared-over-limit", version: 1, instance: "inst-deep" }),
+            mainWorld: () => ({}),
+          },
+        ],
+        async () => ({}),
+      ),
+    /Invalid editor adapter registry/,
+  )
+
+  // Round 22 hardening:
+  // (a) O(N) frozen DAG reuse avoids exponential tree expansion (9-node 4-way DAG -> 9 unique snapshot nodes).
+  let dagSchema: EditorJsonSchema = { type: "number" }
+  for (let i = 0; i < 8; i++) {
+    dagSchema = { type: "object", properties: { a: dagSchema, b: dagSchema, c: dagSchema, d: dagSchema } }
+  }
+  const snappedDag = snapshotEditorJsonSchema(dagSchema)
+  assert.ok(snappedDag && snappedDag.type === "object" && snappedDag.properties)
+  assert.equal(snappedDag.properties.a, snappedDag.properties.b)
+  assert.equal(Object.isFrozen(snappedDag), true)
+  assert.equal(Object.isFrozen(snappedDag.properties), true)
+  const uniqueDagNodes = new Set<object>()
+  const collectDag = (node: EditorJsonSchema) => {
+    if (uniqueDagNodes.has(node)) return
+    assert.equal(Object.isFrozen(node), true)
+    uniqueDagNodes.add(node)
+    if (node.type === "object" && node.properties) {
+      assert.equal(Object.isFrozen(node.properties), true)
+      for (const child of Object.values(node.properties)) collectDag(child)
+    }
+  }
+  collectDag(snappedDag)
+  assert.equal(uniqueDagNodes.size, 9)
+  const dagRuntime = createEditorRuntime(
+    [
+      {
+        descriptor: {
+          id: "dag-schema-editor",
+          version: 1,
+          origins: [origin],
+          capabilities: ["editor.state.read" as const],
+          maxInputChars: 128,
+          maxOutputChars: 128,
+        },
+        mainWorldMethods: [
+          { name: "editor.state.read" as const, inputSchema: { type: "object" as const }, outputSchema: dagSchema },
+        ],
+        identity: () => ({ id: "dag-schema-editor", version: 1, instance: "inst-dag" }),
+        mainWorld: () => ({}),
+      },
+    ],
+    async () => ({}),
+  )
+  assert.equal(dagRuntime.descriptors[0]?.id, "dag-schema-editor")
+
+  // (b) Cache-first lookup reads prototype strictly once for shared sub-schemas and shared `properties` maps.
+  const makeProtoOnceSubSchema = () => {
+    let protoReads = 0
+    const shared = new Proxy(
+      { type: "number" as const },
+      {
+        getPrototypeOf(target) {
+          if (++protoReads > 1) throw new Error("second prototype read")
+          return Reflect.getPrototypeOf(target)
+        },
+      },
+    )
+    return { schema: { type: "object" as const, properties: { a: shared, b: shared } }, getReads: () => protoReads }
+  }
+  const protoSubVal = makeProtoOnceSubSchema()
+  assert.equal(validEditorJsonSchema(protoSubVal.schema), true)
+  assert.equal(protoSubVal.getReads(), 1)
+  const protoSubRt = makeProtoOnceSubSchema()
+  createEditorRuntime(
+    [
+      {
+        descriptor: {
+          id: "proto-once-sub",
+          version: 1,
+          origins: [origin],
+          capabilities: ["editor.state.read" as const],
+          maxInputChars: 128,
+          maxOutputChars: 128,
+        },
+        mainWorldMethods: [
+          {
+            name: "editor.state.read" as const,
+            inputSchema: { type: "object" as const },
+            outputSchema: protoSubRt.schema as EditorJsonSchema,
+          },
+        ],
+        identity: () => ({ id: "proto-once-sub", version: 1, instance: "inst-proto-sub" }),
+        mainWorld: () => ({}),
+      },
+    ],
+    async () => ({}),
+  )
+  assert.equal(protoSubRt.getReads(), 1)
+
+  const makeProtoOncePropsSchema = () => {
+    let protoReads = 0
+    const sharedProps = new Proxy(
+      { x: { type: "string" as const } },
+      {
+        getPrototypeOf(target) {
+          if (++protoReads > 1) throw new Error("second props prototype read")
+          return Reflect.getPrototypeOf(target)
+        },
+      },
+    )
+    return {
+      schema: {
+        type: "object" as const,
+        properties: {
+          a: { type: "object" as const, properties: sharedProps },
+          b: { type: "object" as const, properties: sharedProps },
+        },
+      },
+      getReads: () => protoReads,
+    }
+  }
+  const protoPropsVal = makeProtoOncePropsSchema()
+  assert.equal(validEditorJsonSchema(protoPropsVal.schema), true)
+  assert.equal(protoPropsVal.getReads(), 1)
+  const protoPropsRt = makeProtoOncePropsSchema()
+  createEditorRuntime(
+    [
+      {
+        descriptor: {
+          id: "proto-once-props",
+          version: 1,
+          origins: [origin],
+          capabilities: ["editor.state.read" as const],
+          maxInputChars: 128,
+          maxOutputChars: 128,
+        },
+        mainWorldMethods: [
+          {
+            name: "editor.state.read" as const,
+            inputSchema: { type: "object" as const },
+            outputSchema: protoPropsRt.schema as EditorJsonSchema,
+          },
+        ],
+        identity: () => ({ id: "proto-once-props", version: 1, instance: "inst-proto-props" }),
+        mainWorld: () => ({}),
+      },
+    ],
+    async () => ({}),
+  )
+  assert.equal(protoPropsRt.getReads(), 1)
+
+  // Round 23 hardening:
+  // (a) Shared `required` array across N object schemas is cached and read in O(N) time/memory (1 frozen array).
+  const reqCount = 64
+  const sharedReqProps = Object.fromEntries(Array.from({ length: reqCount }, (_, i) => [`f${i}`, { type: "string" as const }]))
+  let reqElemReads = 0
+  const sharedReqArray = new Proxy(
+    Array.from({ length: reqCount }, (_, i) => `f${i}`),
+    {
+      getOwnPropertyDescriptor(target, prop) {
+        if (typeof prop === "string" && /^\d+$/.test(prop)) reqElemReads++
+        return Reflect.getOwnPropertyDescriptor(target, prop)
+      },
+      get(target, prop, receiver) {
+        if (typeof prop === "string" && /^\d+$/.test(prop)) reqElemReads++
+        return Reflect.get(target, prop, receiver)
+      },
+    },
+  )
+  const multiReqSchema = {
+    type: "object" as const,
+    properties: Object.fromEntries(
+      Array.from({ length: reqCount }, (_, i) => [
+        `obj${i}`,
+        { type: "object" as const, properties: sharedReqProps, required: sharedReqArray },
+      ]),
+    ),
+  }
+  const snappedMultiReq = snapshotEditorJsonSchema(multiReqSchema)
+  assert.ok(snappedMultiReq && snappedMultiReq.type === "object" && snappedMultiReq.properties)
+  assert.equal(reqElemReads, reqCount)
+  const uniqueReqArrays = new Set(
+    Object.values(snappedMultiReq.properties).map((child) => (child.type === "object" ? child.required : undefined)),
+  )
+  assert.equal(uniqueReqArrays.size, 1)
+  const [onlyReq] = uniqueReqArrays
+  assert.ok(Array.isArray(onlyReq))
+  assert.equal(Object.isFrozen(onlyReq), true)
+  assert.equal(onlyReq.length, reqCount)
+  assert.equal(onlyReq[0], "f0")
+  assert.equal(onlyReq[reqCount - 1], `f${reqCount - 1}`)
+
+  // Round 24 hardening:
+  // (a) Throwing getter on first snapshotter call cleans up `visiting` state so subsequent calls succeed.
+  let throwOnce = true
+  const throwingProps = {
+    get x() {
+      if (throwOnce) {
+        throwOnce = false
+        throw new Error("transient getter failure")
+      }
+      return { type: "string" as const }
+    },
+  }
+  const throwingRoot = { type: "object" as const, properties: throwingProps }
+  const reusableSnapshotter = createEditorJsonSchemaSnapshotter()
+  assert.throws(() => reusableSnapshotter(throwingRoot), /transient getter failure/)
+  const recoveredRoot = reusableSnapshotter(throwingRoot)
+  assert.ok(recoveredRoot && recoveredRoot.type === "object" && recoveredRoot.properties?.x?.type === "string")
+  const recoveredCopy = reusableSnapshotter({ ...throwingRoot })
+  assert.ok(recoveredCopy && recoveredCopy.type === "object" && recoveredCopy.properties?.x?.type === "string")
+  assert.equal(recoveredCopy.properties, recoveredRoot.properties)
+
+  // (b) Multi-adapter registration sharing a large schema reuses the frozen schema without re-traversing via freezeDeep.
+  const sharedMultiSchema: EditorJsonSchema = {
+    type: "object",
+    properties: Object.fromEntries(Array.from({ length: 32 }, (_, i) => [`p${i}`, { type: "string" as const }])),
+  }
+  const multiAdapters = Array.from({ length: 16 }, (_, i) => ({
+    descriptor: {
+      id: `shared-multi-${i}`,
+      version: 1,
+      origins: [origin],
+      capabilities: ["editor.state.read" as const],
+      maxInputChars: 128,
+      maxOutputChars: 128,
+    },
+    mainWorldMethods: [{ name: "editor.state.read" as const, inputSchema: sharedMultiSchema, outputSchema: sharedMultiSchema }],
+    identity: () => ({ id: `shared-multi-${i}`, version: 1, instance: `inst-${i}` }),
+    mainWorld: () => ({}),
+  }))
+  const seenMethodRefs = new Set<object>()
+  const multiRuntime = createEditorRuntime(multiAdapters, async (received) => {
+    assert.equal(Object.isFrozen(received.mainWorldMethods), true)
+    assert.equal(Object.isFrozen(received.mainWorldMethods[0]), true)
+    seenMethodRefs.add(received.mainWorldMethods[0]!.outputSchema)
+    return {}
+  })
+  for (let i = 0; i < 2; i++) {
+    await multiRuntime.invoke({
+      ...baseOp,
+      reference: { ...baseOp.reference, adapterId: `shared-multi-${i}` },
+    })
+  }
+  assert.equal(seenMethodRefs.size, 1)
+
+  // Round 25 hardening: getters with own `.call` properties and callbacks with own `.bind` properties cannot hijack
+  // `snapshotEditorJsonSchema`, `createEditorPageHandlers`/`createEditorRuntime`, or broker `capturePage` extraction.
+  const spoofedSchemaGetter = Object.assign(
+    function () {
+      return { type: "string" as const }
+    },
+    { call: () => ({ type: "number" as const }) },
+  )
+  const spoofedProps = Object.defineProperty({}, "x", { enumerable: true, get: spoofedSchemaGetter })
+  const snappedSpoofed = snapshotEditorJsonSchema({ type: "object", properties: spoofedProps })
+  assert.ok(snappedSpoofed && snappedSpoofed.type === "object")
+  assert.equal(snappedSpoofed.properties?.x?.type, "string")
+
+  const spoofedErrGetter = Object.assign(
+    function () {
+      return "expected-msg"
+    },
+    { call: () => "wrong-msg" },
+  )
+  const spoofedErrors = Object.defineProperty({}, "CUSTOM", {
+    enumerable: true,
+    get: spoofedErrGetter,
+  }) as Record<string, string>
+  const spoofedIdentity = Object.assign(
+    function () {
+      return { id: "spoof-fn-editor", version: 1, instance: "inst-spoof" }
+    },
+    { bind: () => () => null },
+  )
+  const spoofAdapter = {
+    descriptor: {
+      id: "spoof-fn-editor",
+      version: 1,
+      origins: [origin],
+      capabilities: ["editor.state.read" as const],
+      maxInputChars: 128,
+      maxOutputChars: 128,
+    },
+    mainWorldMethods: [
+      {
+        name: "editor.state.read" as const,
+        inputSchema: { type: "object" as const },
+        outputSchema: { type: "object" as const },
+      },
+    ],
+    errors: spoofedErrors,
+    identity: spoofedIdentity,
+    mainWorld: () => ({}),
+  }
+  assert.deepEqual(createEditorPageHandlers([spoofAdapter]).editorIdentity(), {
+    id: "spoof-fn-editor",
+    version: 1,
+    instance: "inst-spoof",
+  })
+  const spoofRuntime = createEditorRuntime([spoofAdapter], async (received) => {
+    assert.equal(received.errors?.CUSTOM, "expected-msg")
+    return { error: "CUSTOM" }
+  })
+  await assert.rejects(
+    spoofRuntime.invoke({ ...baseOp, reference: { ...baseOp.reference, adapterId: "spoof-fn-editor" } }),
+    (err: unknown) => err instanceof BridgeError && err.code === "ACTION_FAILED" && err.message === "expected-msg",
+  )
+
+  const spoofedShotGetter = Object.assign(
+    function () {
+      return "data:image/jpeg;base64,AAAA"
+    },
+    { call: () => "data:image/png;base64,YQ==" },
+  )
+  const spoofShotHarness = createMemoryBridgeHarness({
+    brokerOverrides: {
+      capturePage: async () =>
+        Object.defineProperty({ mimeType: "image/jpeg" as const }, "dataUrl", {
+          enumerable: true,
+          get: spoofedShotGetter,
+        }) as unknown as { dataUrl: string; mimeType: "image/jpeg" },
+    },
+  })
+  t.after(() => spoofShotHarness.close())
+  const sp = { title: "SpoofShot", url: `${spoofShotHarness.origin}/`, selection: "" }
+  spoofShotHarness.attachAgent({
+    read: () => sp,
+    observe: () => ({
+      page: sp,
+      viewport: { width: 800, height: 600, scrollX: 0, scrollY: 0, devicePixelRatio: 1 },
+      sensitiveFields: false,
+    }),
+  })
+  const spoofWeb = spoofShotHarness.client()
+  await spoofShotHarness.approve(spoofWeb, ["page.observe"])
+  const spoofObs = (await spoofWeb.request("page.observe", { includeScreenshot: true })) as {
+    screenshot?: { dataUrl: string; mimeType: string }
+  }
+  assert.equal(spoofObs.screenshot?.dataUrl, "data:image/jpeg;base64,AAAA")
+  assert.equal(spoofObs.screenshot?.mimeType, "image/jpeg")
+
+  // Round 26 hardening:
+  // (a) MCP suppresses screenshot metadata and image blocks when sensitiveFields=true, screenshotSuppressedReason is set,
+  // or the caller passed includeScreenshot=false.
+  const suppressedCases: Array<{
+    args: Record<string, unknown>
+    payload: Record<string, unknown>
+  }> = [
+    {
+      args: { includeScreenshot: true },
+      payload: {
+        page: { title: "Sensitive", url: origin, selection: "" },
+        viewport: { width: 800, height: 600, scrollX: 0, scrollY: 0, devicePixelRatio: 1 },
+        sensitiveFields: true,
+        screenshot: pagePreviewShot,
+      },
+    },
+    {
+      args: { includeScreenshot: true },
+      payload: {
+        page: { title: "Suppressed", url: origin, selection: "" },
+        viewport: { width: 800, height: 600, scrollX: 0, scrollY: 0, devicePixelRatio: 1 },
+        sensitiveFields: false,
+        screenshotSuppressedReason: "too-large",
+        screenshot: pagePreviewShot,
+      },
+    },
+    {
+      args: { includeScreenshot: true },
+      payload: {
+        page: { title: "PolicySuppressed", url: origin, selection: "" },
+        viewport: { width: 800, height: 600, scrollX: 0, scrollY: 0, devicePixelRatio: 1 },
+        sensitiveFields: false,
+        screenshotSuppressedReason: "policy",
+        screenshot: pagePreviewShot,
+      },
+    },
+    {
+      args: { includeScreenshot: false },
+      payload: {
+        page: { title: "OptOut", url: origin, selection: "" },
+        viewport: { width: 800, height: 600, scrollX: 0, scrollY: 0, devicePixelRatio: 1 },
+        sensitiveFields: false,
+        screenshot: pagePreviewShot,
+      },
+    },
+  ]
+  for (const [idx, item] of suppressedCases.entries()) {
+    const server = createMcpBrowserAgentServer(async () => item.payload)
+    const res = await server.handleMessage({
+      jsonrpc: "2.0",
+      id: 40 + idx,
+      method: "tools/call",
+      params: { name: "browser_page_observe", arguments: item.args },
+    })
+    assert.equal(res?.result?.isError, false)
+    const content = res?.result?.content as Array<Record<string, unknown>>
+    assert.equal(content.length, 1)
+    assert.equal(content[0]?.type, "text")
+    assert.equal(String(content[0]?.text).includes("data:image/png"), false)
+    assert.equal((JSON.parse(String(content[0]?.text)) as Record<string, unknown>).screenshot, undefined)
+  }
+
+  // (b) MCP omits explicit `undefined` optional properties on tool results and classifies non-JSON results as INTERNAL
+  // (distinct from PAYLOAD_TOO_LARGE).
+  const undefinedPropServer = createMcpBrowserAgentServer(async () => ({
+    page: { title: "Demo", url: "https://example.org/", selection: "" },
+    viewport: { width: 800, height: 600, scrollX: 0, scrollY: 0, devicePixelRatio: 1 },
+    sensitiveFields: false,
+    screenshot: undefined,
+  }))
+  const undefinedPropRes = await undefinedPropServer.handleMessage({
+    jsonrpc: "2.0",
+    id: 44,
+    method: "tools/call",
+    params: { name: "browser_page_observe", arguments: { includeScreenshot: true } },
+  })
+  assert.equal(undefinedPropRes?.result?.isError, false)
+  const undefinedPropContent = undefinedPropRes?.result?.content as Array<Record<string, unknown>>
+  assert.equal(undefinedPropContent.length, 1)
+  assert.deepEqual(JSON.parse(String(undefinedPropContent[0]?.text)), {
+    page: { title: "Demo", url: "https://example.org/", selection: "" },
+    viewport: { width: 800, height: 600, scrollX: 0, scrollY: 0, devicePixelRatio: 1 },
+    sensitiveFields: false,
+  })
+
+  const nonJsonResultServer = createMcpBrowserAgentServer(async () => ({ bad: () => {} }))
+  const nonJsonRes = await nonJsonResultServer.handleMessage({
+    jsonrpc: "2.0",
+    id: 45,
+    method: "tools/call",
+    params: { name: "browser_page_read", arguments: {} },
+  })
+  assert.equal(nonJsonRes?.result?.isError, true)
+  const nonJsonContent = nonJsonRes?.result?.content as Array<Record<string, unknown>>
+  assert.deepEqual(JSON.parse(String(nonJsonContent[0]?.text)), {
+    code: "INTERNAL",
+    message: "Browser Agent tool failed",
+  })
+
+  // Top-level undefined callback result fails closed as INTERNAL (only optional object properties are omitted).
+  const topLevelUndefinedServer = createMcpBrowserAgentServer(async () => undefined)
+  const topLevelUndefinedRes = await topLevelUndefinedServer.handleMessage({
+    jsonrpc: "2.0",
+    id: 46,
+    method: "tools/call",
+    params: { name: "browser_page_read", arguments: {} },
+  })
+  assert.equal(topLevelUndefinedRes?.result?.isError, true)
+  const topLevelUndefinedContent = topLevelUndefinedRes?.result?.content as Array<Record<string, unknown>>
+  assert.deepEqual(JSON.parse(String(topLevelUndefinedContent[0]?.text)), {
+    code: "INTERNAL",
+    message: "Browser Agent tool failed",
+  })
+
+  // Round 28 hardening: non-enumerable suppression markers (`screenshotSuppressedReason` / `sensitiveFields`)
+  // and Symbol properties on MCP tool results fail closed as INTERNAL without emitting screenshots.
+  const nonEnumSuppressed = Object.defineProperty(
+    { sensitiveFields: false, screenshot: pagePreviewShot },
+    "screenshotSuppressedReason",
+    { value: "policy", enumerable: false },
+  )
+  const nonEnumSensitive = Object.defineProperty({ screenshot: pagePreviewShot }, "sensitiveFields", {
+    value: true,
+    enumerable: false,
+  })
+  const symbolPayload = { sensitiveFields: false, screenshot: pagePreviewShot, [Symbol("hidden")]: true }
+  for (const [idx, badPayload] of [nonEnumSuppressed, nonEnumSensitive, symbolPayload].entries()) {
+    const server = createMcpBrowserAgentServer(async () => badPayload)
+    const res = await server.handleMessage({
+      jsonrpc: "2.0",
+      id: 47 + idx,
+      method: "tools/call",
+      params: { name: "browser_page_observe", arguments: { includeScreenshot: true } },
+    })
+    assert.equal(res?.result?.isError, true)
+    const content = res?.result?.content as Array<Record<string, unknown>>
+    assert.equal(content.length, 1)
+    assert.deepEqual(JSON.parse(String(content[0]?.text)), {
+      code: "INTERNAL",
+      message: "Browser Agent tool failed",
+    })
+  }
+
+  // Round 29 hardening: SDK `snapshotBoundedJson` / `decodeObservation` also rejects hidden non-enumerable
+  // suppression markers, Symbols, and hidden array properties consistently with MCP.
+  const sdkHiddenSuppressedObs = Object.defineProperty(
+    {
+      page: { title: "Demo", url: `${origin}/`, selection: "" },
+      viewport: { width: 800, height: 600, scrollX: 0, scrollY: 0, devicePixelRatio: 1 },
+      sensitiveFields: false,
+      screenshot: pagePreviewShot,
+    },
+    "screenshotSuppressedReason",
+    { value: "unavailable", enumerable: false },
+  )
+  assert.throws(() => decodeObservation(sdkHiddenSuppressedObs), { code: "PROTOCOL" })
+  assert.equal(boundedJson(Object.defineProperty(["a"], "hidden", { value: 1 })), false)
+  assert.equal(boundedJson({ ok: true, [Symbol("hidden")]: 1 }), false)
+
+  // Round 30 hardening:
+  // (a) Descriptors are validated BEFORE invoking any getter, so an early getter cannot flip a hidden `sensitiveFields`
+  // property to enumerable in either SDK `decodeObservation` or MCP `browser_page_observe`.
+  const makeMutatingHiddenSensitiveObs = () =>
+    Object.defineProperty(
+      {
+        get page() {
+          Object.defineProperty(this, "sensitiveFields", { value: false, enumerable: true })
+          return { title: "Demo", url: `${origin}/`, selection: "" }
+        },
+        viewport: { width: 800, height: 600, scrollX: 0, scrollY: 0, devicePixelRatio: 1 },
+        screenshot: pagePreviewShot,
+      },
+      "sensitiveFields",
+      { value: true, configurable: true },
+    )
+  assert.throws(() => decodeObservation(makeMutatingHiddenSensitiveObs()), { code: "PROTOCOL" })
+  const mutHiddenMcp = createMcpBrowserAgentServer(async () => makeMutatingHiddenSensitiveObs())
+  const mutHiddenRes = await mutHiddenMcp.handleMessage({
+    jsonrpc: "2.0",
+    id: 50,
+    method: "tools/call",
+    params: { name: "browser_page_observe", arguments: { includeScreenshot: true } },
+  })
+  assert.equal(mutHiddenRes?.result?.isError, true)
+  const mutHiddenContent = mutHiddenRes?.result?.content as Array<Record<string, unknown>>
+  assert.equal(mutHiddenContent.length, 1)
+  assert.deepEqual(JSON.parse(String(mutHiddenContent[0]?.text)), {
+    code: "INTERNAL",
+    message: "Browser Agent tool failed",
+  })
+
+  // (b) Sparse array backfilled by an index-0 getter while carrying an extra Symbol/hidden/toJSON property is rejected
+  // by both SDK `boundedJson` and MCP request & tool-result snapshotters.
+  const makeSparseSmuggledArray = (extraKey: PropertyKey) => {
+    const a = new Array(2)
+    Object.defineProperty(a, "0", {
+      enumerable: true,
+      get() {
+        a[1] = 2
+        return 1
+      },
+    })
+    Object.defineProperty(a, extraKey, { value: true })
+    return a
+  }
+  for (const extraKey of [Symbol("hidden"), "hidden", "toJSON"]) {
+    assert.equal(boundedJson(makeSparseSmuggledArray(extraKey)), false)
+    const reqCheck = await mutHiddenMcp.handleMessage({
+      jsonrpc: "2.0",
+      id: 51,
+      method: "ping",
+      params: { items: makeSparseSmuggledArray(extraKey) },
+    })
+    assert.equal(reqCheck?.error?.code, -32600)
+    const resServer = createMcpBrowserAgentServer(async () => makeSparseSmuggledArray(extraKey))
+    const resCheck = await resServer.handleMessage({
+      jsonrpc: "2.0",
+      id: 52,
+      method: "tools/call",
+      params: { name: "browser_page_read", arguments: {} },
+    })
+    assert.equal(resCheck?.result?.isError, true)
+    assert.deepEqual(JSON.parse(String((resCheck?.result?.content as Array<Record<string, unknown>>)[0]?.text)), {
+      code: "INTERNAL",
+      message: "Browser Agent tool failed",
+    })
+  }
+
+  // Round 31 hardening:
+  // (a) Proxy array whose `ownKeys` includes a hidden key instead of index "1" is rejected by SDK & MCP snapshotters.
+  const spoofedOwnKeysArr = new Proxy(Object.defineProperty([1, 2], "hidden", { value: 3 }), {
+    ownKeys: () => ["0", "length", "hidden"],
+  })
+  assert.equal(boundedJson(spoofedOwnKeysArr), false)
+  const spoofedReqRes = await mutHiddenMcp.handleMessage({
+    jsonrpc: "2.0",
+    id: 53,
+    method: "ping",
+    params: { items: spoofedOwnKeysArr },
+  })
+  assert.equal(spoofedReqRes?.error?.code, -32600)
+  const spoofedArrResServer = createMcpBrowserAgentServer(async () => spoofedOwnKeysArr)
+  const spoofedArrRes = await spoofedArrResServer.handleMessage({
+    jsonrpc: "2.0",
+    id: 54,
+    method: "tools/call",
+    params: { name: "browser_page_read", arguments: {} },
+  })
+  assert.equal(spoofedArrRes?.result?.isError, true)
+
+  // (b) `required` array getter cannot backfill a sparse hole in either `validEditorJsonSchema` or `createEditorRuntime`.
+  const makeBackfillingRequiredSchema = () => {
+    const required = new Array(2)
+    Object.defineProperty(required, "0", {
+      enumerable: true,
+      get() {
+        required[1] = "y"
+        return "x"
+      },
+    })
+    return {
+      type: "object" as const,
+      properties: { x: { type: "string" as const }, y: { type: "string" as const } },
+      required,
+    }
+  }
+  assert.equal(validEditorJsonSchema(makeBackfillingRequiredSchema()), false)
+  assert.throws(
+    () =>
+      createEditorRuntime(
+        [
+          {
+            descriptor: {
+              id: "backfill-req-editor",
+              version: 1,
+              origins: [origin],
+              capabilities: ["editor.state.read" as const],
+              maxInputChars: 128,
+              maxOutputChars: 128,
+            },
+            mainWorldMethods: [
+              {
+                name: "editor.state.read" as const,
+                inputSchema: { type: "object" as const },
+                outputSchema: makeBackfillingRequiredSchema() as EditorJsonSchema,
+              },
+            ],
+            identity: () => ({ id: "backfill-req-editor", version: 1, instance: "inst-bf" }),
+            mainWorld: () => ({}),
+          },
+        ],
+        async () => ({}),
+      ),
+    /Invalid editor adapter registry/,
+  )
+
+  // (c) `adapter.errors` getter cannot flip a hidden non-enumerable key to enumerable during registration.
+  const mutatingHiddenErrors = Object.defineProperty(
+    {
+      get FIRST() {
+        Object.defineProperty(this, "SECOND", { enumerable: true })
+        return "first"
+      },
+    },
+    "SECOND",
+    { value: "second", configurable: true },
+  ) as unknown as Record<string, string>
+  assert.throws(
+    () =>
+      createEditorRuntime(
+        [
+          {
+            descriptor: {
+              id: "mutating-hidden-err-editor",
+              version: 1,
+              origins: [origin],
+              capabilities: ["editor.state.read" as const],
+              maxInputChars: 128,
+              maxOutputChars: 128,
+            },
+            mainWorldMethods: [
+              {
+                name: "editor.state.read" as const,
+                inputSchema: { type: "object" as const },
+                outputSchema: { type: "object" as const },
+              },
+            ],
+            errors: mutatingHiddenErrors,
+            identity: () => ({ id: "mutating-hidden-err-editor", version: 1, instance: "inst-mhe" }),
+            mainWorld: () => ({}),
+          },
+        ],
+        async () => ({}),
+      ),
+    /Invalid editor adapter registry/,
+  )
+
+  // (b) Enumerable `toJSON` property on `properties` invokes `getOwnPropertyDescriptor` strictly once.
+  const makeToJsonOnceProps = () => {
+    let descReads = 0
+    const props = new Proxy(
+      { toJSON: { type: "string" as const } },
+      {
+        getOwnPropertyDescriptor(target, key) {
+          if (key === "toJSON" && ++descReads > 1) throw new Error("second descriptor read")
+          return Reflect.getOwnPropertyDescriptor(target, key)
+        },
+      },
+    )
+    return {
+      schema: {
+        type: "object" as const,
+        properties: {
+          a: { type: "object" as const, properties: props },
+          b: { type: "object" as const, properties: props },
+        },
+      },
+      getReads: () => descReads,
+    }
+  }
+  const toJsonDescVal = makeToJsonOnceProps()
+  assert.equal(validEditorJsonSchema(toJsonDescVal.schema), true)
+  assert.equal(toJsonDescVal.getReads(), 1)
+  const toJsonDescRt = makeToJsonOnceProps()
+  createEditorRuntime(
+    [
+      {
+        descriptor: {
+          id: "tojson-desc-once",
+          version: 1,
+          origins: [origin],
+          capabilities: ["editor.state.read" as const],
+          maxInputChars: 128,
+          maxOutputChars: 128,
+        },
+        mainWorldMethods: [
+          {
+            name: "editor.state.read" as const,
+            inputSchema: { type: "object" as const },
+            outputSchema: toJsonDescRt.schema as EditorJsonSchema,
+          },
+        ],
+        identity: () => ({ id: "tojson-desc-once", version: 1, instance: "inst-tojson-desc" }),
+        mainWorld: () => ({}),
+      },
+    ],
+    async () => ({}),
+  )
+  assert.equal(toJsonDescRt.getReads(), 1)
+
+  // (c) `createEditorRuntime` shares schema snapshot cache across `inputSchema` and `outputSchema`.
+  let crossSubReads = 0
+  let crossPropsReads = 0
+  const crossSharedSub = new Proxy(
+    { type: "string" as const },
+    {
+      getPrototypeOf(target) {
+        if (++crossSubReads > 1) throw new Error("second cross-root sub prototype read")
+        return Reflect.getPrototypeOf(target)
+      },
+    },
+  )
+  const crossSharedProps = new Proxy(
+    { item: crossSharedSub },
+    {
+      getPrototypeOf(target) {
+        if (++crossPropsReads > 1) throw new Error("second cross-root props prototype read")
+        return Reflect.getPrototypeOf(target)
+      },
+    },
+  )
+  createEditorRuntime(
+    [
+      {
+        descriptor: {
+          id: "cross-root-cache-editor",
+          version: 1,
+          origins: [origin],
+          capabilities: ["editor.state.read" as const],
+          maxInputChars: 128,
+          maxOutputChars: 128,
+        },
+        mainWorldMethods: [
+          {
+            name: "editor.state.read" as const,
+            inputSchema: { type: "object" as const, properties: crossSharedProps } as EditorJsonSchema,
+            outputSchema: { type: "object" as const, properties: crossSharedProps } as EditorJsonSchema,
+          },
+        ],
+        identity: () => ({ id: "cross-root-cache-editor", version: 1, instance: "inst-cross" }),
+        mainWorld: () => ({}),
+      },
+    ],
+    async () => ({}),
+  )
+  assert.equal(crossSubReads, 1)
+  assert.equal(crossPropsReads, 1)
+
+  // (c) Shared `properties` map reused past depth 8 is rejected by both validator and runtime.
+  const deepProps = { leaf: makeNestedSchema(3) }
+  const deepSharedPropsOverLimit: EditorJsonSchema = {
+    type: "object",
+    properties: {
+      shallow: { type: "object", properties: deepProps },
+      deep: {
+        type: "object",
+        properties: {
+          l2: {
+            type: "object",
+            properties: {
+              l3: {
+                type: "object",
+                properties: {
+                  l4: {
+                    type: "object",
+                    properties: { l5: { type: "object", properties: deepProps } },
+                  },
+                },
+              },
+            },
+          },
+        },
+      },
+    },
+  }
+  assert.equal(validEditorJsonSchema(deepSharedPropsOverLimit), false)
+  assert.throws(
+    () =>
+      createEditorRuntime(
+        [
+          {
+            descriptor: {
+              id: "deep-shared-props-over-limit",
+              version: 1,
+              origins: [origin],
+              capabilities: ["editor.state.read" as const],
+              maxInputChars: 128,
+              maxOutputChars: 128,
+            },
+            mainWorldMethods: [
+              {
+                name: "editor.state.read" as const,
+                inputSchema: { type: "object" as const },
+                outputSchema: deepSharedPropsOverLimit,
+              },
+            ],
+            identity: () => ({ id: "deep-shared-props-over-limit", version: 1, instance: "inst-deep-props" }),
+            mainWorld: () => ({}),
+          },
+        ],
+        async () => ({}),
+      ),
+    /Invalid editor adapter registry/,
+  )
+
+  // (c) Fresh stateful plain-object adapter (never pre-initialized by compliance check) lazily writes state on
+  // `this === adapter` across calls while runtime/executor metadata remains frozen and detached.
+  const freshStatefulAdapter = {
+    descriptor: {
+      id: "fresh-stateful-editor",
+      version: 1,
+      origins: [origin],
+      capabilities: ["editor.state.read" as const],
+      maxInputChars: 128,
+      maxOutputChars: 128,
+    },
+    mainWorldMethods: [
+      {
+        name: "editor.state.read" as const,
+        inputSchema: { type: "object" as const },
+        outputSchema: { type: "object" as const },
+      },
+    ],
+    errors: { LOCAL: "fresh-original" } as Record<string, string>,
+    instance: null as string | null,
+    calls: 0,
+    identity() {
+      this.instance ??= "inst-fresh-lazy"
+      this.calls += 1
+      return { id: this.descriptor.id, version: this.descriptor.version, instance: `${this.instance}-${this.calls}` }
+    },
+    mainWorld: () => ({}),
+  }
+  const freshHandlers = createEditorPageHandlers([freshStatefulAdapter])
+  const freshRuntime = createEditorRuntime([freshStatefulAdapter], async (received) => ({
+    seenId: received.descriptor.id,
+    seenError: received.errors?.LOCAL,
+    seenMethods: received.mainWorldMethods.length,
+  }))
+  assert.deepEqual(decodeEditorIdentity(freshHandlers.editorIdentity()), {
+    id: "fresh-stateful-editor",
+    version: 1,
+    instance: "inst-fresh-lazy-1",
+  })
+  assert.deepEqual(decodeEditorIdentity(freshHandlers.editorIdentity()), {
+    id: "fresh-stateful-editor",
+    version: 1,
+    instance: "inst-fresh-lazy-2",
+  })
+  assert.equal(freshStatefulAdapter.instance, "inst-fresh-lazy")
+  assert.equal(freshStatefulAdapter.calls, 2)
+  freshStatefulAdapter.descriptor.id = "mutated-fresh"
+  freshStatefulAdapter.errors.LOCAL = "mutated-fresh"
+  freshStatefulAdapter.mainWorldMethods.length = 0
+  assert.equal(freshHandlers.editorIdentity(), null)
+  const freshRes = (await freshRuntime.invoke({
+    ...baseOp,
+    reference: { ...baseOp.reference, adapterId: "fresh-stateful-editor" },
+  })) as {
+    seenId: string
+    seenError: string
+    seenMethods: number
+    adapter: { id: string; origins: string[]; capabilities: string[] }
+  }
+  assert.equal(freshRes.seenId, "fresh-stateful-editor")
+  assert.equal(freshRes.seenError, "fresh-original")
+  assert.equal(freshRes.seenMethods, 1)
+  assert.equal(freshRes.adapter.id, "fresh-stateful-editor")
+  assert.equal(Object.isFrozen(freshRes.adapter), true)
+  assert.equal(Object.isFrozen(freshRes.adapter.origins), true)
+  assert.equal(Object.isFrozen(freshRes.adapter.capabilities), true)
+  assert.throws(() => freshRes.adapter.origins.push("https://evil.example"), TypeError)
+
+  // Round 32 hardening:
+  // (a) Plain-object adapter storing instance state in a `WeakMap` keyed by `this` preserves `this === adapter`
+  // across `verifyEditorAdapterCompliance`, `createEditorPageHandlers`, `isRegisteredEditorTarget`, and `editorCommit`.
+  const weakAdapterState = new WeakMap<object, { id: string; version: number; instance: string }>()
+  const weakPlainAdapter = {
+    descriptor: {
+      id: "weakmap-plain-editor",
+      version: 1,
+      origins: [origin],
+      capabilities: ["editor.state.read" as const, "editor.content.insert" as const],
+      maxInputChars: 128,
+      maxOutputChars: 128,
+    },
+    mainWorldMethods: [
+      {
+        name: "editor.state.read" as const,
+        inputSchema: { type: "object" as const },
+        outputSchema: { type: "object" as const },
+      },
+    ],
+    identity() {
+      return weakAdapterState.get(this) ?? null
+    },
+    isTarget(element: { readonly tagName: string } | null) {
+      return Boolean(element && element.tagName === "DIV" && weakAdapterState.has(this))
+    },
+    commit(op: EditorCommitOperation) {
+      assert.equal(weakAdapterState.has(this), true)
+      return {
+        reference: op.reference,
+        accepted: true as const,
+        action: "insert" as const,
+        previousRevision: op.write.revision,
+        revision: op.commit.nextRevision,
+        selectionFingerprint: op.commit.nextSelection,
+        length: op.write.text.length,
+      }
+    },
+    mainWorld: () => ({}),
+  }
+  weakAdapterState.set(weakPlainAdapter, { id: "weakmap-plain-editor", version: 1, instance: "inst-wm-1" })
+  const weakCompliance = verifyEditorAdapterCompliance(weakPlainAdapter)
+  assert.deepEqual(weakCompliance.identity, {
+    id: "weakmap-plain-editor",
+    version: 1,
+    instance: "inst-wm-1",
+  })
+  const weakHandlers = createEditorPageHandlers([weakPlainAdapter])
+  assert.deepEqual(weakHandlers.editorIdentity(), {
+    id: "weakmap-plain-editor",
+    version: 1,
+    instance: "inst-wm-1",
+  })
+  assert.equal(weakHandlers.isRegisteredEditorTarget(null), false)
+  assert.equal(weakHandlers.isRegisteredEditorTarget({ tagName: "DIV" }), true)
+  const weakCommitResult = weakHandlers.editorCommit({
+    method: "editor.content.insert",
+    reference: {
+      adapterId: "weakmap-plain-editor",
+      adapterVersion: 1,
+      tabId: 8,
+      documentId: "doc-wm",
+      origin,
+      instanceId: "prefix_inst-wm-1",
+    },
+    expiresAt: Date.now() + 5_000,
+    salt: "salt5678",
+    write: {
+      action: "insert",
+      revision: "a".repeat(64),
+      selectionFingerprint: "b".repeat(64),
+      text: "ok",
+    },
+    commit: {
+      before: "hi",
+      start: 0,
+      end: 0,
+      nextRevision: "c".repeat(64),
+      nextSelection: "d".repeat(64),
+    },
+  })
+  assert.equal(weakCommitResult.accepted, true)
+  assert.equal(weakCommitResult.length, 2)
+
+  // (b) `findCurrent()` snapshots and validates `adapter.identity()` ONCE via `decodeEditorIdentity`,
+  // so mutating `get id()` getters cannot flip between matching and downstream `decodeEditorIdentity` or `editorCommit`.
+  let mutatingIdReads = 0
+  const mutatingIdentityAdapter = {
+    descriptor: {
+      id: "mutating-id-editor",
+      version: 1,
+      origins: [origin],
+      capabilities: ["editor.state.read" as const, "editor.content.insert" as const],
+      maxInputChars: 128,
+      maxOutputChars: 128,
+    },
+    mainWorldMethods: [
+      {
+        name: "editor.state.read" as const,
+        inputSchema: { type: "object" as const },
+        outputSchema: { type: "object" as const },
+      },
+    ],
+    identity() {
+      return {
+        get id() {
+          return ++mutatingIdReads === 1 ? "mutating-id-editor" : "other"
+        },
+        version: 1,
+        instance: "active",
+      }
+    },
+    isTarget: (element: { readonly tagName: string } | null) => Boolean(element && element.tagName === "TEXTAREA"),
+    commit(op: EditorCommitOperation) {
+      return {
+        reference: op.reference,
+        accepted: true as const,
+        action: "insert" as const,
+        previousRevision: op.write.revision,
+        revision: op.commit.nextRevision,
+        selectionFingerprint: op.commit.nextSelection,
+        length: op.write.text.length,
+      }
+    },
+    mainWorld: () => ({}),
+  }
+  const mutatingIdHandlers = createEditorPageHandlers([mutatingIdentityAdapter])
+  const resolvedIdentity = mutatingIdHandlers.editorIdentity()
+  assert.equal(mutatingIdReads, 1)
+  assert.deepEqual(decodeEditorIdentity(resolvedIdentity), {
+    id: "mutating-id-editor",
+    version: 1,
+    instance: "active",
+  })
+  assert.equal(mutatingIdReads, 1)
+  mutatingIdReads = 0
+  const mutatingIdCommit = mutatingIdHandlers.editorCommit({
+    method: "editor.content.insert",
+    reference: {
+      adapterId: "mutating-id-editor",
+      adapterVersion: 1,
+      tabId: 9,
+      documentId: "doc-mut",
+      origin,
+      instanceId: "prefix_active",
+    },
+    expiresAt: Date.now() + 5_000,
+    salt: "salt9012",
+    write: {
+      action: "insert",
+      revision: "a".repeat(64),
+      selectionFingerprint: "b".repeat(64),
+      text: "ok",
+    },
+    commit: {
+      before: "hi",
+      start: 0,
+      end: 0,
+      nextRevision: "c".repeat(64),
+      nextSelection: "d".repeat(64),
+    },
+  })
+  assert.equal(mutatingIdCommit.accepted, true)
+  assert.equal(mutatingIdReads, 1)
 })

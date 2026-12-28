@@ -529,6 +529,10 @@ export function ConnectionPanel() {
                 Chrome host permissions apply per host (ignoring port); the broker still enforces each exact origin listed
                 below.
               </p>
+              <p className="text-xs text-muted-foreground">
+                Policy defaults allow document-scoped Web SDK connections via externally_connectable. Optional sites authorize
+                extension UI and Native Host tab access without adding external Web connections.
+              </p>
               {staticOrigins.length > 0 && (
                 <p className="text-xs break-all text-muted-foreground">Policy defaults: {staticOrigins.join(", ")}</p>
               )}

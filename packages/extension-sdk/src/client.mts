@@ -9,7 +9,6 @@ export type {
 } from "@browser-client/browser-agent"
 import { isBrowserNativeHostName, validEditorWriteInput } from "@browser-client/browser-agent"
 import {
-  boundedJson,
   BridgeError,
   createNativeMessageDecoder,
   decodeResult,
@@ -18,16 +17,28 @@ import {
   editorWriteMethod,
   encodeNativeMessageFrame,
   identifier,
+  isBridgeErrorCode,
   PORT_NAME,
+  readBridgeError,
   record,
+  sanitizeBridgeErrorMessage,
+  snapshotBoundedJson,
   topic,
   VERSION,
 } from "./protocol.mts"
 import type { Json, Method, Methods, Port, Topic } from "./protocol.mts"
-export { BridgeError } from "./protocol.mts"
+export {
+  BridgeError,
+  bridgeErrorCodes,
+  bridgeErrorLimits,
+  formatSafeBridgeErrorSummary,
+  isBridgeErrorCode,
+  sanitizeBridgeErrorMessage,
+} from "./protocol.mts"
 export type {
   AccessRequest,
   AgentPageObservation,
+  BridgeErrorCode,
   BrowserControlPauseResult,
   BrowserControlRevokeAllResult,
   BrowserControlState,
@@ -52,6 +63,7 @@ export type {
   PageObserveOptions,
   PageScreenshot,
   PageViewport,
+  SafeBridgeErrorSummary,
 } from "./protocol.mts"
 
 export type ConnectionState = "disconnected" | "connecting" | "connected" | "closed"
@@ -95,49 +107,28 @@ type Pending = {
   timer: ReturnType<typeof setTimeout>
   abort?: () => void
 }
-const DIAGNOSTIC_ERROR_CODES = new Set([
-  "ACTION_FAILED",
-  "ADAPTER_NOT_FOUND",
-  "ADAPTER_VERSION_UNSUPPORTED",
-  "BUSY",
-  "CANCELLED",
-  "CLOSED",
-  "CONFIGURATION",
-  "CONFIRMATION_REQUIRED",
-  "DISCONNECTED",
-  "DOCUMENT_CHANGED",
-  "DUPLICATE",
-  "EDITOR_NOT_READY",
-  "EDITOR_RESULT_UNKNOWN",
-  "EDITOR_WRITE_DECLINED",
-  "ELEMENT_STALE",
-  "EXPIRED",
-  "FORBIDDEN",
-  "INTERNAL",
-  "INVALID_INPUT",
-  "NOT_AUTHORIZED",
-  "NOT_EDITABLE",
-  "NOT_FOUND",
-  "NO_TEXT_TARGET",
-  "PAGE_CHANGED",
-  "PAGE_UNAVAILABLE",
-  "PAUSED",
-  "PAYLOAD_TOO_LARGE",
-  "PROTOCOL",
-  "RATE_LIMITED",
-  "REVISION_CONFLICT",
-  "SELECTION_CONFLICT",
-  "SENSITIVE_FIELD",
-  "TAB_CHANGED",
-  "TAB_NOT_ACTIVE",
-  "TARGET_NOT_FOUND",
-  "TIMEOUT",
-  "UNAVAILABLE",
-  "UNSUPPORTED",
-])
 function sanitizeDiagnosticCode(code: string | undefined): string | undefined {
   if (code === undefined) return undefined
-  return DIAGNOSTIC_ERROR_CODES.has(code) ? code : "UNKNOWN"
+  return isBridgeErrorCode(code) ? code : "UNKNOWN"
+}
+function hasExactKeys(value: Record<string, unknown>, keys: readonly string[]) {
+  return Object.keys(value).every((key) => keys.includes(key))
+}
+function toLocalConnectError(error: unknown, fallbackMessage: string): Error {
+  if (readBridgeError(error)) return error as Error
+  if (error !== null && typeof error === "object") {
+    try {
+      const desc = Object.getOwnPropertyDescriptor(error, "message")
+      if (desc && "value" in desc && typeof desc.value === "string") {
+        // Keep unstructured transport errors as plain Error (never BridgeError) so local
+        // callers can inspect them without promoting raw text into structured MCP summaries.
+        return new Error(desc.value)
+      }
+    } catch {
+      return new BridgeError("UNAVAILABLE", fallbackMessage)
+    }
+  }
+  return new BridgeError("UNAVAILABLE", fallbackMessage)
 }
 function snapshotParams(params: unknown): unknown {
   if (!record(params)) return params
@@ -225,7 +216,7 @@ export function createClient(options: ClientOptions) {
       : ""
   }
   function recordFailure(method: Method, error: unknown, startedAt: number) {
-    const code = error instanceof BridgeError ? error.code : undefined
+    const code = readBridgeError(error)?.code
     failedRequests++
     if (code === "TIMEOUT") timedOutRequests++
     else if (code === "CANCELLED") cancelledRequests++
@@ -246,20 +237,23 @@ export function createClient(options: ClientOptions) {
     clearTimeout(entry.timer)
     entry.abort?.()
     if (error) {
+      const snapshot = readBridgeError(error)
       const write = editorMethod(entry.method) && editorWriteMethod(entry.method)
       const hint = editorRetryHint(entry.method)
       const unknown =
         write &&
-        error instanceof BridgeError &&
-        ["EDITOR_RESULT_UNKNOWN", "TIMEOUT", "CANCELLED", "DISCONNECTED", "CLOSED", "PROTOCOL"].includes(error.code)
+        snapshot !== undefined &&
+        ["EDITOR_RESULT_UNKNOWN", "UNKNOWN", "TIMEOUT", "CANCELLED", "DISCONNECTED", "CLOSED", "PROTOCOL"].includes(
+          snapshot.code,
+        )
       if (unknown) editorUnknownOutcomeCount++
       if (unknown && entry.editorRef) unknownEditors.set(entry.editorRef, ++logicalSeq)
       recordFailure(entry.method, error, entry.startedAt)
       entry.reject(
         hint &&
-          error instanceof BridgeError &&
-          ["TIMEOUT", "CANCELLED", "DISCONNECTED", "CLOSED", "PROTOCOL"].includes(error.code)
-          ? new BridgeError(error.code, error.message + hint)
+          snapshot !== undefined &&
+          ["UNKNOWN", "TIMEOUT", "CANCELLED", "DISCONNECTED", "CLOSED", "PROTOCOL"].includes(snapshot.code)
+          ? new BridgeError(snapshot.code, snapshot.message + hint)
           : error,
       )
     } else {
@@ -325,55 +319,83 @@ export function createClient(options: ClientOptions) {
   function disconnected() {
     detach(new BridgeError("DISCONNECTED", "Extension connection closed; reconnect to obtain a fresh snapshot"))
   }
-  function receive(value: unknown) {
-    if (!record(value) || !boundedJson(value) || value.v !== VERSION) {
+  function receive(raw: unknown) {
+    try {
+      const snap = snapshotBoundedJson(raw)
+      if (!snap.ok || !record(snap.value) || snap.value.v !== VERSION) {
+        detach(new BridgeError("PROTOCOL", "Invalid extension response"))
+        return
+      }
+      const value = snap.value
+      const kind = value.kind
+      if (kind === "result" || kind === "error") {
+        const id = value.id
+        if (!identifier(id)) {
+          detach(new BridgeError("PROTOCOL", "Invalid response envelope"))
+          return
+        }
+        if (kind === "result" && hasExactKeys(value, ["v", "kind", "id", "value"]) && Object.hasOwn(value, "value")) {
+          const entry = pending.get(id)
+          if (!entry) return
+          const payload = value.value
+          try {
+            settle(id, decodeResult(entry.method, payload))
+          } catch {
+            detach(new BridgeError("PROTOCOL", "Invalid method response"))
+          }
+        } else if (kind === "error" && hasExactKeys(value, ["v", "kind", "id", "code", "message"])) {
+          const rawCode = value.code
+          const rawMessage = value.message
+          if (typeof rawCode !== "string" || typeof rawMessage !== "string") {
+            detach(new BridgeError("PROTOCOL", "Invalid response envelope"))
+            return
+          }
+          const error = isBridgeErrorCode(rawCode)
+            ? new BridgeError(rawCode, sanitizeBridgeErrorMessage(rawMessage, undefined, "Extension request failed"))
+            : new BridgeError("UNKNOWN", "Extension request failed")
+          settle(id, undefined, error)
+        } else detach(new BridgeError("PROTOCOL", "Invalid response envelope"))
+      } else if (kind === "event" && hasExactKeys(value, ["v", "kind", "topic", "epoch", "revision", "value"])) {
+        const topicName = value.topic
+        const epoch = value.epoch
+        const revision = value.revision
+        if (
+          !topic(topicName) ||
+          !identifier(epoch) ||
+          !Number.isSafeInteger(revision) ||
+          Number(revision) < 0 ||
+          !Object.hasOwn(value, "value")
+        ) {
+          detach(new BridgeError("PROTOCOL", "Unexpected extension message"))
+          return
+        }
+        if (state !== "connected") return
+        if (epoch !== workerEpoch) {
+          detach(new BridgeError("PROTOCOL", "Worker epoch changed without negotiation"))
+          return
+        }
+        const previous = revisions.get(topicName)
+        if (previous?.epoch === epoch && previous.revision >= Number(revision)) return
+        let snapshot: Json
+        try {
+          snapshot = decodeSnapshot(topicName, value.value)
+        } catch {
+          detach(new BridgeError("PROTOCOL", "Invalid subscription snapshot"))
+          return
+        }
+        revisions.set(topicName, { epoch, revision: Number(revision) })
+        lastSnapshots.set(topicName, structuredClone(snapshot))
+        for (const listener of [...(subscriptions.get(topicName) ?? [])]) {
+          try {
+            listener(structuredClone(snapshot))
+          } catch {
+            /* Local observers never echo messages. */
+          }
+        }
+      } else detach(new BridgeError("PROTOCOL", "Unexpected extension message"))
+    } catch {
       detach(new BridgeError("PROTOCOL", "Invalid extension response"))
-      return
     }
-    if ((value.kind === "result" || value.kind === "error") && identifier(value.id)) {
-      if (value.kind === "result" && Object.hasOwn(value, "value")) {
-        const entry = pending.get(value.id)
-        if (!entry) return
-        try {
-          settle(value.id, decodeResult(entry.method, value.value))
-        } catch {
-          detach(new BridgeError("PROTOCOL", "Invalid method response"))
-        }
-      } else if (value.kind === "error" && typeof value.code === "string" && typeof value.message === "string")
-        settle(value.id, undefined, new BridgeError(value.code, value.message))
-      else detach(new BridgeError("PROTOCOL", "Invalid response envelope"))
-    } else if (
-      value.kind === "event" &&
-      topic(value.topic) &&
-      identifier(value.epoch) &&
-      Number.isSafeInteger(value.revision) &&
-      Number(value.revision) >= 0 &&
-      Object.hasOwn(value, "value")
-    ) {
-      if (state !== "connected") return
-      if (value.epoch !== workerEpoch) {
-        detach(new BridgeError("PROTOCOL", "Worker epoch changed without negotiation"))
-        return
-      }
-      const previous = revisions.get(value.topic)
-      if (previous?.epoch === value.epoch && previous.revision >= Number(value.revision)) return
-      let snapshot: Json
-      try {
-        snapshot = decodeSnapshot(value.topic, value.value)
-      } catch {
-        detach(new BridgeError("PROTOCOL", "Invalid subscription snapshot"))
-        return
-      }
-      revisions.set(value.topic, { epoch: value.epoch, revision: Number(value.revision) })
-      lastSnapshots.set(value.topic, structuredClone(snapshot))
-      for (const listener of [...(subscriptions.get(value.topic) ?? [])]) {
-        try {
-          listener(structuredClone(snapshot))
-        } catch {
-          /* Local observers never echo messages. */
-        }
-      }
-    } else detach(new BridgeError("PROTOCOL", "Unexpected extension message"))
   }
   function send(method: Method, params: unknown, signal?: AbortSignal): Promise<unknown> {
     if (!port) return Promise.reject(new BridgeError("DISCONNECTED", "Extension is not connected"))
@@ -386,7 +408,8 @@ export function createClient(options: ClientOptions) {
       ? Object.fromEntries(Object.entries(params).filter(([, value]) => value !== undefined))
       : params
     const message = { v: VERSION, kind: "request", id, method, params: normalizedParams, deadline: Date.now() + timeout }
-    if (!boundedJson(message)) return Promise.reject(new BridgeError("PROTOCOL", "Request exceeds the bridge limits"))
+    const snappedMessage = snapshotBoundedJson(message)
+    if (!snappedMessage.ok) return Promise.reject(new BridgeError("PROTOCOL", "Request exceeds the bridge limits"))
     return new Promise((resolve, reject) => {
       const cancel = (code: string) => {
         try {
@@ -420,7 +443,7 @@ export function createClient(options: ClientOptions) {
       pending.set(id, entry)
       signal?.addEventListener("abort", onAbort, { once: true })
       try {
-        port!.postMessage(message)
+        port!.postMessage(snappedMessage.value)
       } catch {
         detach(new BridgeError("DISCONNECTED", "Unable to send extension request"))
       }
@@ -454,7 +477,8 @@ export function createClient(options: ClientOptions) {
           info.version !== VERSION ||
           !identifier(info.epoch) ||
           typeof info.instance !== "string" ||
-          !["ui", "web", "native"].includes(String(info.context))
+          typeof info.context !== "string" ||
+          !["ui", "web", "native"].includes(info.context)
         )
           throw new BridgeError("PROTOCOL", "Extension protocol negotiation failed")
         if (!port || getState() === "closed") throw new BridgeError("DISCONNECTED", "Extension disconnected during negotiation")
@@ -468,8 +492,11 @@ export function createClient(options: ClientOptions) {
         notifyState("connected")
         for (const name of subscriptions.keys()) port.postMessage({ v: VERSION, kind: "subscribe", topic: name })
       } catch (error) {
-        detach(error instanceof Error ? error : new BridgeError("UNAVAILABLE", "Extension is unavailable"))
-        throw error
+        const detachError = readBridgeError(error)
+          ? (error as Error)
+          : new BridgeError("UNAVAILABLE", "Extension is unavailable")
+        detach(detachError)
+        throw toLocalConnectError(error, "Extension is unavailable")
       } finally {
         connecting = undefined
       }
@@ -504,8 +531,8 @@ export function createClient(options: ClientOptions) {
               for (const entry of [...connectionWaiters]) entry.resolve()
             },
             (reason: unknown) => {
-              for (const entry of [...connectionWaiters])
-                entry.reject(reason instanceof Error ? reason : new BridgeError("UNAVAILABLE", "Extension connection failed"))
+              const localError = toLocalConnectError(reason, "Extension connection failed")
+              for (const entry of [...connectionWaiters]) entry.reject(localError)
             },
           )
           .finally(() => {

@@ -4,7 +4,12 @@ import { copyFile, lstat, mkdir, mkdtemp, readFile, readlink, realpath, rename, 
 import { tmpdir } from "node:os"
 import path, { basename, dirname, join, resolve } from "node:path"
 import semver from "semver"
-import { browserAgentDescriptor } from "../../packages/browser-agent/src/capabilities.mts"
+import {
+  browserAgentCapabilities,
+  browserAgentDescriptor,
+  browserAgentErrorCodes,
+} from "../../packages/browser-agent/src/capabilities.mts"
+import { browserAgentToolDefinitions } from "../../packages/browser-agent/src/tools.mts"
 import { VERSION as PROTOCOL_VERSION } from "../../packages/extension-sdk/src/protocol.mts"
 import { parsePnpmLockfile } from "./lockfile.mts"
 import { createCommandRunner } from "./commands.mts"
@@ -447,14 +452,120 @@ export async function verifyIsolatedPnpmConsumer(
       await consumerRunner.run(frozenCmd.command, frozenCmd.args)
 
       // 3. Plain Node.js ESM runtime smoke test across all 13 public subpaths (no TS loader, no workspace aliases).
+      // Independent public contract baseline catches accidental deletions in source exports before packing.
+      const requiredPublicCapabilities = [
+        "workspace.read",
+        "page.read",
+        "page.observe",
+        "page.click",
+        "page.scroll",
+        "page.type",
+        "page.keypress",
+        "page.navigate",
+        "page.wait",
+        "tabs.read",
+        "tabs.control",
+        "editor.state.read",
+        "editor.selection.read",
+        "editor.content.read",
+        "editor.content.insert",
+        "editor.content.replace",
+      ] as const
+      const requiredPublicToolNames = [
+        "browser_bridge_info",
+        "browser_workspace_get",
+        "browser_page_read",
+        "browser_page_observe",
+        "browser_page_click",
+        "browser_page_scroll",
+        "browser_page_type",
+        "browser_page_keypress",
+        "browser_page_navigate",
+        "browser_page_wait",
+        "browser_tabs_list",
+        "browser_tabs_focus",
+        "browser_tabs_open",
+        "browser_editor_state_read",
+        "browser_editor_selection_read",
+        "browser_editor_content_read",
+        "browser_editor_content_insert",
+        "browser_editor_content_replace",
+      ] as const
+      const requiredPublicErrorCodes = [
+        "ACTION_FAILED",
+        "ADAPTER_NOT_FOUND",
+        "ADAPTER_VERSION_UNSUPPORTED",
+        "BUSY",
+        "CANCELLED",
+        "CLOSED",
+        "CONFIGURATION",
+        "CONFIRMATION_REQUIRED",
+        "DISCONNECTED",
+        "DOCUMENT_CHANGED",
+        "DUPLICATE",
+        "EDITOR_NOT_READY",
+        "EDITOR_RESULT_UNKNOWN",
+        "EDITOR_WRITE_DECLINED",
+        "ELEMENT_STALE",
+        "EXPIRED",
+        "FORBIDDEN",
+        "INTERNAL",
+        "INVALID_INPUT",
+        "NOT_AUTHORIZED",
+        "NOT_EDITABLE",
+        "NO_TEXT_TARGET",
+        "PAGE_CHANGED",
+        "PAGE_UNAVAILABLE",
+        "PAUSED",
+        "PAYLOAD_TOO_LARGE",
+        "PROTOCOL",
+        "RATE_LIMITED",
+        "REVISION_CONFLICT",
+        "SELECTION_CONFLICT",
+        "SENSITIVE_FIELD",
+        "TAB_CHANGED",
+        "TAB_NOT_ACTIVE",
+        "TARGET_NOT_FOUND",
+        "TIMEOUT",
+        "UNAVAILABLE",
+        "UNKNOWN_TOOL",
+        "UNSUPPORTED",
+      ] as const
+      const expectedCapabilities = [...browserAgentCapabilities]
+      const expectedToolNames = browserAgentToolDefinitions.map((tool) => tool.name)
+      const expectedErrorCodes = [...browserAgentErrorCodes]
+      assert.equal(new Set(expectedCapabilities).size, expectedCapabilities.length, "Duplicate capability in source contract")
+      assert.equal(new Set(expectedToolNames).size, expectedToolNames.length, "Duplicate tool name in source contract")
+      assert.equal(new Set(expectedErrorCodes).size, expectedErrorCodes.length, "Duplicate error code in source contract")
+      assert.deepEqual(
+        [...expectedCapabilities].sort(),
+        [...requiredPublicCapabilities].sort(),
+        "Source capabilities drifted from independent public contract baseline",
+      )
+      assert.deepEqual(
+        [...expectedToolNames].sort(),
+        [...requiredPublicToolNames].sort(),
+        "Source tool catalog drifted from independent public contract baseline",
+      )
+      assert.deepEqual(
+        [...expectedErrorCodes].sort(),
+        [...requiredPublicErrorCodes].sort(),
+        "Source error codes drifted from independent public contract baseline",
+      )
       await writeFile(
         join(consumerDir, "smoke.mjs"),
         `import assert from "node:assert/strict"
-import { browserAgentDescriptor, createMcpBrowserAgentTools } from "@browser-client/browser-agent"
+import {
+  browserAgentDescriptor,
+  browserAgentErrorCodes,
+  createLangChainBrowserAgentTools,
+  createMcpBrowserAgentTools,
+  formatSafeErrorSummary,
+} from "@browser-client/browser-agent"
 import { browserAgentCapabilities } from "@browser-client/browser-agent/capabilities"
 import { editorLimits } from "@browser-client/browser-agent/editor"
 import { createOpenAiBrowserAgentTools } from "@browser-client/browser-agent/tools"
-import { createClient } from "@browser-client/extension-sdk"
+import { bridgeErrorCodes, createClient, isBridgeErrorCode } from "@browser-client/extension-sdk"
 import { VERSION } from "@browser-client/extension-sdk/protocol"
 import { createBroker } from "@browser-client/extension-sdk/broker"
 import { createPageAgent } from "@browser-client/extension-sdk/agent"
@@ -465,12 +576,57 @@ import { createPagePrivacyPolicy } from "@browser-client/extension-sdk/page-poli
 import { createMemoryBridgeHarness } from "@browser-client/extension-sdk/testing"
 
 assert.equal(browserAgentDescriptor.apiVersion, ${browserAgentDescriptor.apiVersion})
-assert.deepEqual([...browserAgentDescriptor.capabilities], [...browserAgentCapabilities])
+assert.equal(browserAgentDescriptor.authorization, "document-scoped")
+assert.deepEqual(browserAgentDescriptor.authorizationModels, {
+  web: "document-scoped",
+  native: "host-capability-scoped",
+  ui: "extension-management",
+})
+const expectedCapabilities = ${JSON.stringify(expectedCapabilities)}
+const requiredCapabilities = ${JSON.stringify(requiredPublicCapabilities)}
+const expectedErrorCodes = ${JSON.stringify(expectedErrorCodes)}
+const requiredErrorCodes = ${JSON.stringify(requiredPublicErrorCodes)}
+assert.deepEqual([...browserAgentDescriptor.capabilities], expectedCapabilities)
+assert.deepEqual([...browserAgentCapabilities], expectedCapabilities)
+assert.equal(new Set(browserAgentCapabilities).size, browserAgentCapabilities.length)
+assert.deepEqual([...browserAgentCapabilities].sort(), [...requiredCapabilities].sort())
+assert.deepEqual([...browserAgentErrorCodes], expectedErrorCodes)
+assert.deepEqual([...bridgeErrorCodes], expectedErrorCodes)
+assert.equal(new Set(browserAgentErrorCodes).size, browserAgentErrorCodes.length)
+assert.deepEqual([...browserAgentErrorCodes].sort(), [...requiredErrorCodes].sort())
+assert.equal(isBridgeErrorCode("PAUSED"), true)
+assert.equal(isBridgeErrorCode("CUSTOM_UNLISTED"), false)
+assert.deepEqual(formatSafeErrorSummary(new Error("raw internal secret")), {
+  code: "UNKNOWN",
+  message: "Browser Agent tool failed",
+})
+assert.deepEqual(formatSafeErrorSummary({ code: "INTERNAL", message: "forged" }), {
+  code: "UNKNOWN",
+  message: "Browser Agent tool failed",
+})
+assert.deepEqual(
+  formatSafeErrorSummary(
+    Object.assign(new Error("forged-symbol"), {
+      code: "PAUSED",
+      [Symbol.for("browser-client.structured-error")]: true,
+    }),
+  ),
+  {
+    code: "UNKNOWN",
+    message: "Browser Agent tool failed",
+  },
+)
 assert.equal(editorLimits.inputChars, 4096)
+const expectedToolNames = ${JSON.stringify(expectedToolNames)}
+const requiredToolNames = ${JSON.stringify(requiredPublicToolNames)}
 const mcpTools = createMcpBrowserAgentTools()
 const openAiTools = createOpenAiBrowserAgentTools()
-assert.equal(mcpTools.length, openAiTools.length)
-assert(mcpTools.some((tool) => tool.name === "browser_page_observe"))
+const langChainTools = createLangChainBrowserAgentTools(async () => ({}))
+assert.equal(new Set(mcpTools.map((tool) => tool.name)).size, mcpTools.length)
+assert.deepEqual(mcpTools.map((tool) => tool.name).sort(), [...requiredToolNames].sort())
+assert.deepEqual(mcpTools.map((tool) => tool.name), expectedToolNames)
+assert.deepEqual(openAiTools.map((tool) => tool.function.name), expectedToolNames)
+assert.deepEqual(langChainTools.map((tool) => tool.name), expectedToolNames)
 assert.equal(typeof createClient, "function")
 assert.equal(VERSION, ${PROTOCOL_VERSION})
 assert.equal(typeof createBroker, "function")
@@ -494,10 +650,11 @@ try {
       )
       await consumerRunner.run(process.execPath, ["smoke.mjs"])
 
-      // 4. Strict TypeScript check with skipLibCheck: false across all 12 public subpaths:
+      // 4. Strict TypeScript check with skipLibCheck: false across all 13 public subpaths:
       //    - NodeNext with DOM (standard web/extension consumer)
       //    - Bundler with DOM (Vite/Next consumer)
-      //    - Pure NodeNext without DOM Element (only AbortSignal from Node globals)
+      //    - Pure NodeNext without DOM Element (minimal AbortSignal ambient)
+      //    - Real @types/node NodeNext without DOM (standard Node.js host/MCP consumer)
       await writeFile(
         join(consumerDir, "node-signal.d.ts"),
         `interface AbortSignal {
@@ -546,6 +703,27 @@ try {
         ),
       )
       await writeFile(
+        join(consumerDir, "tsconfig.node-types.json"),
+        JSON.stringify(
+          {
+            compilerOptions: {
+              strict: true,
+              target: "ES2023",
+              lib: ["ES2023"],
+              module: "NodeNext",
+              moduleResolution: "NodeNext",
+              typeRoots: [join(repoRoot, "node_modules/@types")],
+              types: ["node"],
+              skipLibCheck: false,
+              noEmit: true,
+            },
+            include: ["types-check.ts"],
+          },
+          null,
+          2,
+        ),
+      )
+      await writeFile(
         join(consumerDir, "tsconfig.bundler.json"),
         JSON.stringify(
           {
@@ -580,12 +758,29 @@ import * as sdkPolicy from "@browser-client/extension-sdk/page-policy"
 import * as sdkHighLevel from "@browser-client/extension-sdk/high-level"
 import * as sdkTesting from "@browser-client/extension-sdk/testing"
 
+const legacyDescriptor: agentRoot.BrowserAgentDescriptor = {
+  apiVersion: 1,
+  capabilities: [],
+  transports: ["chrome-port"],
+  authorization: "document-scoped",
+}
+const authModels: agentRoot.BrowserAgentAuthorizationModels = agentRoot.browserAgentDescriptor.authorizationModels
+const errorCode: agentRoot.BrowserAgentErrorCode = agentRoot.browserAgentErrorCodes[0]
+const bridgeCode: sdkRoot.BridgeErrorCode = sdkProtocol.bridgeErrorCodes[0]
+const safeSummary: agentRoot.SafeBrowserAgentErrorSummary = agentRoot.formatSafeErrorSummary(new Error("hidden"))
+
 export const verified = [
+  legacyDescriptor.apiVersion,
   agentRoot.browserAgentDescriptor.apiVersion,
+  authModels.native,
+  errorCode,
+  bridgeCode,
+  safeSummary.code,
   agentCaps.browserAgentCapabilities.length,
   agentEditor.editorLimits.inputChars,
   agentTools.createMcpBrowserAgentTools().length,
   typeof sdkRoot.createClient,
+  typeof sdkRoot.isBridgeErrorCode,
   sdkProtocol.VERSION,
   typeof sdkBroker.createBroker,
   typeof sdkAgent.createPageAgent,
@@ -601,6 +796,7 @@ export const verified = [
       const tscBin = join(repoRoot, "node_modules/typescript/bin/tsc")
       await consumerRunner.run(process.execPath, [tscBin, "-p", join(consumerDir, "tsconfig.json")])
       await consumerRunner.run(process.execPath, [tscBin, "-p", join(consumerDir, "tsconfig.node-only.json")])
+      await consumerRunner.run(process.execPath, [tscBin, "-p", join(consumerDir, "tsconfig.node-types.json")])
       await consumerRunner.run(process.execPath, [tscBin, "-p", join(consumerDir, "tsconfig.bundler.json")])
     } finally {
       await consumerRunner.close()

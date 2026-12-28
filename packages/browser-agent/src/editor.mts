@@ -28,42 +28,224 @@ export type EditorJsonSchema = Readonly<{
   maxLength?: number
 }>
 
-export function validEditorJsonSchema(value: unknown, depth = 0): value is EditorJsonSchema {
-  if (depth > 8 || !value || Object.getPrototypeOf(value) !== Object.prototype) return false
-  const schema = value as Record<string, unknown>
+/**
+ * Creates a reusable single-pass `EditorJsonSchema` snapshotter whose internal caches (`seenSchemas`,
+ * `seenProps`, `seenRequired`) span multiple schema roots (for example `inputSchema` and `outputSchema`
+ * during adapter registration). Reuses deeply frozen snapshots for shared sub-schemas, `properties` maps,
+ * and `required` arrays (and memoizes repeated `(properties, required)` pair checks) without re-reading
+ * prototypes or getters, while enforcing the 0..8 nesting depth cap on every path.
+ */
+export function createEditorJsonSchemaSnapshotter(): (value: unknown, initialDepth?: number) => EditorJsonSchema | null {
+  const seenSchemas = new Map<
+    object,
+    { state: "visiting" } | { state: "done"; value: EditorJsonSchema; maxSubtreeDepth: number }
+  >()
+  const seenProps = new Map<
+    object,
+    { state: "visiting" } | { state: "done"; value: Record<string, EditorJsonSchema>; maxChildDepth: number; hasKeys: boolean }
+  >()
+  const seenRequired = new Map<object, { value: readonly string[]; checkedProps: WeakSet<object> }>()
   const optionalCount = (count: unknown) =>
     count === undefined || (typeof count === "number" && Number.isSafeInteger(count) && count >= 0)
-  switch (schema.type) {
-    case "object": {
-      const { properties, required, additionalProperties, maxProperties } = schema
-      return (
-        editorRecord(schema, ["type", "properties", "required", "additionalProperties", "maxProperties"]) &&
-        (properties === undefined ||
-          (properties !== null &&
-            Object.getPrototypeOf(properties) === Object.prototype &&
-            Object.values(properties).every((child) => validEditorJsonSchema(child, depth + 1)))) &&
-        (required === undefined ||
-          (Array.isArray(required) &&
-            required.every((key) => typeof key === "string" && !!properties && Object.hasOwn(properties, key)))) &&
-        (additionalProperties === undefined || typeof additionalProperties === "boolean") &&
-        optionalCount(maxProperties)
-      )
+
+  const visitRequired = (rawReq: unknown, propsOut: Record<string, EditorJsonSchema> | undefined): readonly string[] | null => {
+    if (!rawReq || typeof rawReq !== "object") return null
+    const cached = seenRequired.get(rawReq)
+    if (cached) {
+      if (cached.value.length === 0) return cached.value
+      if (!propsOut) return null
+      if (cached.checkedProps.has(propsOut)) return cached.value
+      for (const key of cached.value) {
+        if (!Object.hasOwn(propsOut, key)) return null
+      }
+      cached.checkedProps.add(propsOut)
+      return cached.value
     }
-    case "array":
-      return (
-        editorRecord(schema, ["type", "items", "maxItems"]) &&
-        (schema.items === undefined || validEditorJsonSchema(schema.items, depth + 1)) &&
-        optionalCount(schema.maxItems)
-      )
-    case "string":
-      return editorRecord(schema, ["type", "maxLength"]) && optionalCount(schema.maxLength)
-    case "number":
-    case "boolean":
-    case "null":
-      return editorRecord(schema, ["type"])
-    default:
-      return false
+    if (!Array.isArray(rawReq) || Object.prototype.hasOwnProperty.call(rawReq, "toJSON")) return null
+    const len = rawReq.length
+    if (!Number.isSafeInteger(len) || len < 0) return null
+    // Validate every index descriptor BEFORE invoking any getter so getters cannot backfill sparse holes.
+    const descs: PropertyDescriptor[] = []
+    for (let i = 0; i < len; i++) {
+      const desc = Object.getOwnPropertyDescriptor(rawReq, String(i))
+      if (!desc || !desc.enumerable) return null
+      descs.push(desc)
+    }
+    const reqSet = new Set<string>()
+    for (let i = 0; i < len; i++) {
+      const desc = descs[i]
+      const key = desc.get ? Reflect.apply(desc.get, rawReq, []) : desc.value
+      if (typeof key !== "string") return null
+      reqSet.add(key)
+    }
+    const frozenReq = Object.freeze([...reqSet])
+    const checkedProps = new WeakSet<object>()
+    seenRequired.set(rawReq, { value: frozenReq, checkedProps })
+    if (frozenReq.length > 0) {
+      if (!propsOut) return null
+      for (const key of frozenReq) {
+        if (!Object.hasOwn(propsOut, key)) return null
+      }
+      checkedProps.add(propsOut)
+    }
+    return frozenReq
   }
+
+  const visitProps = (
+    rawProps: unknown,
+    depth: number,
+  ): { value: Record<string, EditorJsonSchema>; maxChildDepth: number; hasKeys: boolean } | null => {
+    if (!rawProps || typeof rawProps !== "object") return null
+    const prior = seenProps.get(rawProps)
+    if (prior) {
+      if (prior.state === "visiting") return null
+      if (prior.hasKeys && depth + 1 + prior.maxChildDepth > 8) return null
+      return { value: prior.value, maxChildDepth: prior.maxChildDepth, hasKeys: prior.hasKeys }
+    }
+    if (Object.getPrototypeOf(rawProps) !== Object.prototype) return null
+    seenProps.set(rawProps, { state: "visiting" })
+    try {
+      const ownKeys = Reflect.ownKeys(rawProps)
+      const entries: Array<[string, PropertyDescriptor]> = []
+      for (const ownKey of ownKeys) {
+        if (typeof ownKey !== "string") continue
+        const desc = Object.getOwnPropertyDescriptor(rawProps, ownKey)
+        if (!desc) continue
+        if (!desc.enumerable) {
+          if (ownKey === "toJSON") return null
+          continue
+        }
+        entries.push([ownKey, desc])
+      }
+      const propsOut: Record<string, EditorJsonSchema> = {}
+      let maxChildDepth = 0
+      for (const [ownKey, desc] of entries) {
+        const rawChild = desc.get ? Reflect.apply(desc.get, rawProps, []) : desc.value
+        const child = visit(rawChild, depth + 1)
+        if (!child) return null
+        if (child.maxSubtreeDepth > maxChildDepth) maxChildDepth = child.maxSubtreeDepth
+        Object.defineProperty(propsOut, ownKey, {
+          value: child.value,
+          enumerable: true,
+          writable: true,
+          configurable: true,
+        })
+      }
+      const frozenProps = Object.freeze(propsOut)
+      const done = { value: frozenProps, maxChildDepth, hasKeys: entries.length > 0 }
+      seenProps.set(rawProps, { state: "done", ...done })
+      return done
+    } finally {
+      if (seenProps.get(rawProps)?.state === "visiting") seenProps.delete(rawProps)
+    }
+  }
+
+  const visit = (item: unknown, depth: number): { value: EditorJsonSchema; maxSubtreeDepth: number } | null => {
+    if (depth > 8 || !item || typeof item !== "object") return null
+    const prior = seenSchemas.get(item)
+    if (prior) {
+      if (prior.state === "visiting") return null
+      if (depth + prior.maxSubtreeDepth > 8) return null
+      return { value: prior.value, maxSubtreeDepth: prior.maxSubtreeDepth }
+    }
+    if (Object.getPrototypeOf(item) !== Object.prototype || Object.prototype.hasOwnProperty.call(item, "toJSON")) return null
+    seenSchemas.set(item, { state: "visiting" })
+    try {
+      const raw = item as Record<string, unknown>
+      const keys = Object.keys(raw)
+      const type = raw.type
+      let out: EditorJsonSchema | null = null
+      let maxSubtreeDepth = 0
+      switch (type) {
+        case "object": {
+          if (!keys.every((key) => ["type", "properties", "required", "additionalProperties", "maxProperties"].includes(key)))
+            return null
+          const obj: Record<string, unknown> = { type: "object" }
+          const rawProps = Object.hasOwn(raw, "properties") ? raw.properties : undefined
+          let propsOut: Record<string, EditorJsonSchema> | undefined
+          if (rawProps !== undefined) {
+            const snapProps = visitProps(rawProps, depth)
+            if (!snapProps) return null
+            propsOut = snapProps.value
+            if (snapProps.hasKeys) maxSubtreeDepth = 1 + snapProps.maxChildDepth
+            obj.properties = propsOut
+          }
+          const rawReq = Object.hasOwn(raw, "required") ? raw.required : undefined
+          if (rawReq !== undefined) {
+            const frozenReq = visitRequired(rawReq, propsOut)
+            if (!frozenReq) return null
+            obj.required = frozenReq
+          }
+          const rawAdditional = Object.hasOwn(raw, "additionalProperties") ? raw.additionalProperties : undefined
+          if (rawAdditional !== undefined) {
+            if (typeof rawAdditional !== "boolean") return null
+            obj.additionalProperties = rawAdditional
+          }
+          const rawMaxProps = Object.hasOwn(raw, "maxProperties") ? raw.maxProperties : undefined
+          if (!optionalCount(rawMaxProps)) return null
+          if (rawMaxProps !== undefined) obj.maxProperties = rawMaxProps
+          out = Object.freeze(obj) as EditorJsonSchema
+          break
+        }
+        case "array": {
+          if (!keys.every((key) => ["type", "items", "maxItems"].includes(key))) return null
+          const arr: Record<string, unknown> = { type: "array" }
+          const rawItems = Object.hasOwn(raw, "items") ? raw.items : undefined
+          if (rawItems !== undefined) {
+            const child = visit(rawItems, depth + 1)
+            if (!child) return null
+            maxSubtreeDepth = 1 + child.maxSubtreeDepth
+            arr.items = child.value
+          }
+          const rawMaxItems = Object.hasOwn(raw, "maxItems") ? raw.maxItems : undefined
+          if (!optionalCount(rawMaxItems)) return null
+          if (rawMaxItems !== undefined) arr.maxItems = rawMaxItems
+          out = Object.freeze(arr) as EditorJsonSchema
+          break
+        }
+        case "string": {
+          if (!keys.every((key) => ["type", "maxLength"].includes(key))) return null
+          const str: Record<string, unknown> = { type: "string" }
+          const rawMaxLength = Object.hasOwn(raw, "maxLength") ? raw.maxLength : undefined
+          if (!optionalCount(rawMaxLength)) return null
+          if (rawMaxLength !== undefined) str.maxLength = rawMaxLength
+          out = Object.freeze(str) as EditorJsonSchema
+          break
+        }
+        case "number":
+        case "boolean":
+        case "null": {
+          if (!keys.every((key) => key === "type")) return null
+          out = Object.freeze({ type }) as EditorJsonSchema
+          break
+        }
+        default:
+          return null
+      }
+      seenSchemas.set(item, { state: "done", value: out, maxSubtreeDepth })
+      return { value: out, maxSubtreeDepth }
+    } finally {
+      if (seenSchemas.get(item)?.state === "visiting") seenSchemas.delete(item)
+    }
+  }
+
+  return (value: unknown, initialDepth = 0): EditorJsonSchema | null => {
+    if (typeof initialDepth !== "number" || !Number.isFinite(initialDepth) || initialDepth < 0 || initialDepth > 8) return null
+    return visit(value, initialDepth)?.value ?? null
+  }
+}
+
+/**
+ * Validates and single-pass clones an `EditorJsonSchema` into a deeply frozen, detached plain JSON schema.
+ * Reuses already-snapshotted frozen shared sub-schemas, `properties` maps, and `required` arrays without
+ * re-reading prototypes or getters, while enforcing the 0..8 nesting depth cap on every path.
+ */
+export function snapshotEditorJsonSchema(value: unknown, initialDepth = 0): EditorJsonSchema | null {
+  return createEditorJsonSchemaSnapshotter()(value, initialDepth)
+}
+
+export function validEditorJsonSchema(value: unknown, depth = 0): value is EditorJsonSchema {
+  return snapshotEditorJsonSchema(value, depth) !== null
 }
 
 export function editorJsonMatches(schema: EditorJsonSchema, value: unknown): boolean {

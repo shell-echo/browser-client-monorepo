@@ -211,18 +211,37 @@ function compileSelfContainedMainWorld(fn: (...args: never[]) => unknown) {
 }
 
 function prepareComplianceCheck(adapter: EditorAdapterRegistration) {
-  createEditorPageHandlers([adapter])
+  const handlers = createEditorPageHandlers([adapter])
   const runtime = createEditorRuntime([adapter], async () => ({}))
   const mainWorldFactory = compileSelfContainedMainWorld(adapter.mainWorld as (...args: never[]) => unknown)
   const rawIdentity: unknown = adapter.identity()
   const identity = decodeEditorIdentity(rawIdentity)
   if (identity !== null && (identity.id !== adapter.descriptor.id || identity.version !== adapter.descriptor.version))
     throw new Error("Editor adapter identity does not match its descriptor id and version")
+  const registeredRawIdentity: unknown = handlers.editorIdentity()
+  const registeredIdentity = decodeEditorIdentity(registeredRawIdentity)
+  const locOrigin = (globalThis as { location?: { origin?: unknown } }).location?.origin
+  const originMatches =
+    typeof locOrigin !== "string" || !/^https?:\/\//.test(locOrigin) || adapter.descriptor.origins.includes(locOrigin)
+  if (originMatches) {
+    if (identity === null ? registeredIdentity !== null : registeredIdentity === null)
+      throw new Error("Registered editor page handler failed to resolve adapter identity")
+    if (
+      identity &&
+      registeredIdentity &&
+      (registeredIdentity.id !== identity.id ||
+        registeredIdentity.version !== identity.version ||
+        registeredIdentity.instance !== identity.instance)
+    )
+      throw new Error("Registered editor page handler identity did not match adapter identity")
+  }
   if (adapter.isTarget !== undefined) {
     const rawTargetCheck: unknown = adapter.isTarget(null)
     if (typeof rawTargetCheck !== "boolean") throw new Error("Editor adapter isTarget must return a boolean")
     if (rawTargetCheck !== false) throw new Error("Editor adapter isTarget(null) must return false")
   }
+  if (handlers.isRegisteredEditorTarget(null) !== false)
+    throw new Error("Registered editor page handler isRegisteredEditorTarget(null) must return false")
   const sampleReference = {
     adapterId: adapter.descriptor.id,
     adapterVersion: adapter.descriptor.version,

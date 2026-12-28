@@ -1,8 +1,14 @@
 import {
   browserAgentCapabilities,
+  BrowserAgentError,
+  browserAgentErrorCodes,
+  browserAgentErrorLimits,
   browserNativeLimits,
   browserSnapshotLimits,
   browserTabsLimits,
+  extractBrowserAgentError,
+  formatSafeErrorSummary,
+  isBrowserAgentErrorCode,
   isBrowserClickCoordinate,
   isBrowserDynamicOrigin,
   isBrowserElementRef,
@@ -13,6 +19,8 @@ import {
   isBrowserSnapshotId,
   isBrowserTabId,
   isBrowserWaitCondition,
+  readBrowserAgentError,
+  sanitizeBrowserAgentErrorMessage,
 } from "@browser-client/browser-agent"
 import {
   editorDigest,
@@ -28,6 +36,7 @@ import {
 } from "@browser-client/browser-agent"
 import type {
   BrowserAgentCapability,
+  BrowserAgentErrorCode,
   BrowserControlPauseResult,
   BrowserControlRevokeAllResult,
   BrowserControlState,
@@ -52,6 +61,7 @@ import type {
   EditorWriteResult,
   InteractiveElementSnapshot,
   PageInteractiveSnapshot,
+  SafeBrowserAgentErrorSummary,
 } from "@browser-client/browser-agent"
 
 export const VERSION = 1
@@ -63,6 +73,15 @@ export const MAX_BYTES = 131_072
 export const MAX_SCREENSHOT_CHARS = 100_000
 export const capabilities = browserAgentCapabilities
 export type Capability = BrowserAgentCapability
+export const bridgeErrorCodes = browserAgentErrorCodes
+export type BridgeErrorCode = BrowserAgentErrorCode
+export const bridgeErrorLimits = browserAgentErrorLimits
+export type SafeBridgeErrorSummary = SafeBrowserAgentErrorSummary
+export const isBridgeErrorCode = isBrowserAgentErrorCode
+export const readBridgeError = readBrowserAgentError
+export const extractBridgeError = extractBrowserAgentError
+export const sanitizeBridgeErrorMessage = sanitizeBrowserAgentErrorMessage
+export const formatSafeBridgeErrorSummary = formatSafeErrorSummary
 export type Topic = "workspace" | "access"
 export type Json = null | boolean | number | string | Json[] | { [key: string]: Json }
 export interface Port {
@@ -195,8 +214,11 @@ export interface EditorIdentity {
   version: number
   instance: string
 }
-export function decodeEditorIdentity(value: unknown): EditorIdentity | null {
-  if (value === null) return null
+export function decodeEditorIdentity(raw: unknown): EditorIdentity | null {
+  if (raw === null) return null
+  const snap = snapshotBoundedJson(raw)
+  if (!snap.ok) fail("PROTOCOL", "Invalid isolated editor identity")
+  const value = snap.value
   if (
     !editorRecord(value, ["id", "version", "instance"]) ||
     !editorId(value.id) ||
@@ -268,7 +290,7 @@ export type Incoming =
   Request | { v: 1; kind: "subscribe" | "unsubscribe"; topic: Topic } | { v: 1; kind: "cancel"; id: string }
 export type Outgoing =
   | { v: 1; kind: "result"; id: string; value: Json }
-  | { v: 1; kind: "error"; id: string; code: string; message: string }
+  | { v: 1; kind: "error"; id: string; code: BridgeErrorCode; message: string }
   | { v: 1; kind: "event"; topic: Topic; epoch: string; revision: number; value: Json }
   | { v: 1; kind: "agent.read"; id: string }
   | { v: 1; kind: "agent.observe"; id: string; includeSnapshot?: boolean; maxElements?: number }
@@ -283,14 +305,12 @@ export type Outgoing =
       id: string
       value: PageInfo | PageObservation | PageActionResult | BrowserWaitResult | EditorIdentity | EditorWriteResult | null
     }
-  | { v: 1; kind: "agent.error"; id: string; code: string; message: string }
+  | { v: 1; kind: "agent.error"; id: string; code: BridgeErrorCode; message: string }
 
-export class BridgeError extends Error {
-  readonly code: string
+export class BridgeError extends BrowserAgentError<string> {
   constructor(code: string, message: string) {
-    super(message)
+    super(code, message)
     this.name = "BridgeError"
-    this.code = code
   }
 }
 export function fail(code: string, message: string): never {
@@ -299,37 +319,126 @@ export function fail(code: string, message: string): never {
 export function record(value: unknown): value is Record<string, unknown> {
   return value !== null && typeof value === "object" && !Array.isArray(value)
 }
-export function boundedJson(value: unknown): boolean {
+export function snapshotBoundedJson(value: unknown): { ok: true; value: unknown } | { ok: false } {
   try {
     let nodes = 0
     let budget = 0
+    const seen = new Map<object, { state: "visiting" } | { state: "done"; value: unknown }>()
     const charge = (chars: number): boolean => {
       budget += chars
       return budget <= MAX_BYTES
     }
-    const visit = (item: unknown, depth: number): boolean => {
-      if (++nodes > 4096 || depth > 12) return false
-      if (typeof item === "string") return item.length <= MAX_BYTES && charge(item.length + 2)
-      if (item === null || typeof item === "boolean") return charge(5)
-      if (typeof item === "number") return Number.isFinite(item) && charge(24)
+    const cloneClean = (item: unknown, depth: number): { ok: true; value: unknown } | { ok: false } => {
+      if (++nodes > 4096 || depth > 12) return { ok: false }
+      if (typeof item === "string")
+        return item.length <= MAX_BYTES && charge(item.length + 2) ? { ok: true, value: item } : { ok: false }
+      if (item === null || typeof item === "boolean") return charge(5) ? { ok: true, value: item } : { ok: false }
+      if (typeof item === "number") return Number.isFinite(item) && charge(24) ? { ok: true, value: item } : { ok: false }
       if (Array.isArray(item)) {
-        if (!charge(2)) return false
-        return item.every((child) => charge(1) && visit(child, depth + 1))
+        if (item.length > 4096 || !charge(2)) return { ok: false }
+        const out: unknown[] = []
+        for (let i = 0; i < item.length; i++) {
+          if (!charge(1)) return { ok: false }
+          const child = cloneClean(item[i], depth + 1)
+          if (!child.ok) return { ok: false }
+          out.push(child.value)
+        }
+        return { ok: true, value: out }
       }
-      if (!record(item) || Object.getPrototypeOf(item) !== Object.prototype) return false
-      if (!charge(2)) return false
-      return Object.entries(item).every(
-        ([key, child]) =>
-          !["__proto__", "constructor", "prototype"].includes(key) &&
-          key.length <= MAX_BYTES &&
-          charge(key.length + 4) &&
-          visit(child, depth + 1),
-      )
+      if (!record(item)) return { ok: false }
+      const keys = Object.keys(item)
+      if (keys.length > 4096 || !charge(2)) return { ok: false }
+      const out: Record<string, unknown> = {}
+      for (const key of keys) {
+        if (!charge(key.length + 4)) return { ok: false }
+        const child = cloneClean(item[key], depth + 1)
+        if (!child.ok) return { ok: false }
+        out[key] = child.value
+      }
+      return { ok: true, value: out }
     }
-    return visit(value, 0) && new TextEncoder().encode(JSON.stringify(value)).length <= MAX_BYTES
+    const clone = (item: unknown, depth: number): { ok: true; value: unknown } | { ok: false } => {
+      if (++nodes > 4096 || depth > 12) return { ok: false }
+      if (typeof item === "string")
+        return item.length <= MAX_BYTES && charge(item.length + 2) ? { ok: true, value: item } : { ok: false }
+      if (item === null || typeof item === "boolean") return charge(5) ? { ok: true, value: item } : { ok: false }
+      if (typeof item === "number") return Number.isFinite(item) && charge(24) ? { ok: true, value: item } : { ok: false }
+      if (typeof item === "object") {
+        const prior = seen.get(item)
+        if (prior) {
+          if (prior.state === "visiting") return { ok: false }
+          // Reuse the already-snapshotted getter-free plain value without re-reading `item`.
+          nodes--
+          return cloneClean(prior.value, depth)
+        }
+      }
+      if (Array.isArray(item)) {
+        const length = item.length
+        if (!Number.isSafeInteger(length) || length < 0 || length > 4096 || !charge(2)) return { ok: false }
+        const ownKeys = Reflect.ownKeys(item)
+        if (ownKeys.length !== length + 1) return { ok: false }
+        const ownKeySet = new Set<PropertyKey>(ownKeys)
+        if (ownKeySet.size !== length + 1 || !ownKeySet.has("length")) return { ok: false }
+        // Validate the exact own-key set and every index descriptor BEFORE invoking any getter.
+        const descs: PropertyDescriptor[] = []
+        for (let i = 0; i < length; i++) {
+          const indexKey = String(i)
+          if (!ownKeySet.has(indexKey)) return { ok: false }
+          const desc = Object.getOwnPropertyDescriptor(item, indexKey)
+          if (!desc || !desc.enumerable) return { ok: false }
+          descs.push(desc)
+        }
+        seen.set(item, { state: "visiting" })
+        const out: unknown[] = []
+        for (let i = 0; i < length; i++) {
+          if (!charge(1)) return { ok: false }
+          const desc = descs[i]
+          const rawChild = desc.get ? Reflect.apply(desc.get, item, []) : desc.value
+          const child = clone(rawChild, depth + 1)
+          if (!child.ok) return { ok: false }
+          out.push(child.value)
+        }
+        seen.set(item, { state: "done", value: out })
+        return { ok: true, value: out }
+      }
+      if (!record(item) || Object.getPrototypeOf(item) !== Object.prototype) return { ok: false }
+      const ownKeys = Reflect.ownKeys(item)
+      if (ownKeys.length > 4096 || !charge(2)) return { ok: false }
+      // Validate every own key and descriptor BEFORE invoking any getter so getters cannot rewrite hidden flags.
+      const entries: Array<[string, PropertyDescriptor]> = []
+      for (const ownKey of ownKeys) {
+        if (
+          typeof ownKey !== "string" ||
+          ["__proto__", "constructor", "prototype"].includes(ownKey) ||
+          ownKey.length > MAX_BYTES
+        )
+          return { ok: false }
+        const desc = Object.getOwnPropertyDescriptor(item, ownKey)
+        if (!desc || !desc.enumerable) return { ok: false }
+        entries.push([ownKey, desc])
+      }
+      seen.set(item, { state: "visiting" })
+      const out: Record<string, unknown> = {}
+      for (const [ownKey, desc] of entries) {
+        if (!charge(ownKey.length + 4)) return { ok: false }
+        const rawChild = desc.get ? Reflect.apply(desc.get, item, []) : desc.value
+        const child = clone(rawChild, depth + 1)
+        if (!child.ok) return { ok: false }
+        out[ownKey] = child.value
+      }
+      seen.set(item, { state: "done", value: out })
+      return { ok: true, value: out }
+    }
+    const result = clone(value, 0)
+    if (!result.ok) return { ok: false }
+    if (new TextEncoder().encode(JSON.stringify(result.value)).length > MAX_BYTES) return { ok: false }
+    return result
   } catch {
-    return false
+    return { ok: false }
   }
+}
+export function boundedJson(value: unknown): boolean {
+  return snapshotBoundedJson(value).ok
 }
 export function identifier(value: unknown): value is string {
   return typeof value === "string" && /^[a-zA-Z0-9_-]{1,80}$/.test(value)
@@ -340,8 +449,13 @@ export function topic(value: unknown): value is Topic {
 function exact(value: Record<string, unknown>, keys: string[]) {
   return Object.keys(value).every((key) => keys.includes(key))
 }
-export function decodeIncoming(value: unknown): Incoming {
-  if (!boundedJson(value) || !record(value) || value.v !== VERSION) fail("PROTOCOL", "Unsupported or invalid bridge message")
+function oneOf<T extends string>(value: unknown, allowed: readonly T[]): value is T {
+  return typeof value === "string" && (allowed as readonly string[]).includes(value)
+}
+export function decodeIncoming(raw: unknown): Incoming {
+  const snap = snapshotBoundedJson(raw)
+  if (!snap.ok || !record(snap.value) || snap.value.v !== VERSION) fail("PROTOCOL", "Unsupported or invalid bridge message")
+  const value = snap.value
   if (
     (value.kind === "subscribe" || value.kind === "unsubscribe") &&
     topic(value.topic) &&
@@ -483,10 +597,12 @@ export function decodeIncoming(value: unknown): Incoming {
   if (!valid) fail("PROTOCOL", "Unknown method or invalid parameters")
   return value as Request
 }
-export function decodePage(value: unknown): PageInfo {
+export function decodePage(raw: unknown): PageInfo {
+  const snap = snapshotBoundedJson(raw)
+  if (!snap.ok) fail("PROTOCOL", "Invalid page response")
+  const value = snap.value
   if (
     !record(value) ||
-    !boundedJson(value) ||
     !exact(value, ["title", "url", "selection"]) ||
     typeof value.title !== "string" ||
     value.title.length > 512 ||
@@ -518,13 +634,26 @@ function decodeViewport(value: unknown): PageViewport {
     fail("PROTOCOL", "Invalid viewport response")
   return value as unknown as PageViewport
 }
-export function decodeScreenshot(value: unknown): PageScreenshot {
+function validBase64Payload(payload: string): boolean {
+  if (payload.length === 0 || payload.length % 4 !== 0) return false
+  return /^(?:[A-Za-z0-9+/]{4})*(?:[A-Za-z0-9+/][AQgw]==|[A-Za-z0-9+/]{2}[AEIMQUYcgkosw048]=)?$/.test(payload)
+}
+
+export function decodeScreenshot(raw: unknown): PageScreenshot {
+  const snap = snapshotBoundedJson(raw)
+  if (!snap.ok) fail("PROTOCOL", "Invalid screenshot response")
+  const value = snap.value
+  const dataUrlMatch =
+    record(value) && typeof value.dataUrl === "string"
+      ? /^data:(image\/(?:jpeg|png));base64,([A-Za-z0-9+/=]+)$/.exec(value.dataUrl)
+      : null
   if (
     !record(value) ||
     !exact(value, ["dataUrl", "width", "height", "pixelRatio", "mimeType"]) ||
     typeof value.dataUrl !== "string" ||
     value.dataUrl.length > MAX_SCREENSHOT_CHARS ||
-    !/^data:image\/(jpeg|png);base64,[A-Za-z0-9+/=]+$/.test(value.dataUrl) ||
+    !dataUrlMatch ||
+    !validBase64Payload(dataUrlMatch[2]) ||
     !Number.isSafeInteger(value.width) ||
     !Number.isSafeInteger(value.height) ||
     Number(value.width) < 1 ||
@@ -534,7 +663,8 @@ export function decodeScreenshot(value: unknown): PageScreenshot {
     !Number.isFinite(value.pixelRatio) ||
     Number(value.pixelRatio) <= 0 ||
     Number(value.pixelRatio) > 8 ||
-    !["image/jpeg", "image/png"].includes(String(value.mimeType))
+    !oneOf(value.mimeType, ["image/jpeg", "image/png"]) ||
+    dataUrlMatch[1] !== value.mimeType
   )
     fail("PROTOCOL", "Invalid screenshot response")
   return value as unknown as PageScreenshot
@@ -592,8 +722,11 @@ function decodeInteractiveSnapshot(value: unknown): PageInteractiveSnapshot {
     elements,
   }
 }
-export function decodeAgentObservation(value: unknown): AgentPageObservation {
-  if (!record(value) || !boundedJson(value) || !exact(value, ["page", "viewport", "sensitiveFields", "snapshot"]))
+export function decodeAgentObservation(raw: unknown): AgentPageObservation {
+  const snap = snapshotBoundedJson(raw)
+  if (!snap.ok) fail("PROTOCOL", "Invalid agent page observation")
+  const value = snap.value
+  if (!record(value) || !exact(value, ["page", "viewport", "sensitiveFields", "snapshot"]))
     fail("PROTOCOL", "Invalid agent page observation")
   const page = decodePage(value.page)
   const viewport = decodeViewport(value.viewport)
@@ -606,10 +739,12 @@ export function decodeAgentObservation(value: unknown): AgentPageObservation {
     ...(snapshot !== undefined ? { snapshot } : {}),
   }
 }
-export function decodeObservation(value: unknown): PageObservation {
+export function decodeObservation(raw: unknown): PageObservation {
+  const snap = snapshotBoundedJson(raw)
+  if (!snap.ok) fail("PROTOCOL", "Invalid page observation")
+  const value = snap.value
   if (
     !record(value) ||
-    !boundedJson(value) ||
     !exact(value, ["page", "viewport", "sensitiveFields", "screenshot", "screenshotSuppressedReason", "snapshot"])
   )
     fail("PROTOCOL", "Invalid page observation")
@@ -623,14 +758,17 @@ export function decodeObservation(value: unknown): PageObservation {
   }
   if (
     value.screenshotSuppressedReason !== undefined &&
-    !["sensitive-fields", "unavailable", "too-large"].includes(String(value.screenshotSuppressedReason))
+    !oneOf(value.screenshotSuppressedReason, ["sensitive-fields", "unavailable", "too-large"])
   )
     fail("PROTOCOL", "Invalid screenshot suppression reason")
   const snapshot = value.snapshot !== undefined ? decodeInteractiveSnapshot(value.snapshot) : undefined
   return { ...value, page, viewport, ...(snapshot !== undefined ? { snapshot } : {}) } as PageObservation
 }
-export function decodeAction(value: unknown): PageAction {
-  if (!record(value) || !boundedJson(value) || typeof value.action !== "string") fail("PROTOCOL", "Invalid page action")
+export function decodeAction(raw: unknown): PageAction {
+  const snap = snapshotBoundedJson(raw)
+  if (!snap.ok) fail("PROTOCOL", "Invalid page action")
+  const value = snap.value
+  if (!record(value) || typeof value.action !== "string") fail("PROTOCOL", "Invalid page action")
   switch (value.action) {
     case "click": {
       const hasCoords = value.x !== undefined || value.y !== undefined
@@ -679,13 +817,15 @@ export function decodeAction(value: unknown): PageAction {
       fail("PROTOCOL", "Unsupported page action")
   }
 }
-export function decodeActionResult(value: unknown): PageActionResult {
+export function decodeActionResult(raw: unknown): PageActionResult {
+  const snap = snapshotBoundedJson(raw)
+  if (!snap.ok) fail("PROTOCOL", "Invalid action result")
+  const value = snap.value
   if (
     !record(value) ||
-    !boundedJson(value) ||
     !exact(value, ["accepted", "action", "url", "scrollX", "scrollY", "ref"]) ||
     value.accepted !== true ||
-    !["click", "scroll", "type", "keypress", "navigate"].includes(String(value.action)) ||
+    !oneOf(value.action, ["click", "scroll", "type", "keypress", "navigate"]) ||
     (value.url !== undefined && (typeof value.url !== "string" || value.url.length > 2_048)) ||
     (value.scrollX !== undefined && !Number.isFinite(value.scrollX)) ||
     (value.scrollY !== undefined && !Number.isFinite(value.scrollY)) ||
@@ -694,14 +834,17 @@ export function decodeActionResult(value: unknown): PageActionResult {
     fail("PROTOCOL", "Invalid action result")
   return value as unknown as PageActionResult
 }
-export function decodeWaitCondition(value: unknown): BrowserWaitCondition {
-  if (!boundedJson(value) || !isBrowserWaitCondition(value)) fail("PROTOCOL", "Invalid wait condition")
-  return value
+export function decodeWaitCondition(raw: unknown): BrowserWaitCondition {
+  const snap = snapshotBoundedJson(raw)
+  if (!snap.ok || !isBrowserWaitCondition(snap.value)) fail("PROTOCOL", "Invalid wait condition")
+  return snap.value
 }
-export function decodeWaitResult(value: unknown): BrowserWaitResult {
+export function decodeWaitResult(raw: unknown): BrowserWaitResult {
+  const snap = snapshotBoundedJson(raw)
+  if (!snap.ok) fail("PROTOCOL", "Invalid wait result")
+  const value = snap.value
   if (
     !record(value) ||
-    !boundedJson(value) ||
     !exact(value, ["matched", "elapsedMs"]) ||
     value.matched !== true ||
     !Number.isSafeInteger(value.elapsedMs) ||
@@ -768,7 +911,10 @@ export function validEditorCommitSnapshot(value: unknown): value is EditorCommit
   )
 }
 
-export function decodeEditorCommit(value: unknown): EditorCommitOperation {
+export function decodeEditorCommit(raw: unknown): EditorCommitOperation {
+  const snap = snapshotBoundedJson(raw)
+  if (!snap.ok) fail("PROTOCOL", "Invalid editor commit")
+  const value = snap.value
   if (
     !editorRecord(value, ["method", "reference", "expiresAt", "salt", "write", "commit"]) ||
     (value.method !== "editor.content.insert" && value.method !== "editor.content.replace") ||
@@ -788,9 +934,11 @@ export function decodeEditorCommit(value: unknown): EditorCommitOperation {
   return value as unknown as EditorCommitOperation
 }
 
-export function decodeEditorResult<M extends EditorMethod>(method: M, value: unknown): Methods[M]["result"] {
-  if (!record(value) || !boundedJson(value) || !validEditorReference(value.reference))
-    fail("PROTOCOL", "Invalid editor response")
+export function decodeEditorResult<M extends EditorMethod>(method: M, raw: unknown): Methods[M]["result"] {
+  const snap = snapshotBoundedJson(raw)
+  if (!snap.ok) fail("PROTOCOL", "Invalid editor response")
+  const value = snap.value
+  if (!record(value) || !validEditorReference(value.reference)) fail("PROTOCOL", "Invalid editor response")
   let valid: boolean
   switch (method) {
     case "editor.state.read":
@@ -880,9 +1028,11 @@ function validEditorApproval(value: unknown) {
   )
 }
 
-export function decodeResult(method: Method, value: unknown): unknown {
-  if (editorMethod(method)) return decodeEditorResult(method, value)
-  if (!record(value) || !boundedJson(value)) fail("PROTOCOL", "Invalid method result")
+export function decodeResult(method: Method, raw: unknown): unknown {
+  if (editorMethod(method)) return decodeEditorResult(method, raw)
+  const snap = snapshotBoundedJson(raw)
+  if (!snap.ok || !record(snap.value)) fail("PROTOCOL", "Invalid method result")
+  const value = snap.value
   let valid = false
   switch (method) {
     case "bridge.info":
@@ -892,7 +1042,7 @@ export function decodeResult(method: Method, value: unknown): unknown {
         identifier(value.epoch) &&
         typeof value.instance === "string" &&
         value.instance.length <= 128 &&
-        ["ui", "web", "native"].includes(String(value.context))
+        oneOf(value.context, ["ui", "web", "native"])
       break
     case "bridge.capabilities":
       valid = exact(value, ["capabilities"]) && validCapabilities(value.capabilities)
@@ -977,10 +1127,11 @@ export function decodeResult(method: Method, value: unknown): unknown {
             typeof value.lastActivity.method === "string" &&
             value.lastActivity.method.length > 0 &&
             value.lastActivity.method.length <= 64 &&
-            ["ui", "web", "native"].includes(String(value.lastActivity.context)) &&
-            ["ok", "error"].includes(String(value.lastActivity.outcome)) &&
+            oneOf(value.lastActivity.context, ["ui", "web", "native"]) &&
+            oneOf(value.lastActivity.outcome, ["ok", "error"]) &&
             (value.lastActivity.code === undefined ||
-              (typeof value.lastActivity.code === "string" && /^[A-Z0-9_]{1,48}$/.test(value.lastActivity.code))) &&
+              isBridgeErrorCode(value.lastActivity.code) ||
+              value.lastActivity.code === "UNKNOWN") &&
             Number.isSafeInteger(value.lastActivity.at) &&
             Number(value.lastActivity.at) >= 0))
       break
@@ -996,13 +1147,13 @@ export function decodeResult(method: Method, value: unknown): unknown {
         Number(value.disconnectedSessions) >= 0
       break
     case "access.request":
-      valid = exact(value, ["id", "status"]) && identifier(value.id) && ["pending", "granted"].includes(String(value.status))
+      valid = exact(value, ["id", "status"]) && identifier(value.id) && oneOf(value.status, ["pending", "granted"])
       break
     case "access.status":
       valid =
         exact(value, ["id", "status"]) &&
         identifier(value.id) &&
-        ["pending", "granted", "denied", "expired"].includes(String(value.status))
+        oneOf(value.status, ["pending", "granted", "denied", "expired"])
       break
     case "editor.write.pending":
       valid =
@@ -1039,9 +1190,11 @@ export function decodeResult(method: Method, value: unknown): unknown {
   if (!valid) fail("PROTOCOL", "Method result does not match its contract")
   return value
 }
-export function decodeSnapshot(name: Topic, value: unknown): Json {
-  if (name === "workspace") return decodeResult("workspace.get", value) as Json
-  if (!record(value) || !boundedJson(value)) fail("PROTOCOL", "Invalid access snapshot")
+export function decodeSnapshot(name: Topic, raw: unknown): Json {
+  if (name === "workspace") return decodeResult("workspace.get", raw) as Json
+  const snap = snapshotBoundedJson(raw)
+  if (!snap.ok || !record(snap.value)) fail("PROTOCOL", "Invalid access snapshot")
+  const value = snap.value
   if (exact(value, ["capabilities"]) && validCapabilities(value.capabilities)) return value as Json
   if (
     exact(value, ["pending", "grants", "grantRevision"]) &&
@@ -1066,8 +1219,9 @@ const nativeTextDecoder = new TextDecoder("utf-8", { fatal: true })
  */
 export function encodeNativeMessageFrame(message: unknown, maxBytes: number = browserNativeLimits.maxFrameBytes): Uint8Array {
   const cap = Math.min(Math.max(1, Math.trunc(maxBytes)), MAX_BYTES)
-  if (!boundedJson(message)) fail("PAYLOAD_TOO_LARGE", "Native message exceeds bridge JSON limits")
-  const payload = nativeTextEncoder.encode(JSON.stringify(message))
+  const snap = snapshotBoundedJson(message)
+  if (!snap.ok) fail("PAYLOAD_TOO_LARGE", "Native message exceeds bridge JSON limits")
+  const payload = nativeTextEncoder.encode(JSON.stringify(snap.value))
   if (payload.byteLength === 0 || payload.byteLength > cap) fail("PAYLOAD_TOO_LARGE", "Native message exceeds frame byte limit")
   const frame = new Uint8Array(4 + payload.byteLength)
   new DataView(frame.buffer, frame.byteOffset, 4).setUint32(0, payload.byteLength, true)
