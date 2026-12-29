@@ -10,7 +10,7 @@ import { fileURLToPath, pathToFileURL } from "node:url"
 import { createRequire } from "node:module"
 import { mkdir, mkdtemp, readFile, realpath, rm, writeFile } from "node:fs/promises"
 import { tmpdir } from "node:os"
-import { join } from "node:path"
+import { dirname, join } from "node:path"
 import semver from "semver"
 import { parsePnpmLockfile } from "../lib/lockfile.mts"
 import { createCommandRunner } from "../lib/commands.mts"
@@ -35,6 +35,8 @@ test("locked tooling transitives retain upstream fixes for collection, HTTP and 
     "fast-uri": "^2.4.8 || ^3.1.9 || >=4.2.3",
     qs: ">=6.16.1",
     systeminformation: ">=5.33.16",
+    domutils: ">=4.1.0",
+    "postcss-selector-parser": ">=7.1.8",
   }
   for (const [name, range] of Object.entries(fixedRanges)) {
     for (const entry of Object.keys(lock.packages).filter((key) => key.startsWith(`${name}@`))) {
@@ -48,6 +50,61 @@ test("locked tooling transitives retain upstream fixes for collection, HTTP and 
   const schema = zod.object({ name: zod.string(), values: zod.array(zod.number()).max(2) })
   assert.deepEqual(schema.parse({ name: "workspace", values: [1, 2] }), { name: "workspace", values: [1, 2] })
   assert.equal(schema.safeParse({ name: "workspace", values: [1, 2, 3] }).success, false)
+
+  // Verify patched postcss-selector-parser loads cleanly through shadcn.
+  const selectorParser = cli("postcss-selector-parser")
+  assert(semver.gte(cli("postcss-selector-parser/package.json").version, "7.1.8"))
+  assert.equal(selectorParser().processSync("main > button.primary"), "main > button.primary")
+
+  // Verify cross-major domutils 4.1.x loads and queries cleanly through @crxjs/vite-plugin's node-html-parser / css-select chain.
+  const findPackageJson = async (entryPath: string, expectedName: string) => {
+    let dir = dirname(await realpath(entryPath))
+    while (true) {
+      const candidate = join(dir, "package.json")
+      try {
+        const parsed = JSON.parse(await readFile(candidate, "utf8")) as { name?: string; version?: string }
+        if (parsed.name === expectedName && typeof parsed.version === "string") {
+          return { path: candidate, version: parsed.version }
+        }
+      } catch {
+        /* Keep walking up to the package boundary. */
+      }
+      const parent = dirname(dir)
+      if (parent === dir) throw new Error(`Unable to locate package.json for ${expectedName} from ${entryPath}`)
+      dir = parent
+    }
+  }
+  const extManifestPath = join(root, "apps/extension/package.json")
+  const extRequire = createRequire(extManifestPath)
+  let crxPkgPath: string | undefined
+  try {
+    crxPkgPath = await realpath(extRequire.resolve("@crxjs/vite-plugin/package.json"))
+  } catch {
+    crxPkgPath = undefined
+  }
+  if (crxPkgPath) {
+    const crxRequire = createRequire(crxPkgPath)
+    const nhpPkg = await findPackageJson(crxRequire.resolve("node-html-parser"), "node-html-parser")
+    const nhpRequire = createRequire(nhpPkg.path)
+    const cssSelectPkg = await findPackageJson(nhpRequire.resolve("css-select"), "css-select")
+    const cssSelectRequire = createRequire(cssSelectPkg.path)
+    const domutilsPkg = await findPackageJson(cssSelectRequire.resolve("domutils"), "domutils")
+    assert(semver.gte(domutilsPkg.version, "4.1.0"), `Expected patched domutils >=4.1.0, got ${domutilsPkg.version}`)
+    const { parse } = nhpRequire("node-html-parser") as {
+      parse(html: string): {
+        querySelector(selector: string): { text: string } | null
+        querySelectorAll(selector: string): Array<{ text: string }>
+      }
+    }
+    const parsed = parse(
+      '<html><body><main><h1 class="title">OK</h1><p class="item">A</p><p class="item">B</p></main></body></html>',
+    )
+    assert.equal(parsed.querySelector("main > h1.title")?.text, "OK")
+    assert.deepEqual(
+      parsed.querySelectorAll("main p.item, main > p").map((node) => node.text),
+      ["A", "B"],
+    )
+  }
 })
 
 test("locked tooling qs consumers remain absent or serialize hostile comma elements without throwing", async () => {
