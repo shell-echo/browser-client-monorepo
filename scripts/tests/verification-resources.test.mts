@@ -71,7 +71,9 @@ test("low-resource entry accepts verification only and rejects development, writ
 test("real low-resource CLI propagates environment and scheduling priority into a dependency-free child", async (t) => {
   const directory = await fixture(t)
   await mkdir(join(directory, "scripts/lib"), { recursive: true })
+  await mkdir(join(directory, "packages/build-config/src"), { recursive: true })
   await cp(join(root, "scripts/verify-low-resource.mts"), join(directory, "scripts/verify-low-resource.mts"))
+  await cp(join(root, "packages/build-config/src/next.mts"), join(directory, "packages/build-config/src/next.mts"))
   for (const name of [
     "commands",
     "command-scopes",

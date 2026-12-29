@@ -292,6 +292,9 @@ test("the real reinit CLI retains its lock when ownership fails before a child h
   await mkdir(join(f.root, "scripts"))
   await cp(join(repository, "scripts/lib"), join(f.root, "scripts/lib"), { recursive: true })
   await cp(join(repository, "scripts/reinit.mts"), join(f.root, "scripts/reinit.mts"))
+  await mkdir(join(f.root, "packages/build-config"), { recursive: true })
+  await cp(join(repository, "packages/build-config/package.json"), join(f.root, "packages/build-config/package.json"))
+  await cp(join(repository, "packages/build-config/src"), join(f.root, "packages/build-config/src"), { recursive: true })
   await symlink(
     join(repository, "node_modules"),
     join(f.root, "node_modules"),

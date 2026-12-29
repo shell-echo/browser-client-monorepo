@@ -1,6 +1,6 @@
 import assert from "node:assert/strict"
 import type { BrowserContext, Page } from "playwright"
-import type { Until } from "./contracts.mts"
+import type { Until } from "../../lib/contracts.mts"
 
 export async function verifyExtensionBridge({
   context,

@@ -67,7 +67,7 @@ pnpm app restore ARCHIVE_ID --apply --offline
 
 增删 Extension 时，已有 Web 实例的源码会保留，默认的三端演示网站也是如此。要从已有 Web 移除演示，先检查 `src/app/extension/`，再移除演示文件、导航和扩展介绍文案。同步移除 `browser-tests.config.mts` 中的 `/extension`，并从该 Web 实例的依赖和 Next.js `transpilePackages` 中去掉已无引用的 Browser Agent 和 SDK。运行 `pnpm install` 更新锁文件，并用 `pnpm test:web-admin INSTANCE` 验证指定的 Web 实例。
 
-恢复会校验归档身份和源码，拒绝占用中的名称或端口，并将该实例接入当前工作区，不还原旧的全仓锁文件。依赖不兼容或离线缓存缺失会停止操作，恢复后归档仍保留。
+恢复会校验归档身份和源码，拒绝占用中的名称或端口，并将该实例接入当前工作区，不还原旧的全仓锁文件。在不改动原始归档且不覆盖已定制业务源码的前提下，恢复还会在隔离候选目录中自动迁移已知旧版未修改起始文件——包括 `@browser-client/build-config` 构建适配导入（含旧版扩展 `vite.config.ts` 内联 `browser-client:crx-worker-url` 插件）、`scripts/fixtures/starters/*` 夹具路径、`public/theme-init.js`、去品牌化前的 `packages/ui` 起始页以及 `agent-policy.ts` 之前的扩展策略入口——并对仍静态引用已移除 UI 导出（`ClientPage`、`repositoryUrl` 或从共享包导入且缺少 `href` 的 `<RepositoryLink />`）或未导入 `crxWorkerUrlPlugin` 的定制扩展配置输出基于 TypeScript 符号解析的静态诊断告警（最终编译正确性仍由候选 `pnpm check` 严格把关）。依赖不兼容或离线缓存缺失会停止操作，恢复后归档仍保留。
 
 ## 重建与故障恢复
 
@@ -93,4 +93,4 @@ reinit 保留业务源码、资源、环境文件、manifest、实例测试和�
 
 `pnpm test:apps` 在私有副本中覆盖空组合、仅后台、六实例组合，以及每类两个实例、官方模板添加、离线移除与恢复、同源 cookie 隔离、离线重建和依赖替换时的 SIGKILL 恢复。`pnpm test:reinit` 单独覆盖当前组合的在线与离线更新，以及 ESLint 最低版本拒绝。它们都较耗时；手动 **Reinit acceptance** 工作流可选择其中一种，只上传诊断记录，不上传业务源码或环境文件。
 
-Cookie 和主题键使用实例命名空间。共享界面从应用外壳接收公开身份，不将仓库配置打入客户端包。原始实例可按标记迁移旧偏好，新实例不会读取旧偏好。注册表、身份和运行时集成变更均参与构建缓存。
+Cookie 和主题键使用实例命名空间。共享界面从应用外壳接收公开身份，不将仓库配置打入客户端包。原始实例可按 `app-identity.json#legacy` 标记迁移旧偏好，新实例不会读取旧偏好。上游起始实例与 `templates/` 之间的模板同步检查由根 `package.json#browserClient.starterSync` 单独显式声明（支持 `"extension"` 与 `"web"`，不支持或重复目标会 fail-closed 报错，与 `legacy` 偏好迁移解耦），下游项目省略或清空 `browserClient.starterSync` 后即可自由定制 `apps/extension/src/lib/agent-policy.ts`、`manifest.config.ts` 或起始页面，无需反向修改 `templates/`。注册表、身份和运行时集成校验统一收敛在 `@browser-client/build-config` 中，相关变更均参与构建缓存。

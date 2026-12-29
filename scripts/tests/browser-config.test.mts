@@ -132,28 +132,45 @@ test("HMR refuses symbolic links outside its source ownership", async (t) => {
   assert.equal(await readFile(outside, "utf8"), "preserved")
 })
 
-test("starter page verification assertions live under scripts/fixtures/starters rather than scripts/lib (B-03)", async () => {
+test("starter page, bridge, and editor verification assertions live under scripts/fixtures/starters rather than scripts/lib (B-03)", async () => {
   const { readdir } = await import("node:fs/promises")
   const { fileURLToPath } = await import("node:url")
   const libDir = fileURLToPath(new URL("../lib/", import.meta.url))
   const startersDir = fileURLToPath(new URL("../fixtures/starters/", import.meta.url))
   const libFiles = (await readdir(libDir)).filter((name) => name.endsWith(".mts")).sort()
   const starterFiles = (await readdir(startersDir)).filter((name) => name.endsWith(".mts")).sort()
-  assert.deepEqual(starterFiles, ["admin.mts", "client-page.mts", "extension.mts", "web.mts"])
+  assert.deepEqual(starterFiles, [
+    "admin.mts",
+    "client-page.mts",
+    "editor.mts",
+    "extension-bridge.mts",
+    "extension.mts",
+    "web.mts",
+  ])
   for (const removed of [
     "admin-verification.mts",
     "client-page-verification.mts",
+    "editor-verification.mts",
+    "extension-bridge-verification.mts",
     "extension-verification.mts",
     "web-verification.mts",
   ]) {
     assert.equal(libFiles.includes(removed), false, `${removed} should stay in scripts/fixtures/starters/`)
   }
+  const forbiddenStarterLiterals = [
+    "shell-echo/browser-client-monorepo",
+    "Allow this page",
+    "Confirm editor write",
+    "Browser connection",
+  ]
   for (const file of libFiles) {
     const text = await readFile(join(libDir, file), "utf8")
-    assert.equal(
-      text.includes("shell-echo/browser-client-monorepo"),
-      false,
-      `Starter repository assertion should not be hardcoded in scripts/lib/${file}`,
-    )
+    for (const literal of forbiddenStarterLiterals) {
+      assert.equal(
+        text.includes(literal),
+        false,
+        `Starter UI/brand literal ${JSON.stringify(literal)} should not be hardcoded in scripts/lib/${file}`,
+      )
+    }
   }
 })

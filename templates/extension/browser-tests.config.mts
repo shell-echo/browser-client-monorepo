@@ -1,7 +1,7 @@
 import type { BrowserConfig } from "../../scripts/lib/contracts.mts"
 import assert from "node:assert/strict"
-import { verifyEditorBridge } from "../../scripts/lib/editor-verification.mts"
-import { verifyExtensionBridge } from "../../scripts/lib/extension-bridge-verification.mts"
+import { verifyEditorBridge } from "../../scripts/fixtures/starters/editor.mts"
+import { verifyExtensionBridge } from "../../scripts/fixtures/starters/extension-bridge.mts"
 import {
   verifyExtensionPage,
   verifyExtensionSettings,

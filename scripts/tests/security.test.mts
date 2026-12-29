@@ -12,6 +12,7 @@ import { mkdir, mkdtemp, readFile, realpath, rm, writeFile } from "node:fs/promi
 import { tmpdir } from "node:os"
 import { dirname, join } from "node:path"
 import semver from "semver"
+import { readApplications } from "../lib/apps.mts"
 import { parsePnpmLockfile } from "../lib/lockfile.mts"
 import { createCommandRunner } from "../lib/commands.mts"
 import {
@@ -74,15 +75,11 @@ test("locked tooling transitives retain upstream fixes for collection, HTTP and 
       dir = parent
     }
   }
-  const extManifestPath = join(root, "apps/extension/package.json")
-  const extRequire = createRequire(extManifestPath)
-  let crxPkgPath: string | undefined
-  try {
-    crxPkgPath = await realpath(extRequire.resolve("@crxjs/vite-plugin/package.json"))
-  } catch {
-    crxPkgPath = undefined
-  }
-  if (crxPkgPath) {
+  const extensions = (await readApplications(root)).filter((app) => app.type === "extension")
+  for (const extensionApp of extensions) {
+    const extManifestPath = join(root, extensionApp.path, "package.json")
+    const extRequire = createRequire(extManifestPath)
+    const crxPkgPath = await realpath(extRequire.resolve("@crxjs/vite-plugin/package.json"))
     const crxRequire = createRequire(crxPkgPath)
     const nhpPkg = await findPackageJson(crxRequire.resolve("node-html-parser"), "node-html-parser")
     const nhpRequire = createRequire(nhpPkg.path)

@@ -84,7 +84,7 @@ pnpm verify:low --guard --resume=guard-1793010000000-1234abcd
 | `extension.verifyPreview`                            | 可选普通网页预览断言，接收 `{ page, until, runDir }`                              |
 | `extension.hmr`                                      | `{ file, update(source), verify({ page, popup }) }`，真实修改源文件并等待界面更新 |
 
-缺必需钩子、无效可选钩子或路径、热更新未产生改动时都会失败，不静默跳过（起始模板断言作为夹具位于 `scripts/fixtures/starters/`，与 `scripts/lib/` 中的通用验收底座分离）。不要用空函数替代业务断言。配置页面应保留共享主题切换；使用内置扩展设置模板时保留交互和预览钩子。
+缺必需钩子、无效可选钩子或路径、热更新未产生改动时都会失败，不静默跳过（全部 6 个起始模板断言夹具位于 `scripts/fixtures/starters/`——`web.mts`、`admin.mts`、`client-page.mts`、`extension.mts`、`extension-bridge.mts` 与 `editor.mts`——与 `scripts/lib/` 中的通用验收底座分离）。不要用空函数替代业务断言。配置页面应保留共享主题切换；使用内置扩展设置模板时保留交互和预览钩子。
 
 runner 始终保留主题与持久化、共享组件和样式热更新、不靠存储或整页刷新实现的 React 状态保留、扩展存储往返、生产加载、错误检查和原源码指纹。热更新只修改隔离副本，并在生产构建前恢复；runner 不依赖固定业务标题或固定 `src/App.tsx`。没有绕过 reinit 浏览器门槛的开关。
 
@@ -108,7 +108,7 @@ runner 始终保留主题与持久化、共享组件和样式热更新、不靠�
 
 ### 工程与失败场景回归
 
-配置测试实际调用 TypeScript、ESLint 和 Oxlint，验证路径、环境、基于 AST 的 `@browser-client/build-config` 构建适配导入、跨根工程及全部 `apps/*` / `packages/*` 发现的最低已安装 TypeScript 版本（含 Web 时例如 Next.js 的 5.9.x；仅 Vite 或空组合时为 `catalog:tooling`）下的 `packages/ui/src` 全量文件类型检查、Hooks、继承参数及上游新选项保留；Next.js 配置通过真实框架加载器读取，模块类型回退警告会使回归失败。工程测试原生执行 `.test.mts`，覆盖无依赖环境中的嵌套类型命令、无效进程/依赖/浏览器契约、不可擦除语法、旧版本应用归档的跨版本恢复迁移，以及未知错误保留恢复标志。
+配置测试实际调用 TypeScript、ESLint 和 Oxlint，验证路径、环境、基于 AST 的 `@browser-client/build-config` 构建适配导入、跨根工程及全部 `apps/*` / `packages/*` 发现的最低已安装 TypeScript 版本（含 Web 时例如 Next.js 的 5.9.x；仅 Vite 或空组合时为 `catalog:tooling`）下的 `packages/ui/src` 全量文件类型检查、Hooks、继承参数及上游新选项保留；Next.js 配置通过真实框架加载器读取，模块类型回退警告会使回归失败。工程测试原生执行 `.test.mts`，覆盖无依赖环境中的嵌套类型命令、无效进程/依赖/浏览器契约、不可擦除语法、`package.json#browserClient.starterSync` 与 `app-identity.json#legacy` 解耦校验、历史归档跨版本恢复迁移（含针对实时 `packages/ui` 的真实 TypeScript 编译验证及定制调用方 AST 告警），以及未知错误保留恢复标志。
 
 嵌套进程正常启动与归属夹具有十五秒预算，使用生产五秒退出宽限；故意超时与不确定登记场景保留较短期限。写入者兜底退出晚于命令及清理预算，不能用自然退出冒充清理成功。进程退出、停止写入、兄弟隔离和回滚断言均保留。临时 SIGTERM / SIGKILL 权限错误后仍须实际 ESRCH；持续拒绝则耗尽宽限并保留归属记录。
 

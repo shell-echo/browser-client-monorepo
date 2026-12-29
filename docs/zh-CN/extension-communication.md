@@ -85,7 +85,7 @@ Service Worker 同步注册监听器，可正常终止并从会话存储恢复�
 
 ## 种子、维护与验证
 
-`packages/extension-sdk` 只依赖工作区能力契约 `@browser-client/browser-agent`，没有运行时第三方依赖。网站和扩展通过 `workspace:*` 引用两个包，reinit 恢复这些依赖及 Next.js 转译设置。源码树、manifest、侧边栏 HTML 和共享包由现有保留流程维护。种子显式同步，新实例不复制现有业务应用；维护命令不会自动扩大来源白名单。
+`packages/extension-sdk` 只依赖工作区能力契约 `@browser-client/browser-agent`，没有运行时第三方依赖。网站和扩展通过 `workspace:*` 引用两个包，reinit 恢复这些依赖及 Next.js 转译设置。源码树、manifest、侧边栏 HTML 和共享包由现有保留流程维护。上游起始实例与 `templates/` 的同步校验由根 `package.json#browserClient.starterSync` 显式声明（与 `app-identity.json#legacy` 偏好迁移解耦）；下游项目在定制 `manifest.config.ts`、`src/lib/agent-policy.ts`、`src/content.ts`、`src/bridge-background.ts` 或 `src/pages/connections.tsx` 前省略或清空该配置即可。新实例不复制现有业务应用；维护命令不会自动扩大来源白名单。
 
 `scripts/tests/extension-sdk.test.mts` 覆盖协议攻击、来源/frame/document 身份、批准与撤销、状态重建、文档路由、观察和动作、截图抑制、确认门、重复响应、截止时间、断开清理、突发消息和慢消费者。生产 manifest 检查覆盖外部入口策略、内容脚本资源与侧边栏 HTML。真实 Chromium 另外验证网站到 worker、内容脚本再返回网站的完整链路，界面订阅、撤销、导航、动态授权来源 BFCache `pageshow(persisted=true)` 按需恢复（通过验收副本内的隔离世界探针核对加载与 `pageshow` 零自动重连、`pagehide` 暂停、原引导实例保留、`preparePage()` 精确连接计数以及同主机 `http://127.0.0.1/*` 下的精确来源撤销边界）和 worker 终止恢复。模拟 Port 或可信生命周期回调不能替代真实浏览器验收，以及 Chrome / Edge 人工检查。
 

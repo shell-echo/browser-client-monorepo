@@ -304,7 +304,8 @@ export async function runMaintenance(
       await writeFile(lockPath, updatedLock)
       const archived = restored.metadata.dependencies?.entries.filter((entry) => entry.location?.path === app.path) ?? []
       versions.dependencies = { ...versions.dependencies, entries: [...(versions.dependencies?.entries ?? []), ...archived] }
-      await migrateRestoredApplication(stage, app)
+      const migration = await migrateRestoredApplication(stage, app)
+      for (const warning of migration.warnings) console.warn(`Restore migration warning: ${warning}`)
     }
     await hooks.boundary?.("candidate-configured")
     const registry = createRegistry(async (specifier, fields) =>

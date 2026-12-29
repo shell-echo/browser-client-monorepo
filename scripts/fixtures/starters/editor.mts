@@ -1,8 +1,7 @@
-/* eslint-disable no-restricted-globals */
 import assert from "node:assert/strict"
 import type { BrowserContext, Page } from "playwright"
-import type { Until } from "./contracts.mts"
-import type { Capability } from "../../packages/extension-sdk/src/protocol.mts"
+import type { Until } from "../../lib/contracts.mts"
+import type { Capability } from "../../../packages/extension-sdk/src/protocol.mts"
 
 export async function verifyEditorBridge(context: BrowserContext, options: Page, fixtureOrigin: string, until: Until) {
   const site = await context.newPage()

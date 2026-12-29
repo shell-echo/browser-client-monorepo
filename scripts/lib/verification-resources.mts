@@ -1,12 +1,8 @@
 import assert from "node:assert/strict"
 import { getPriority, setPriority } from "node:os"
+import { lowResourceVerification, withVerificationResources } from "../../packages/build-config/src/next.mts"
 
-// Opt-in only. Nested maintenance and browser copies inherit the same profile.
-export function lowResourceVerification(environment: NodeJS.ProcessEnv = process.env) {
-  const value = environment.BROWSER_CLIENT_LOW_RESOURCE
-  assert(value === undefined || value === "1", "BROWSER_CLIENT_LOW_RESOURCE must be 1 or unset")
-  return value === "1"
-}
+export { lowResourceVerification, withVerificationResources }
 
 export function lowResourceEnvironment(environment: NodeJS.ProcessEnv = process.env): NodeJS.ProcessEnv {
   return {
@@ -28,17 +24,6 @@ export function lowerVerificationPriority() {
 
 export function verificationTestConcurrency(environment: NodeJS.ProcessEnv = process.env) {
   return lowResourceVerification(environment) ? 1 : 2
-}
-
-export function withVerificationResources<T extends { experimental?: { cpus?: number; memoryBasedWorkersCount?: boolean } }>(
-  config: T,
-  environment: NodeJS.ProcessEnv = process.env,
-): T {
-  if (!lowResourceVerification(environment)) return config
-  return {
-    ...config,
-    experimental: { ...config.experimental, cpus: 1, memoryBasedWorkersCount: false },
-  }
 }
 
 const tasks = new Set([

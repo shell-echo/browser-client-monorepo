@@ -14,12 +14,12 @@
 - `packages/extension-sdk`：Chrome / Edge MV3 原生 Port 客户端、Service Worker 路由器、可复用隔离世界 DOM 页面 Agent（`@browser-client/extension-sdk/dom-agent`）、统一隐私策略与受控编辑器运行时；生产模板的编辑器适配器注册表默认保持为空。
 - **基础设施边界原则**：基础项目定义通用能力、协议、约束和扩展机制，下游项目决定具体网站、编辑器 API、业务语义和编排方式。评估新增需求是否应进入本仓库时，须同时满足三点：（1）可被多个互不相关的下游项目复用；（2）可脱离具体网站、产品和业务领域独立定义与验证；（3）可通过公开契约和通用测试夹具完成验收。
 - `packages/ui`：共享 shadcn/ui（Base UI / base-nova）、工具函数及 Tailwind CSS v4 主题；组件在 `src/components/`，主题在 `src/styles/globals.css`。
-- `packages/build-config`：私有 Next.js / Vite / CRXJS 构建适配包（`@browser-client/build-config/next`、`/vite`），消除应用构建配置对 `scripts/lib/*` 的相对路径导入。
+- `packages/build-config`：私有 Next.js / Vite / CRXJS 构建适配包（`@browser-client/build-config/next`、`/vite`）及单一注册表/身份/低资源校验真源（`src/registry.mts`、`src/next.mts`），消除应用构建配置对 `scripts/lib/*` 的相对路径导入与重复校验逻辑。
 - `packages/typescript-config`：基础、React、Next.js、Vite 页面及构建配置、Node 工程脚本的 TypeScript 预设。
 - `packages/eslint-config`：共享 ESLint 基础和 Node 脚本预设。
 - `packages/oxlint-config`：共享 React / Fast Refresh 规则。
-- `scripts/`：实例管理、模板重建、恢复、备份清理和浏览器验收；入口及公共实现使用 `.mts`，通用工程实现位于 `scripts/lib/`，起始模板浏览器断言夹具位于 `scripts/fixtures/starters/`，共享 Node 测试位于 `scripts/tests/*.test.mts`。应用专属测试位于实例的 `tests/*.test.mts`；浏览器断言和 HMR 钩子位于实例的 `browser-tests.config.mts`，根级同名文件按实例 ID 提供覆盖。
-- 根工程配置：`package.json`、`pnpm-workspace.yaml`、`pnpm-lock.yaml`、`turbo.json`、`eslint.config.mjs`、`template-versions.json`；工作流位于 `.github/workflows/{ci,reinit-acceptance,security-audit,sdk-release}.yml`。
+- `scripts/`：实例管理、模板重建、恢复、备份清理和浏览器验收；入口及公共实现使用 `.mts`，通用工程实现位于 `scripts/lib/`，全部 6 个起始模板浏览器断言夹具位于 `scripts/fixtures/starters/`（`web.mts`、`admin.mts`、`client-page.mts`、`extension.mts`、`extension-bridge.mts`、`editor.mts`），共享 Node 测试位于 `scripts/tests/*.test.mts`。应用专属测试位于实例的 `tests/*.test.mts`；浏览器断言和 HMR 钩子位于实例的 `browser-tests.config.mts`，根级同名文件按实例 ID 提供覆盖。
+- 根工程配置：`package.json`（含显式可选的 `browserClient.starterSync` 起始模板同步目标列表，支持 `extension` / `web`，不支持的目标或重复项会 fail-closed 报错，与 `app-identity.json#legacy` 偏好迁移解耦；下游业务定制时省略或清空该项即可自由修改 `apps/*` 而不触发上游模板漂移报错）、`pnpm-workspace.yaml`、`pnpm-lock.yaml`、`turbo.json`、`eslint.config.mjs`、`template-versions.json`；工作流位于 `.github/workflows/{ci,reinit-acceptance,security-audit,sdk-release}.yml`。
 
 ## 工具与常用命令
 
@@ -86,7 +86,7 @@ pnpm ui:add dialog          # 示例：将基础组件添加到共享 UI
 - `pnpm reinit` / `pnpm reinit extension --dry-run` 默认只显示计划。实际重建使用 `--apply`；只在任务明确涉及框架重建时执行，先停止相关开发 / 构建进程并暂停编辑。
 - 按注册实例 ID 选择重建目标，默认重建全部注册实例。使用官方 `create-next-app@latest` / `create-vite@latest`，在隔离目录生成、接入共享配置并检查，再备份和替换；最终检查失败时恢复。`--offline` 使用 `template-versions.json` 已记录且缓存的版本，不代表获取最新版本。
 - 当前业务源码、`public/`、环境文件、manifest、共享包、实例测试、浏览器配置、既有 `AGENTS.md` 和根文档保留。应用的框架配置及标准脚本会重建；需要跨 reinit 保留的框架定制写入 `scripts/lib/integrate.mts` / `scripts/lib/tooling.mts`，不能只改应用生成配置。
-- add / remove / restore / reinit 共用 `scripts/lib/maintenance.mts` 的锁、候选检查和恢复链路。新模板维护 `templates/<type>`；既有业务源码由保留逻辑迁移。不要依赖默认实例存在，也不要使用现有业务实例作为新增原型。移除归档保留在 `.reinit/archives/`，不参与普通备份清理。
+- add / remove / restore / reinit 共用 `scripts/lib/maintenance.mts` 的锁、候选检查和恢复链路。新模板维护 `templates/<type>`；既有业务源码由保留逻辑迁移。不要依赖默认实例存在，也不要使用现有业务实例作为新增原型。移除归档保留在 `.reinit/archives/`，不参与普通备份清理。`pnpm app restore` 在不改动原始归档且不覆盖定制业务代码的前提下，于隔离候选目录自动迁移已知旧版未修改起始文件（构建适配导入与旧版扩展 `vite.config.ts` 内联 worker URL 插件、起始夹具路径、`public/theme-init.js`、旧版 `packages/ui` 起始页及旧版扩展策略入口），并对仍静态引用已移除 UI 导出或缺少 `crxWorkerUrlPlugin` 的定制文件输出基于 TypeScript 符号解析的可操作告警（静态诊断辅助，真实可编译性由候选 `pnpm check` 兜底）。
 - catalog 允许的完整范围必须满足模板要求。联网 reinit 强制使用最新稳定版 Next.js / Vite / CRXJS；共享及内置托管依赖选择最高兼容稳定版。离线仅重放已记录和缓存的版本。ESLint 最低版本为 10；不兼容时停止替换并保留原项目，先调整并验证依赖策略或适配逻辑。
 - `pnpm reinit:clean` 默认预览；`--apply` 才清理满足保留策略的旧成功现场。失败 / 未知记录受到保护，浏览器报告和日志保留。
 - 出现维护锁或恢复异常时，先检查 `.reinit/lock/owner.json`、相关进程及备份 `journal.json`，保留现场；不要直接删除锁、备份或用户未提交文件。恢复使用 `pnpm app recover <operation-id> --apply`；若依赖或根包文件处于替换间隙，使用仅依赖 Node 内置模块的 `node scripts/app.mts recover <operation-id> --apply`。进程归属无法确认、子进程仍运行或文件存在冲突时必须保留锁。恢复说明见根 README。
