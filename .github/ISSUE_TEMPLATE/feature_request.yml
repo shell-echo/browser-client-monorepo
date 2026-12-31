@@ -1,0 +1,74 @@
+name: Feature Request
+description: Propose a reusable capability, SDK enhancement, template improvement, or developer-experience upgrade
+title: "[Feature]: "
+labels: ["enhancement", "triage"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Before proposing a new feature, please review the repository's infrastructure boundary principle in `CONTRIBUTING.md`: upstream additions must be reusable across unrelated downstream projects, definable independently of specific websites or business domains, and verifiable via public contracts and generic fixtures.
+
+  - type: dropdown
+    id: area
+    attributes:
+      label: Target Area
+      description: Where does this proposal belong?
+      options:
+        - Browser Agent Capability Contract (packages/browser-agent)
+        - Extension SDK, Broker & Page Agent (packages/extension-sdk)
+        - Shared UI & Themes (packages/ui)
+        - Application Templates & Seeds (apps/*, templates/*)
+        - Lifecycle, Reinit & Build Config (scripts/, packages/build-config)
+        - Security, CI & Release Tooling (.github/, scripts/)
+        - Documentation & Examples (docs/, README*.md)
+    validations:
+      required: true
+
+  - type: textarea
+    id: problem
+    attributes:
+      label: Problem Statement
+      description: What developer, integrator, or runtime pain point does this solve?
+      placeholder: I am trying to ... but currently ...
+    validations:
+      required: true
+
+  - type: textarea
+    id: proposal
+    attributes:
+      label: Proposed Solution
+      description: Describe the public contract, SDK API, CLI command, or authorization/privacy boundary you have in mind.
+    validations:
+      required: true
+
+  - type: dropdown
+    id: boundary_impact
+    attributes:
+      label: Dependency & Security Boundary Impact
+      description: "@browser-client/browser-agent keeps zero external runtime dependencies, and extension capabilities require explicit authorization, identity binding, and limits."
+      options:
+        - Zero external runtime dependencies (contract / workspace packages only)
+        - Existing workspace catalog dependency or dev tooling only
+        - Requires new browser permission or authorization model review
+        - Template, CI, or documentation only
+        - Unsure
+    validations:
+      required: true
+
+  - type: textarea
+    id: alternatives
+    attributes:
+      label: Alternatives Considered & Additional Context
+      description: Any workarounds, trade-offs, or related references.
+    validations:
+      required: false
+
+  - type: checkboxes
+    id: checklist
+    attributes:
+      label: Alignment Checklist
+      options:
+        - label: I checked existing documentation and issues to avoid duplicates.
+          required: true
+        - label: This proposal is site-neutral and domain-neutral rather than tied to a single business app or website.
+          required: true

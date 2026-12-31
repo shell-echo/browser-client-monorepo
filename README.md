@@ -5,13 +5,17 @@
 <h1 align="center">Browser Client</h1>
 
 <p align="center">
-  <strong>A TypeScript monorepo starter for Next.js web apps, React admin dashboards, and Chrome / Edge Manifest V3 extensions.</strong><br/>
-  Shared shadcn/ui components · Permissioned extension communication SDK &amp; Browser Agent contract · Recoverable framework refreshes
+  <strong>Composable TypeScript monorepo for Next.js web apps, React admin dashboards, and Chrome / Edge Manifest V3 extensions — with a permissioned Browser Agent SDK and recoverable framework refreshes.</strong><br/>
+  Node.js 26 LTS &amp; pnpm 12 · Shared shadcn/ui (Base UI + Tailwind v4) · Native Chrome Ports &amp; MCP / OpenAI / LangChain tool schemas · Lockstep SDK releases
 </p>
 
 <p align="center">
   <a href="https://github.com/shell-echo/browser-client-monorepo/actions/workflows/ci.yml"><img src="https://github.com/shell-echo/browser-client-monorepo/actions/workflows/ci.yml/badge.svg?branch=main" alt="CI" /></a>
-  <a href="LICENSE"><img src="https://img.shields.io/badge/License-MIT-blue.svg" alt="License: MIT" /></a>
+  <img src="https://img.shields.io/badge/Node.js-26%20LTS-339933?logo=node.js&logoColor=white" alt="Node.js 26 LTS" />
+  <img src="https://img.shields.io/badge/TypeScript-Monorepo-3178C6?logo=typescript&logoColor=white" alt="TypeScript Monorepo" />
+  <img src="https://img.shields.io/badge/Stack-Next.js%2016%20%7C%20Vite%208%20%7C%20MV3-2496ED" alt="Next.js 16 | Vite 8 | MV3" />
+  <img src="https://img.shields.io/badge/Browser%20Agent-MCP%20%7C%20OpenAI%20%7C%20LangChain-7C3AED" alt="Browser Agent MCP | OpenAI | LangChain" />
+  <a href="LICENSE"><img src="https://img.shields.io/badge/License-MIT-green.svg" alt="License: MIT" /></a>
 </p>
 
 <p align="center">
@@ -19,30 +23,41 @@
   <a href="#quick-start">Quick start</a> ·
   <a href="#live-demo">Live demo</a> ·
   <a href="#previews">Previews</a> ·
-  <a href="#browser-agent-capability">Browser Agent capability</a> ·
-  <a href="#applications">Applications</a> ·
+  <a href="#architecture">Architecture</a> ·
+  <a href="#browser-agent-capability">Browser Agent</a> ·
   <a href="#reinit">Reinit</a> ·
-  <a href="#documentation">Documentation</a>
+  <a href="#documentation">Docs</a> ·
+  <a href="https://shell-echo.github.io/browser-client">Docs Site</a> ·
+  <a href="SECURITY.md">Security</a> ·
+  <a href="CONTRIBUTING.md">Contributing</a>
 </p>
 
-## Who this is for
+---
 
-- Build a website, an admin dashboard, and a browser extension in one pnpm / Turborepo workspace, with consistent UI and tooling.
-- Connect your website to an installed extension through native Chrome Ports, with explicit page approval and Service Worker authorization.
-- Keep business code while refreshing framework foundations, or compose multiple independent Web, Admin, and Extension instances from reusable seeds.
+## Why Browser Client?
 
-Start with the clients you need. Authentication, business APIs, production hosting, and store publication are integration work for your application.
+Shipping a website, an admin console, and a Manifest V3 browser extension together usually splits UI themes, lint/TypeScript configs, extension messaging security, and framework upgrades across brittle repositories. **Browser Client** keeps them composable, boundary-safe, and verifiable in one workspace:
 
-## Included
+- **Three Clients, One Composable Monorepo**: Next.js 16 App Router (`apps/web`), Vite 8 + React 19 Admin (`apps/admin`), and Chrome / Edge Manifest V3 CRXJS Extension (`apps/extension`) managed through `apps.config.json`. Keep all three, keep only one, or stamp multiple independent instances from `templates/*`.
+- **Two-Layer Browser Agent & Extension SDK**: A zero-dependency capability contract (`@browser-client/browser-agent` — 16 public capabilities, 18 MCP / OpenAI / LangChain tool definitions plus a built-in single-request MCP JSON-RPC 2.0 server, and 38 canonical error codes) cleanly decoupled from its MV3 runtime (`@browser-client/extension-sdk` — native Chrome Ports, optional Native Messaging, Service Worker broker with exact-origin and document-scoped grants, isolated-world DOM agent, unified `page-policy` privacy shield, and controlled editor contracts).
+- **Shared Design System & Strict Tooling**: One `packages/ui` package (`shadcn/ui` preset **b0**, Base UI, bundled **Inter**, Lucide icons, and per-instance light / dark / system themes on Tailwind CSS v4), paired with pnpm 12 workspace catalogs, Turborepo, ESLint 10, Oxlint, and strict TypeScript presets.
+- **Recoverable Official Framework Refreshes (`pnpm reinit`)**: Rebuild app scaffolding directly from official `create-next-app` / `create-vite` templates while retaining business code, assets, manifests, and shared UI — protected by write-ahead journals, lock guards, browser acceptance checks, and atomic rollback.
+- **Verifiable Delivery & Supply-Chain Hardening**: Per-instance production Extension ZIP packaging (`pnpm extension:package`), SHA-256-verified lockstep SDK tarballs (`pnpm sdk:pack` / immutable `sdk-v*` releases), patch-aware `pnpm audit:security`, WCAG accessibility scans, and real Chromium MV3 acceptance tests.
 
-- **Three applications:** a responsive web starter, Admin login / dashboard templates, and Chrome / Edge Manifest V3 popup / settings pages.
-- **Shared UI:** shadcn preset **b0**, Base UI, bundled **Inter**, Lucide icons, and light / dark / system themes. UI text is English.
-- **Shared tooling:** pnpm workspaces and catalogs, Turborepo, TypeScript presets, ESLint 10, Oxlint, Prettier, and VS Code settings.
-- **Extension communication:** one small SDK for Web, popup, settings, and side panel; document-scoped grants, multimodal viewport observation, bounded browser actions, subscriptions, and bounded reconnects.
-- **Browser Agent capability layer:** a stable, template-independent capability contract that lets Agent integrations target the same authorization and transport model without depending on the starter UI.
-- **Framework refreshes:** official Next.js / Vite scaffolds, compatible dependency solving, source preservation, and recoverable backups.
-- **Validation:** production builds, browser interactions, responsive layouts, extension HMR / CSP, and checks before reinit replacement.
-- **Delivery:** per-instance production ZIP packaging, deployment guidance, optional resource protection, and WCAG accessibility scans.
+> **Supported Scope & Honesty Boundary**<br/>
+> Start with the clients you need — authentication, business APIs, production hosting, and browser store publication remain integration work for your application. Browser actions stay document-scoped, privacy-filtered, and bounded; arbitrary script execution, debugger access, cookies, network proxying, downloads, and durable write jobs are intentionally outside this contract.
+
+---
+
+## Live demo
+
+[![Real Chrome MV3 extension demo styled with shadcn/ui dark components showing the example workspace alongside the Browser Agent live console](docs/browser-agent-demo-poster.png)](docs/demo.md)
+
+> **Real MV3 extension recording (1:16 · 1440×900 MP4)** — [Watch video & demo guide](docs/demo.md) · [Browser Agent capability contract](docs/browser-agent.md)
+
+Start `pnpm dev` and open **http://127.0.0.1:3000/extension** to try the same flow locally: connect to the unpacked MV3 extension over a native Port, request exact-origin approval, capture visible-tab screenshots with `browser_page_observe`, execute bounded click / scroll / type actions, and verify revocation and navigation boundaries.
+
+---
 
 ## Previews
 
@@ -71,6 +86,8 @@ Start with the clients you need. Authentication, business APIs, production hosti
 
 All previews use dark mode. [See the full screenshot gallery and mobile layouts](docs/previews.md), including screenshot sources and capture sizes.
 
+---
+
 ## Quick start
 
 Use **Node.js 26 LTS** and **pnpm 12.29.0**, pinned in [the runtime configuration](.tool-versions) and [package manifest](package.json). With mise installed, run `mise install` to provision Node.
@@ -86,13 +103,31 @@ Open Web at **http://127.0.0.1:3000** and Admin at **http://127.0.0.1:5173**. To
 
 For an ordinary browser preview of extension UI, stop the extension dev service and run `pnpm preview:extension`. Open **http://127.0.0.1:5174** for Workspace or **http://127.0.0.1:5174/options.html** for Settings. Preview preferences are separate from installed-extension preferences.
 
-## Live demo
+---
 
-[![Real Chrome MV3 extension demo styled with shadcn/ui dark components showing the example workspace alongside the Browser Agent live console](docs/browser-agent-demo-poster.png)](docs/demo.md)
+## Architecture
 
-> **Real MV3 extension recording (1:16 · 1440×900 MP4)** — [Watch video & demo guide](docs/demo.md) · [Browser Agent capability contract](docs/browser-agent.md)
+```text
++------------------------------------------------------------------------------+
+|  Composable Clients (apps.config.json -> apps/*, seeded from templates/*)    |
+|  - Web (Next.js 16 App Router)   :3000  |  Admin (Vite 8 + React 19)  :5173  |
+|  - Extension (Vite 8 + CRXJS 3 / MV3)  :5174  (popup / options / sidePanel)  |
++------------------------------------+-----------------------------------------+
+                                     |
+         Shared UI & Tooling         |        Permissioned Agent Boundary
+         (packages/ui, build-config, |
+          typescript/eslint/oxlint)  v
++------------------------------------------------------------------------------+
+|  Agent / MCP / OpenAI / LangChain Caller                                     |
+|    -> @browser-client/browser-agent  (zero-dep contract, 16 capabilities,    |
+|                                       18 tool schemas, MCP JSON-RPC server)  |
+|    -> @browser-client/extension-sdk  (Chrome Port / Native Messaging client) |
+|    -> Extension Service Worker Broker (exact-origin + document-scoped grant) |
+|    -> Isolated-World DOM Agent + page-policy (sensitivity shield & bounds)   |
++------------------------------------------------------------------------------+
+```
 
-Start `pnpm dev` and open **http://127.0.0.1:3000/extension** to try the same flow locally: connect to the unpacked MV3 extension over a native Port, request exact-origin approval, capture visible-tab screenshots with `browser_page_observe`, execute bounded click / scroll / type actions, and verify revocation and navigation boundaries.
+---
 
 ## Applications
 
@@ -109,24 +144,47 @@ Admin is based on the official shadcn [login-05](https://ui.shadcn.com/blocks/lo
 
 The extension stores workspace preferences locally, synchronizes popup / settings changes, and handles read / write failures. Production output is **`apps/extension/dist`**; unified communication uses `storage`, `activeTab`, `scripting`, and `sidePanel`, with an explicit website allowlist, an isolated content agent, and strict CSP. See [communication and authorization](docs/extension-communication.md) and [development and production setup](docs/development.md#browser-extension).
 
+---
+
 ## Browser Agent capability
 
-This repository has two deliberately separate layers:
+This repository separates the public contract from the Chrome template runtime:
 
-- **Capability layer — `@browser-client/browser-agent`:** public protocol version, capability catalog, transport and authorization descriptors. Agent adapters and integrations can depend on this small contract without importing the template's React screens.
-- **Template implementation — `@browser-client/extension-sdk`:** the Chrome / Edge Manifest V3 implementation built on that contract. It supplies the native Port client, Service Worker broker, isolated page agent, exact-origin consent UI, and the template's workspace example.
+- **Capability layer — `@browser-client/browser-agent`:** zero-dependency protocol version, 16-capability catalog, controlled editor contracts, canonical `BrowserAgentError` codes, and shared MCP / OpenAI / LangChain tool definitions (including `createMcpBrowserAgentServer`). Agent adapters can depend on this contract without importing starter UI screens.
+- **Template implementation — `@browser-client/extension-sdk`:** Chrome / Edge Manifest V3 runtime built on that contract, supplying the native Port and optional Native Messaging transports, Service Worker authorization broker, isolated DOM page agent (`dom-agent`), unified `page-policy` privacy shield, high-level client (`high-level`), and in-memory test harness (`testing`).
 
-The template demonstrates the capability layer; it is not the capability definition itself. A product can replace the Web page, popup, and workspace storage while retaining the same Agent-facing contract. New capabilities must first be added to the public catalog with authorization, identity binding, limits, and tests.
+```ts
+import { createMcpBrowserAgentTools, type BrowserAgentCapability } from "@browser-client/browser-agent"
+import { chromeTransport } from "@browser-client/extension-sdk"
+import { createBrowserAgentClient } from "@browser-client/extension-sdk/high-level"
 
-See the [Browser Agent integration guide](docs/browser-agent.md) for the integration boundary and the [communication guide](docs/extension-communication.md) for the Chrome implementation.
+const browser = createBrowserAgentClient({
+  connect: chromeTransport(extensionId),
+  reconnect: true,
+})
+
+const { capabilities } = await browser.bridge.capabilities()
+const tools = createMcpBrowserAgentTools({ capabilities })
+
+const desired: BrowserAgentCapability[] = ["page.observe", "page.click", "page.wait"]
+await browser.access.ensure(desired.filter((cap) => capabilities.includes(cap)))
+
+const observation = await browser.page.observe({ includeScreenshot: true, includeSnapshot: true })
+```
+
+See the [Browser Agent integration guide](docs/browser-agent.md), [extension communication guide](docs/extension-communication.md), and [downstream upgrade guide](docs/upgrading.md) for lockstep tarball consumption (`sdk-vX.Y.Z`).
+
+---
 
 ## Extension SDK
 
-`@browser-client/extension-sdk` connects Web, popup, options, and side panel through native Chrome Ports. The extension Service Worker validates sender identity, routes requests, and grants access to a specific origin, tab, and document. An isolated content agent handles approved page reads.
+`@browser-client/extension-sdk` connects Web, popup, options, and side panel through native Chrome Ports. The extension Service Worker validates sender identity, routes requests, and grants access to a specific origin, tab, and document. An isolated content agent handles approved page reads and bounded interactions.
 
-To try it, load the extension, open the Web app's `/extension` page, enter its Extension ID, request access, and approve that page in the extension's **Connections** UI. The Web example can read the workspace name and explicitly request its own selected text. Navigation or revocation ends that grant.
+To try it, load the extension, open the Web app's `/extension` page, enter its Extension ID, request access, and approve that page in the extension's **Connections** UI. Navigation or revocation ends that grant immediately.
 
-Production origins and custom ports need an explicit allowlist entry and an extension rebuild. Browser actions remain document-scoped and bounded; arbitrary script execution, network proxies, downloads and durable jobs are outside this version. Screenshots are compressed viewport observations, suppressed for sensitive fields, and never persisted by the SDK. [Setup, SDK examples, permissions, and traffic limits](docs/extension-communication.md).
+Production origins and custom ports require an explicit allowlist entry and an extension rebuild. Screenshots are compressed viewport observations, suppressed for sensitive fields and top-frame `iframe` views, and never persisted by the SDK. [Setup, SDK examples, permissions, and traffic limits](docs/extension-communication.md).
+
+---
 
 ## Composable applications
 
@@ -137,8 +195,10 @@ pnpm app list
 pnpm app add portal --type web --port 3001        # Preview only
 pnpm app add portal --type web --port 3001 --apply
 pnpm app dev portal
-pnpm app remove extension                     # Preview only
+pnpm app remove extension                         # Preview only
 ```
+
+---
 
 ## Reinit
 
@@ -146,10 +206,10 @@ Refresh selected applications from official templates while retaining applicatio
 
 ```sh
 pnpm reinit                     # Preview only; no network access or file writes
-pnpm reinit web --dry-run        # Preview a single application
-pnpm reinit --apply              # Rebuild all applications and update managed dependencies
-pnpm reinit admin --apply        # Rebuild Admin; validate every application
-pnpm reinit --apply --offline    # Replay recorded, cached versions
+pnpm reinit web --dry-run       # Preview a single application
+pnpm reinit --apply             # Rebuild all applications and update managed dependencies
+pnpm reinit admin --apply       # Rebuild Admin; validate every application
+pnpm reinit --apply --offline   # Replay recorded, cached versions
 ```
 
 | Preserved                                                                                | Rebuilt / updated                                                                        |
@@ -163,49 +223,57 @@ Stop development / build processes and pause editing before `--apply`. Reinit va
 
 [Workflow and dependency policy](docs/reinit.md) · [Failure recovery and backups](docs/reinit.md#failure-recovery-and-backups) · [Cleanup and retention](docs/reinit.md#cleaning-old-successful-workspaces)
 
+---
+
 ## Workspace
 
 ```text
 apps/
-  web/                  Next.js App Router
-  admin/                Vite + React + React Router
-  extension/            Vite + React + CRXJS / Manifest V3
+  web/                    Next.js App Router
+  admin/                  Vite + React + React Router
+  extension/              Vite + React + CRXJS / Manifest V3
 packages/
-  ui/                   Shared shadcn/ui, bundled fonts, and themes
-  browser-agent/        Template-independent Agent capability contract
-  extension-sdk/        Runtime-validated protocol, clients, and authorization broker
-  build-config/         Private Next.js / Vite / CRXJS build adapters
-  typescript-config/    TypeScript presets
-  eslint-config/        Shared ESLint rules
-  oxlint-config/        Shared Oxlint rules
-scripts/                Reinit, dependency policies, tests, starter browser fixtures (`fixtures/starters/`), and browser verification
-docs/                   Guides and screenshots
+  ui/                     Shared shadcn/ui, bundled fonts, and themes
+  browser-agent/          Zero-dep Agent capability contract & tool adapters
+  extension-sdk/          MV3 Port / Native Messaging clients, broker, DOM agent & fixtures
+  build-config/           Private Next.js / Vite / CRXJS build adapters
+  typescript-config/      TypeScript presets
+  eslint-config/          Shared ESLint rules
+  oxlint-config/          Shared Oxlint rules
+templates/                Independent seeds for web, admin, extension & web-extension-demo
+scripts/                  Lifecycle, reinit, dependency policies, tests & browser verification
+docs/                     Bilingual guides, demo video, and screenshots
+apps.config.json          Active application instance registry
 browser-tests.config.mts  Application browser assertions and HMR hooks
 template-versions.json    Generator versions and dependency receipts
 ```
 
-## Development commands
+---
+
+## Validation & development commands
 
 Run commands from the repository root. The single `pnpm-lock.yaml` and workspace catalogs keep shared dependencies consistent.
 
 | Command                             | Purpose                                                                                 |
 | ----------------------------------- | --------------------------------------------------------------------------------------- |
+| `pnpm check`                        | Doctor, formatting, compatibility, unit tests, lint, types, builds, and extension check |
+| `pnpm test:browser`                 | Sequential acceptance of every registered instance with strict coverage aggregation     |
+| `pnpm test:web-admin`               | Production browser checks for Web and Admin                                             |
+| `pnpm test:extension`               | Real extension loading, settings, themes, HMR, production build, and UI preview         |
+| `pnpm test:accessibility`           | Check the real accessibility engine using valid and deliberately invalid pages          |
+| `pnpm audit:security`               | Audit locked dependencies and verify local security patches                             |
+| `pnpm sdk:pack`                     | Build, pack, checksum, and verify offline pnpm installation of lockstep SDK tarballs    |
+| `pnpm extension:package <id>`       | Validate a built Extension and create a private production ZIP and receipt              |
 | `pnpm ui:add dialog`                | Add a shadcn primitive to the shared UI package                                         |
 | `pnpm format` / `pnpm format:check` | Format or check source and documentation                                                |
 | `pnpm lint` / `pnpm typecheck`      | Check all workspaces                                                                    |
 | `pnpm typecheck:scripts`            | Strictly check engineering scripts, regression tests, and browser assertions            |
-| `pnpm check`                        | Formatting, compatibility, unit tests, lint, types, builds, and extension output checks |
-| `pnpm test:browser`                 | Sequential acceptance of every registered instance with strict coverage aggregation     |
-| `pnpm test:web-admin`               | Production browser checks for Web and Admin                                             |
-| `pnpm test:extension`               | Actual extension loading, settings, themes, HMR, production build, and UI preview       |
 | `pnpm verify:low --guard check`     | Wait for CPU/memory headroom and monitor owned verification processes                   |
-| `pnpm test:accessibility`           | Check the real accessibility engine using valid and deliberately invalid pages          |
-| `pnpm extension:package <id>`       | Validate a built Extension and create a private production ZIP and receipt              |
-| `pnpm sdk:pack`                     | Build, pack, checksum, and verify offline pnpm installation of the SDK tarballs         |
 | `pnpm test:reinit`                  | Slower real online / offline rebuild acceptance in an isolated copy                     |
-| `pnpm audit:security`               | Audit locked dependencies and verify the local security patches                         |
 
 Before the first browser test, run `pnpm exec playwright install chromium`; Linux CI also installs browser system dependencies. `pnpm check` does not launch browsers. [Test coverage, setup, and reports](docs/testing.md).
+
+---
 
 ## Documentation
 
@@ -219,18 +287,16 @@ Before the first browser test, run `pnpm exec playwright install chromium`; Linu
 | [Reinit and upgrades](docs/reinit.md)                      | Preservation contract, compatible dependencies, offline mode, timeouts, recovery, and cleanup |
 | [Downstream upgrades](docs/upgrading.md)                   | Versioned SDK tarballs, SHA-256 verification, pnpm overrides, and derivative upgrades         |
 | [Testing and CI](docs/testing.md)                          | Browser assertions, regression suites, real reinit acceptance, reports, and workflows         |
-| [Deployment and delivery](docs/deployment.md)              | Web hosting, Admin routing, environment inputs and per-instance Extension ZIPs                |
+| [Deployment and delivery](docs/deployment.md)              | Web hosting, Admin routing, environment inputs, and per-instance Extension ZIPs               |
 | [Dependency security](docs/security.md)                    | Audits, local patches, and scheduled checks                                                   |
 | [Screenshot gallery](docs/previews.md)                     | Dark / mobile previews and screenshot capture notes                                           |
 
-Every guide is also available in [Simplified Chinese](docs/zh-CN/README.md). Keep each page in one language and update both versions when commands or behavior change. Product UI labels and code identifiers retain their original spelling.
+Every guide is also available in [Simplified Chinese](docs/zh-CN/README.md) and on the [Docs Site](https://shell-echo.github.io/browser-client). Keep each page in one language and update both versions when commands or behavior change. Product UI labels and code identifiers retain their original spelling.
 
-## Contributing
+---
 
-Keep application features in their application and reusable primitives in `packages/ui`. Update `browser-tests.config.mts` when replacing starter screens, and put persistent framework customizations in the reinit integration adapters.
+## Contributing & License
 
-Run `pnpm check` and the affected browser suites before proposing changes. Update documentation and screenshots when behavior or starter UI changes. [Development conventions and configuration](docs/development.md).
-
-## License
-
-[MIT](LICENSE).
+- **Contributing**: See [CONTRIBUTING.md](CONTRIBUTING.md) for infrastructure boundaries, local verification (`pnpm check`, browser acceptance, and SDK checks), and pull request guidelines.
+- **Security**: See [SECURITY.md](SECURITY.md) for private vulnerability reporting and [docs/security.md](docs/security.md) for dependency audit policies and local mitigations.
+- **License**: Released under the [MIT License](LICENSE).
