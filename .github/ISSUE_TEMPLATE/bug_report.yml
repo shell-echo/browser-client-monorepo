@@ -1,0 +1,87 @@
+name: Bug Report
+description: Report a reproducible defect in the Web, Admin, Extension templates, Browser Agent SDK, or monorepo tooling
+title: "[Bug]: "
+labels: ["bug", "triage"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Thanks for reporting an issue. If you discovered an unpatched **security vulnerability**, please do **not** open a public issue — follow `SECURITY.md` for private reporting.
+
+  - type: dropdown
+    id: component
+    attributes:
+      label: Affected Area
+      description: Which application, package, or subsystem is affected?
+      options:
+        - Web App (apps/web — Next.js)
+        - Admin App (apps/admin — Vite + React)
+        - Browser Extension (apps/extension — MV3 / CRXJS)
+        - Browser Agent Contract (packages/browser-agent)
+        - Extension SDK & Service Worker Broker (packages/extension-sdk)
+        - Shared UI & Themes (packages/ui)
+        - Lifecycle, Reinit & Build Tooling (scripts/, packages/*-config, templates/)
+        - Documentation & Examples (docs/, README*.md)
+    validations:
+      required: true
+
+  - type: textarea
+    id: summary
+    attributes:
+      label: Summary
+      description: Concise description of the bug.
+      placeholder: What went wrong?
+    validations:
+      required: true
+
+  - type: textarea
+    id: repro
+    attributes:
+      label: Minimal Reproduction Steps
+      description: Exact root-level commands, browser actions, or SDK calls needed to reproduce the issue.
+      placeholder: |
+        1. Run `pnpm ...`
+        2. Open `http://127.0.0.1:3000/extension` / invoke `...`
+        3. Observe error
+    validations:
+      required: true
+
+  - type: textarea
+    id: expected_actual
+    attributes:
+      label: Expected vs. Actual Behavior
+      description: Describe what you expected to happen and what happened instead.
+    validations:
+      required: true
+
+  - type: textarea
+    id: environment
+    attributes:
+      label: Environment
+      description: Runtime versions, browser, and active workspace composition.
+      placeholder: |
+        - OS / Architecture: (e.g. macOS arm64 / Ubuntu 24.04 x86_64)
+        - Node.js / pnpm: (e.g. Node 26.x, pnpm 12.29.0)
+        - Browser (if Extension / UI): (e.g. Chrome 13x / Edge 13x)
+        - Active `apps.config.json` composition: (e.g. default web + admin + extension, or custom instances)
+    validations:
+      required: true
+
+  - type: textarea
+    id: logs
+    attributes:
+      label: Relevant Logs or Error Output
+      description: Paste sanitized console, test, or CI output. Redact all secrets, tokens, extension IDs if private, and personal data.
+      render: text
+    validations:
+      required: false
+
+  - type: checkboxes
+    id: checks
+    attributes:
+      label: Pre-submission Checks
+      options:
+        - label: I have confirmed this is not an unpatched security vulnerability (or I will report privately per SECURITY.md).
+          required: true
+        - label: I have redacted secrets, tokens, private URLs, and personal data from all pasted output.
+          required: true
